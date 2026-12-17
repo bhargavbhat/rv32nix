@@ -1,0 +1,172 @@
+KERNEL MODULE
+=============
+
+Overview
+--------
+The kernel module is src/kernel.c plus its shared headers src/rv32nix.h and
+src/syscall.h. It owns the entry point, trap handling, printk logging, the
+minimal freestanding string routines, and the direct C syscall layer that
+isolates userland from filesystem, process, and HAL internals.
+
+Files
+-----
+src/kernel.c     entry point, traps, printk, strlen/strcmp, sys_* calls
+src/syscall.h    userland-facing syscall ABI and constants
+src/rv32nix.h    errno subset, string prototypes, console helpers, printk
+src/userland.h   shell entry point used only by main
+
+Entry point and boot order
+--------------------------
+main() runs:
+  1. hal_init()        select backend from HAL_PLATFORM and init console
+  2. fs_init()         seed root and /dev inodes, print boot messages
+  3. proc_init()       set up process 0 (shell) with cwd = FS_ROOT_INUM
+  4. QEMU only: spawn standby_task() and attempt a second spawn
+  5. userland_run()    run the busybox-style shell forever
+
+The QEMU-only block is guarded by the runtime constant
+HAL_PLATFORM == HAL_PLATFORM_QEMU_VIRT, so CH32 builds contain neither the
+standby task nor its stack use in practice (the unused stack may still be
+linked; gc-sections removes unused code paths where possible).
+
+Trap handling
+-------------
+trap.s saves x1,x3..x15 (and the original x2 slot) into a 64-byte stack frame,
+moves a0 = frame pointer, calls trap_handler(), restores registers and mrets.
+rv32nix uses machine mode only; mepc/mcause/mtval/mcycle are read with Zicsr
+helpers in hal.h.
+
+trap_handler() first asks the active HAL backend:
+  if (hal && hal->emulate_mmio && hal->emulate_mmio(...)) return;
+If the backend handled the fault (QEMU GPIO MMIO stub), execution resumes.
+Anything else calls trap_halt(), prints:
+  TRAP cause=<n> mepc=0x<hex> mtval=0x<hex> - halting
+and spins forever. There is no exception recovery, signal delivery, or
+syscall-by-ecall path.
+
+String routines
+---------------
+The kernel is freestanding and links only libgcc. kernel.c provides:
+  strlen(s)            length as size_t
+  strcmp(a, b)         unsigned-byte comparison result
+No memcpy/memset/strcpy/strncpy/strncmp/strncat are present; filesystem and
+userland use explicit loops. This keeps the binary small and avoids pulling
+unused routine sections.
+
+printk
+------
+printk(msg) prints "[<uptime_seconds>] <msg>\r\n" via hal_uptime_ms(),
+console_write(), and console_write_line(). Boot messages from fs_init() are:
+  [0] Kernel initialized
+  [0] Filesystem mounted
+  [0] Ready for commands
+The timestamp is monotonic uptime since backend start, not wall-clock time.
+
+Console helpers
+---------------
+rv32nix.h defines tiny static inline helpers used only by kernel side code:
+  console_write(s)        emit NUL-terminated string via hal_console_putc
+  console_newline()       emit "\r\n"
+  console_write_line(s)   string + newline
+  console_write_num(u)    decimal formatting for unsigned long
+Userland does not include rv32nix.h; it uses sys_write(SYS_FD_STDOUT, ...).
+
+errno values
+------------
+Kernel/internal calls return -ERRNO on failure using the small enum in
+rv32nix.h:
+  ENOENT=2, EBADF=9, EEXIST=17, ENODEV=19, EINVAL=22, ENOSPC=28,
+  ENAMETOOLONG=36
+
+Syscall model
+-------------
+Syscalls are direct C functions in kernel.c; there is no trap instruction for
+syscalls because rv32nix has no memory protection and runs everything in
+M-mode. The header boundary (userland includes only syscall.h and userland.h)
+is the isolation seam. A future upgrade can replace the bodies with an ecall
+dispatch table in trap_handler() without changing userland callers.
+
+FD model:
+  fd 0  = stdin (blocking console read; yields via sched())
+  fd 1  = stdout (console write)
+  fd 2.. = per-process open slots (PROC_MAX_FDS = 2 in process.h)
+Paths resolve relative to proc_current()->cwd_inum or absolute from "/".
+Absolute path parsing supports "/" and two-level paths such as "/dev/gpio2".
+sys_open with SYS_O_CREATE creates a RAM file only for relative names.
+
+Syscall reference
+-----------------
+int sys_open(const char *path, int flags)
+  Resolves a file or device node. flags: SYS_O_READ(0), SYS_O_WRITE(1),
+  SYS_O_CREATE(2). On missing relative path with CREATE, calls fs_create()
+  in the current directory. Allocates a proc fd slot; returns fd or -errno
+  (-ENOENT/-ENOSPC/-EBADF etc).
+
+int sys_read(int fd, char *buf, int len)
+  fd 0: loops hal_console_getc(); while no char, calls sched(), then stores
+  one byte and returns 1. File fd: fs_read(id, pos, buf, len), advances pos.
+  Device fd: returns ASCII '0' or '1' once from hal_gpio_read(pin), then EOF 0.
+
+int sys_write(int fd, const char *buf, int len)
+  fd 1: outputs len bytes on console. Device fd: if len > 0 configures the
+  pin output and drives HIGH when buf[0]=='1', otherwise LOW. Regular file
+  fd: fs_write_buf(id, buf, len) replaces content; returns wrote len or errno.
+
+int sys_close(int fd)
+  Releases fd >= SYS_FD_FIRST; returns 0 or -EBADF.
+
+int sys_readdir(const char *path, int index, char *name, int name_len,
+                int *is_dir)
+  path empty/NULL means cwd. Enumerates RAM inodes whose parent is the target
+  directory (skipping root itself), then /dev fstab entries when target is
+  FS_DEV_INUM. Returns 1 on entry, 0 at end, negative errno on bad path/args.
+
+int sys_chdir(const char *path)
+  NULL/empty/"..": root (FS_ROOT_INUM). Otherwise resolves FS_DIR; sets
+  current process cwd_inum. Returns 0 or -ENOENT.
+
+int sys_getcwd(char *buf, int len)
+  Formats current directory with fs_dir_name() into buf. Returns 0 or -EINVAL.
+
+int sys_spawn(void (*entry)(void))
+  Calls proc_preempt(), then proc_spawn(entry); returns pid or -ENOSPC.
+
+void sys_yield(void)
+  Calls sched() directly.
+
+void sys_exit(int status)
+  Calls proc_exit(status), which never returns.
+
+Preemption hook
+---------------
+Each syscall begins with proc_preempt(). This checks whether another process
+is READY and the HAL tick counter (hal_ticks(); QEMU mcycle, CH32 SysTick) has
+advanced by PROC_QUANTUM_CYCLES (1,000,000 ticks) since the last switch. If so
+it calls sched(). This is hybrid cooperative scheduling: tasks swap on
+blocking I/O/yield or at the next syscall boundary after their quantum.
+A tight loop with no syscalls is not preempted until a timer interrupt is
+added later.
+
+QEMU scheduling probe
+---------------------
+For QEMU tests kernel.c defines:
+  volatile uint32_t standby_ticks;
+  int spawn_second_result;
+  static void standby_task(void) {
+      for (;;) { standby_ticks++; sys_write(SYS_FD_STDOUT, "", 0); }
+  }
+main() calls proc_spawn(standby_task) once (success expected pid 1) and calls
+proc_spawn(standby_task) a second time (expected -ENOSPC, stored in
+spawn_second_result). The loop calls sys_write with zero length so it does
+not print anything but does run proc_preempt(), proving quantum preemption
+allows the shell process to regain CPU while the standby task never yields
+explicitly. Tests inspect standby_ticks, proc_switch_count, and
+spawn_second_result through the QEMU gdbstub.
+
+Memory and footprint notes
+--------------------------
+Kernel-side statics live in process.c, filesystem.c, kernel.c and backends.
+The CH32 reference link (before future growth) measured about 9.3 KiB text
+and 344 B static data/bss with the standalone linker script, leaving roughly
+1.7 KiB of the 2 KiB SRAM as the stack region. Main stack is the linker
+stack; the one standby process stack is 64 B inside process.c.

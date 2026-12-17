@@ -1,0 +1,152 @@
+USERLAND MODULE
+===============
+
+Overview
+--------
+src/userland.c is a tiny busybox-style multicall userland linked into the
+kernel image. It contains only the shell and five applets:
+  ls, pwd, cd, echo, cat
+It includes only syscall.h and userland.h. All filesystem, GPIO, console,
+and process interactions go through sys_* calls; it never includes rv32nix.h,
+hal.h, filesystem.h, or process.h.
+
+Files
+-----
+src/userland.c    shell, tokenizer, applet table, local string/output helpers
+src/userland.h    void userland_run(void); entry called by kernel main
+
+Constants (local enum in userland.c)
+------------------------------------
+SHELL_MAX_ARGS = 8     max words in one command line (last slot for NULL)
+INPUT_LEN      = 32    line editing input buffer size
+LINE_LEN       = 32    echo text build buffer size
+NAME_LEN       = 8     readdir name buffer size (fits 6-char + NUL names)
+
+Local helpers
+-------------
+scmp(a,b)          minimal lexicographic string compare (unsigned chars)
+ulen(s)            string length
+uputs(s)           sys_write(SYS_FD_STDOUT, s, ulen(s))
+uline(s)           uputs(s) then sys_write "\r\n"
+Shell startup prints:
+  \n--- rv32nix v1.0 (RV32E+Zicsr) ---
+  Applets: ls pwd cd echo cat
+  root@rv32nix:<cwd># 
+Prompt is built with sys_getcwd() into a 16-byte buffer.
+
+Applet dispatch (busybox style)
+-------------------------------
+struct applet { const char *name; applet_fn main; };
+static const struct applet applets[] = {
+  {"ls", cmd_ls}, {"pwd", cmd_pwd}, {"cd", cmd_cd},
+  {"echo", cmd_echo}, {"cat", cmd_cat}, {0, 0}
+};
+run_command(argc, argv) scans the table, calls the first matching main, or
+prints "Unknown command.". There is no busybox symlink/argv[0] mechanism;
+names are matched in the shell tokenizer.
+
+Shell input loop
+----------------
+userland_run() initializes input_len=0 and enters an infinite loop:
+  - sys_read(SYS_FD_STDIN, &ch, 1) blocks; kernel yields to other processes
+    while the UART is empty, so the standby process runs cooperatively.
+  - CR or LF: echo "\r\n"; NUL-terminate input_buffer; if nonempty,
+    split_line() tokenizes on spaces/tabs into argv and run_command() executes;
+    reset input_len; reprint prompt.
+  - ASCII 8 or 127 (backspace/DEL): if input_len > 0, shorten buffer, NUL it,
+    emit "\b \b".
+  - Any other byte while input_len < INPUT_LEN-1: store in buffer and echo it.
+No history, quoting, escaping, variables, pipes, or job control exist.
+
+Tokenizer
+---------
+split_line(char *line, char **argv) scans left to right:
+  - skips spaces and tabs
+  - stops on NUL or when argc reaches SHELL_MAX_ARGS - 1
+  - records token start, advances to whitespace/NUL, writes NUL and skips one
+  - terminates argv[argc] = 0
+Command words are case-sensitive (applet lookup uses scmp).
+
+Applet: ls
+----------
+cmd_ls(argc, argv):
+  path = (argc > 1) ? argv[1] : ""  (empty = current directory)
+  loops index = 0,1,2,... calling:
+    sys_readdir(path, index, name, sizeof(name), &is_dir)
+  rc < 0: prints "No such directory." and returns rc
+  rc == 0: end of listing
+  rc == 1: prints name followed by "/  " for dirs or "  " for files
+  if nothing was found prints "(empty)"
+  always ends with CRLF.
+Examples:
+  ls               -> "dev/  " at root; 16 gpio names under /dev
+  ls /dev          -> gpio0 .. gpio15
+
+Applet: pwd
+-----------
+cmd_pwd(): sys_getcwd(dir, sizeof(dir)); uline(dir). At root prints "/".
+/dev prints "/dev/". (Trailing slash is how fs_dir_name formats dirs.)
+
+Applet: cd
+----------
+cmd_cd(argc, argv):
+  sys_chdir(argc > 1 ? argv[1] : "/")
+  on error prints "No such directory." and returns rc.
+Kernel sys_chdir special-cases NULL/""/".." to root; relative names resolve
+inside current cwd; absolute paths such as /dev resolve from root.
+
+Applet: echo
+------------
+cmd_echo(argc, argv):
+  - scans argv[1..] for token ">"; first match becomes redir index.
+  - if ">" has no following filename: prints
+    "Usage: echo <text> > <file>"
+  - builds text from argv[1..redir-1] (or all args when no redirect), inserting
+    one space between words, truncated to LINE_LEN-1 bytes.
+  - no redirect: uline(text) to stdout.
+  - redirected:
+      fd = sys_open(argv[redir+1], SYS_O_WRITE | SYS_O_CREATE)
+      if fd < 0 -> "File not found."
+      sys_write(fd, text, len)
+      sys_close(fd)
+      if write failed -> "No space."
+The kernel handles the target type:
+  - RAM file (created in cwd if missing and relative): overwrites content.
+  - /dev/gpioN device: first char '1' drives HIGH, anything else LOW, and
+    configures pin as OUTPUT.
+Examples:
+  echo hello world              -> hello world
+  echo hello > note             -> creates/overwrites RAM file note
+  echo 1 > gpio2                (in /dev)
+  echo 1 > /dev/gpio13          (absolute from anywhere)
+
+Applet: cat
+-----------
+cmd_cat(argc, argv):
+  - requires argc >= 2 else "Usage: cat <file>"
+  - for each argv token: token "<" consumes the next token as path; missing
+    target after "<" prints "Usage: cat <file>" and returns.
+  - sys_open(path, SYS_O_READ); if fd < 0 print "File not found." and continue.
+  - loop sys_read(fd, buf, sizeof(buf)) while n > 0:
+      sys_write(SYS_FD_STDOUT, buf, n)
+  - sys_close(fd); emit CRLF.
+For GPIO devices the kernel returns ASCII '0' or '1' once, so cat shows
+status (e.g. "1"). For RAM files it streams stored text. Multiple files are
+processed in sequence.
+
+Path and file capabilities
+--------------------------
+- Absolute paths: "/", "/dev", "/dev/<name>" (trailing slash accepted in
+  kernel path lookup only for root/trim logic; userland normally uses "dev").
+- Relative paths: a single name resolved in current cwd.
+- RAM filesystem has one free inode, 6-char name limit, 217 B max content.
+- /dev contains 16 virtual GPIO files gpio0..gpio15 from fstab.
+- Shell stdout is always fd 1; stderr does not exist; errors go to fd 1.
+- No environment, no PATH, no command-line args passed to spawned tasks.
+
+Exit status / process interaction
+---------------------------------
+Applets return int but run_command ignores the value; the shell process never
+calls sys_exit. sys_spawn/sys_yield/sys_exit prototypes exist in syscall.h
+for future multicall process spawning. Currently only kernel main spawns the
+QEMU-only standby probe task.

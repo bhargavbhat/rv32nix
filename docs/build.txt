@@ -1,0 +1,148 @@
+BUILD, TEST AND FORMATTING GUIDE
+================================
+
+Toolchain requirements
+----------------------
+- riscv64-unknown-elf-gcc / binutils (tested GCC 12.2.0)
+  Provides riscv64-unknown-elf-gcc, objcopy, nm, objdump, readelf.
+- qemu-system-riscv32 (tested QEMU 7.2.22)
+- python3 (standard library only; test runner and gdbstub client)
+- Artistic Style astyle 3.1 (formatting rules check and make format)
+- make, standard shell utilities
+
+Target architecture and flags
+-----------------------------
+Makefile uses:
+  CROSS      = riscv64-unknown-elf-
+  ARCHFLAGS  = -march=rv32e_zicsr -mabi=ilp32e
+  CFLAGS     = $(ARCHFLAGS) -std=c99 -pedantic -Os -ffreestanding
+               -fno-builtin -ffunction-sections -fdata-sections -Isrc
+               -Wall -Wextra -Werror
+  LDFLAGS    = -nostdlib -Wl,-m,elf32lriscv -Wl,-T,$(QEMU_DIR)/qemu.ld
+               -Wl,--no-relax -Wl,--gc-sections
+  LIBGCC_RV32E is obtained with:
+    $(CC) -march=rv32e -mabi=ilp32e -print-libgcc-file-name
+The kernel emits no M/A/C/F/D instructions and no compressed instructions
+(important for trap-ahead MMIO emulation and small cores). E extension means
+only x0..x15 exist.
+
+Toolchain quirk (GCC 12.2):
+  -march=rv32e_zicsr matches no multilib in GCC 12.2's multilib list; asking
+  for -print-libgcc-file-name with rv32e_zicsr falls back to the 64-bit
+  libgcc and links with wrong ABI. Makefile therefore queries libgcc with
+  -march=rv32e -mabi=ilp32e. Zicsr only adds CSR instructions, which libgcc
+  does not use, so the rv32e/ilp32e libgcc objects link fine in our tests.
+
+Source layout
+-------------
+src/                 kernel.c, filesystem.c, process.c, userland.c, hal.c,
+                     headers (rv32nix.h, syscall.h, filesystem.h, process.h,
+                     hal.h, userland.h)
+src/board/           start.s, trap.s, switch.s (shared startup/trap/context)
+src/board/qemu-riscv32/  hal_qemu.c, qemu.ld
+src/board/ch32v003/  hal_ch32v003.c, ch32v003.ld
+test/                test_rv32nix.py, qemu_gdb.py
+docs/                module and build documentation (.txt)
+build/               generated artifacts (.o, rv32nix.elf, rv32nix.bin)
+.astylerc            Artistic Style rules
+
+Build targets
+-------------
+make
+  Default `all`: compiles all objects into build/ and links
+  build/rv32nix.elf against src/board/qemu-riscv32/qemu.ld; objcopy creates
+  build/rv32nix.bin. Build output is warning-free under -Werror. Linker may
+  print LOAD segment RWX warning due to combined text/data in one segment;
+  not a compile warning.
+
+make run
+  Launches QEMU virt with the RV32E CPU model and stdio serial:
+    qemu-system-riscv32 -machine virt -cpu
+      rv32,e=true,i=false,h=false,m=false,a=false,c=false,f=false,d=false,v=false
+      -display none -bios none -kernel build/rv32nix.elf
+      -chardev stdio,id=ser0 -serial chardev:ser0
+  Interact with shell prompt root@rv32nix:<cwd># (ls, pwd, cd, echo, cat).
+
+make test
+  Builds if needed, then runs: python3 test/test_rv32nix.py
+  Test requires /tmp writable; unix serial socket path is
+  /tmp/rv32nixtest. It launches QEMU with unix serial socket
+  and TCP gdbstub on an ephemeral localhost port. It passes 51 checks in
+  about 1 s on the development VM. Exit status 0 only if all pass.
+  If a previous run was killed, ensure no stale qemu-system-riscv32 remains
+  holding the socket: pgrep -af qemu-system-riscv32.
+
+make clean
+  Removes build/ recursively.
+
+Formatting rules and astyle check
+---------------------------------
+.astylerc (Artistic Style 3.1) defines project style:
+  style=allman
+  indent=spaces=4
+  convert-tabs
+  pad-oper
+  pad-comma
+  pad-header
+  unpad-paren
+  align-pointer=name
+  align-reference=name
+  break-one-line-headers
+  suffix=none
+Source files contain no comments by design; module documentation lives in
+docs/*.txt. Formatting applies to C/H files listed in FORMAT_SRCS:
+  src/*.c src/*.h src/board/qemu-riscv32/*.c src/board/ch32v003/*.c
+
+Run the rules check:
+  make check-format
+This runs astyle in --dry-run mode over FORMAT_SRCS and fails (exit 1) if
+astyle reports any "Formatted" file; on success it prints nothing and exits
+0. Equivalent manual command:
+  astyle --options=.astylerc --dry-run \
+    src/*.c src/*.h src/board/qemu-riscv32/*.c src/board/ch32v003/*.c
+
+Apply formatting (modifies files in place, no .orig backups because
+suffix=none):
+  make format
+
+If you edit C/H files, preferred sequence is:
+  make format
+  make check-format
+  make clean && make -j4 all
+  make test
+astyle --dry-run always returns exit status 0 itself; the Makefile wrapper
+greps its output for lines beginning "Formatted" to fail the check.
+
+CH32V003 reference target
+--------------------------
+The current default HAL_PLATFORM in src/hal.h is HAL_PLATFORM_QEMU_VIRT.
+There is no Makefile CH32 target yet; to compile/link-check the CH32 backend
+manually, copy src/, change HAL_PLATFORM to HAL_PLATFORM_CH32V003, compile
+all .c/.s with the same ARCHFLAGS/CFLAGS, and link with
+-Wl,-T,src/board/ch32v003/ch32v003.ld (flash 16K @0x0, RAM 2K @0x20000000).
+Note: CH32 backend is compile/link-verified only, not run on hardware.
+Latest measured reference sizes:
+  QEMU ELF: .text ~9.8 KiB, .data 0, .bss ~17 KiB (includes 16 KiB stack
+            and 256 B QEMU GPIO emulation store)
+  CH32 ELF: .text ~9.5 KiB (within 10 KiB soft gate / 16 KiB flash),
+            .bss statics ~344 B (_bss_start.._bss_end; includes inode/block
+            pool ~249 B, process table/stacks ~104 B, buffers)
+            linker stack region ~1.7 KiB to top of 2 KiB SRAM.
+Linker scripts include .sbss.*/.sdata.*/.srodata.* patterns because
+-fdata-sections emits .sbss.N named sections; missing them places variables
+after _bss_end and breaks zero-initialization on hardware.
+
+Quick start
+-----------
+  make
+  make test
+  make run
+  make check-format
+  make format
+  make clean
+
+Repository hygiene
+------------------
+.gitignore excludes build artifacts (*.o, *.elf, *.bin, /build/) and
+internal Markdown notes (*.md). Release documentation is in README.txt and
+docs/*.txt.

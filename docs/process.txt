@@ -1,0 +1,180 @@
+PROCESS AND SCHEDULER MODULE
+============================
+
+Overview
+--------
+src/process.c and src/process.h provide a minimal cooperative scheduler with
+two process slots and a tiny hybrid time-quantum check. src/board/switch.s
+contains the RV32E context switch and initial process trampoline. The goal is
+to give 90% of basic task switching for very few bytes of RAM and code, with
+an extension path toward real preemptive multitasking later.
+
+Files
+-----
+src/process.h      process constants, PCB layout, API prototypes
+src/process.c      process table, stacks, context setup, sched(), preempt check
+src/board/switch.s ctx_switch() and proc_trampoline() RV32E assembly
+
+Constants
+---------
+MAX_PROCS           = 2     process 0 shell + process 1 standby slot
+PROC_STACK_SIZE     = 64    bytes per non-boot process stack (16 words)
+PROC_MAX_FDS        = 2     open-file slots per process (fds 2 and 3)
+PROC_QUANTUM_CYCLES = 1000000 ticks (~0.45 ms at QEMU's 2.2 GHz mcycle)
+States:
+  PROC_UNUSED  = 0
+  PROC_READY   = 1
+  PROC_RUNNING = 2
+No SLEEPING/ZOMBIE/WAIT states yet; exit immediately frees the slot.
+
+Process control block
+---------------------
+struct proc_fd {
+    int16_t id;      // inode/dev id, -1 = unused
+    uint8_t pos;     // byte position for RAM/device reads (0..217 fits)
+};                   // struct padded to 4 bytes
+
+struct proc {
+    uint32_t sp;          // saved context stack pointer
+    int cwd_inum;         // current directory inode (root initially)
+    uint8_t pid;          // slot number 0..MAX_PROCS-1
+    uint8_t state;        // PROC_*
+    struct proc_fd fd[PROC_MAX_FDS];
+};
+Static storage:
+  static struct proc procs[MAX_PROCS];                    ~40 B
+  static uint32_t proc_stacks[MAX_PROCS-1][PROC_STACK_SIZE/4]; 64 B
+  static struct proc *current;
+  static uint32_t sched_last_cycle;
+  volatile uint32_t proc_switch_count;   // observable by tests via gdbstub
+
+Process 0 uses the linker-provided main stack (start.s sets sp =
+_stack_top). Process 1 gets the static 64-byte stack in process.c. The stack
+array is uint32_t to guarantee 4-byte alignment required by RV32E.
+
+Process lifecycle
+-----------------
+proc_init(int root_cwd):
+  loops all slots, sets sp=0, cwd=root_cwd, pid=i, state=UNUSED,
+  fd[j].id=-1; then procs[0].state=RUNNING, current=&procs[0],
+  sched_last_cycle=hal_ticks(), proc_switch_count=0.
+  Called from kernel main after fs_init(), before spawning or userland_run.
+
+proc_spawn(void (*entry)(void)):
+  scans slots 1..MAX_PROCS-1 for UNUSED. For the first free slot:
+  - top = &proc_stacks[i-1][PROC_STACK_SIZE/4]
+  - frame = top - 3 (three words: 12 bytes)
+  - frame[0] = address of proc_trampoline (saved ra)
+  - frame[1] = entry function pointer (saved s0)
+  - frame[2] = 0 (saved s1)
+  - p->sp = (uint32_t)frame, cwd=current->cwd_inum, pid=i,
+    all fd ids=-1, state=READY
+  Returns pid >= 1, or -ENOSPC if no free slot (e.g., second spawn with
+  MAX_PROCS=2; QEMU test asserts spawn_second_result == -ENOSPC = -28).
+
+proc_exit(int status):
+  (void)status; current->state=PROC_UNUSED; loops calling sched() forever.
+  Status is not stored yet (no wait/parent tracking). With two slots the
+  standby slot can be reused by a later spawn after it exits.
+
+proc_current():
+  returns current PCB pointer; syscalls use it for cwd_inum and fds.
+
+Context switch (RV32E / ilp32e)
+-------------------------------
+The ilp32e ABI has only ra, sp, s0, s1 as callee-saved state (no s2..s11).
+ctx_switch(uint32_t *old_sp, uint32_t new_sp) in board/switch.s:
+
+    addi sp, sp, -12
+    sw ra, 0(sp)
+    sw s0, 4(sp)
+    sw s1, 8(sp)
+    sw sp, 0(a0)      // *old_sp = saved sp
+    mv sp, a1         // switch to new stack pointer
+    lw ra, 0(sp)
+    lw s0, 4(sp)
+    lw s1, 8(sp)
+    addi sp, sp, 12
+    ret
+
+A call to sched() from C saves the current caller's context at
+sp-12 and returns later at the instruction after ctx_switch's ret.
+The first switch to a newly spawned process restores the prebuilt fake frame
+{ra=proc_trampoline, s0=entry, s1=0}, adjusts sp to stack top, and rets into
+proc_trampoline:
+
+proc_trampoline:
+    jalr ra, s0, 0    // call entry(), return address in trampoline
+    li a0, 0
+    call proc_exit
+1:  j 1b
+
+If entry() ever returns, the trampoline calls proc_exit(0) and spins.
+Syscalls can call sched() and switch inside entry() normally because callers'
+callee-saved values are preserved by ctx_switch. (No floating point/vector
+state exists on this target.)
+
+Cooperative scheduler
+---------------------
+void sched(void):
+  prev = current
+  for i = 1..MAX_PROCS:
+    next = &procs[(prev->pid + i) % MAX_PROCS]
+    if next->state == PROC_READY:
+      if prev->state == PROC_RUNNING: prev->state = PROC_READY
+      next->state = PROC_RUNNING
+      current = next
+      sched_last_cycle = hal_ticks()
+      proc_switch_count++
+      ctx_switch(&prev->sp, next->sp)
+      return
+  If no other READY process exists (including when prev is UNUSED from exit
+  with no others), sched returns to the caller. With two slots and shell
+  always present, this is the common one-process case.
+
+Yield points:
+- sys_read(SYS_FD_STDIN,..) loops hal_console_getc(); while no char it calls
+  sched(), so a shell blocked at the prompt yields to the standby process.
+- sys_yield() directly calls sched().
+- proc_exit() calls sched() forever (never returns).
+- No preemption from interrupts yet; all switches occur from C call context.
+
+Hybrid mcycle/tick quantum
+--------------------------
+void proc_preempt(void):
+  scans for any procs[i] != current with state PROC_READY.
+  if found and (uint32_t)(hal_ticks() - sched_last_cycle) >=
+                  PROC_QUANTUM_CYCLES:
+      sched()
+  return
+It is called at the beginning of every sys_* function in kernel.c (and thus
+also in the standby task's zero-length sys_write call). When a task makes
+syscalls but never calls sys_yield explicitly, it still rotates once its
+quantum expires and another process is ready.
+
+hal_ticks() comes from HAL:
+  QEMU backend: csr_read_mcycle() (QEMU derives mcycle from host clock TSC).
+  CH32 backend: SysTick CNT at HCLK/8 = 6 MHz free-running 32-bit counter.
+PROC_QUANTUM_CYCLES is shared and currently 1,000,000 ticks; tune per target
+clock if needed. Quantum wrap subtraction is unsigned 32-bit.
+
+Limitations and extension points
+--------------------------------
+- Pure compute loops with no syscalls are not preempted until a timer
+  interrupt is added (CLINT mtimecmp on QEMU, SysTick IRQ on CH32) and the
+  trap handler calls sched(). The handler already saves a full trap_frame;
+  adding an interrupt path is the intended next step.
+- No memory protection/MMU; all processes share one address space.
+- Stacks are tiny (64 B) and intended for a very shallow standby/kthread
+  task. Spawning real userland applets with nested calls will require larger
+  stacks (e.g., 128-256 B) and stack overflow checks.
+- No waiting, priorities, sleep queues, signals, fork, exec, argv passing, or
+  per-process memory segmentation. Process 0 runs on the linker stack; only
+  process 1 uses a static stack.
+- QEMU test probe: kernel main spawns standby_task() once (slot 1) and tries
+  a second spawn (expect -ENOSPC). standby_task() loops incrementing
+  standby_ticks and calling sys_write(1,"",0) to hit proc_preempt() without
+  writing output. Tests read standby_ticks, proc_switch_count, and
+  spawn_second_result over the QEMU gdbstub.
+- CH32 builds do not spawn the standby task (runtime HAL_PLATFORM check in
+  kernel main); only process 0 runs there.

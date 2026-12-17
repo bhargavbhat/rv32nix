@@ -1,0 +1,155 @@
+FILESYSTEM MODULE
+=================
+
+Overview
+--------
+src/filesystem.c and src/filesystem.h implement a very small V7-inspired
+in-RAM filesystem sized for 2 KiB SRAM microcontrollers. It is not a disk
+filesystem and has no persistence: state is rebuilt on every boot. A tiny
+block pool stores file contents; root, /dev, and one free experimental inode
+fit in 24 bytes of inode storage. Sixteen GPIO device files live in flash
+.rodata fstab and consume no SRAM.
+
+Files
+-----
+src/filesystem.h   inode layout, constants, inline accessors, fs_* API
+src/filesystem.c   inode table, block pool, fstab, path lookup, read/write
+
+On-media / in-RAM layout
+-------------------------
+struct inode (8 bytes):
+  char name[FS_NAME_LEN]   FS_NAME_LEN = 7 (6 chars + NUL)
+  uint8_t meta             bit fields:
+                             bits 0..3 parent inode number
+                             bit 4     directory flag (FS_META_DIR_BIT)
+                             bits 5..7 first block index (0..6, 7 = none)
+
+FS_META_PARENT_MASK = 0x0F, FS_META_DIR_BIT = 0x10, FS_META_BLOCK_SHIFT = 5,
+FS_META_BLOCK_MASK = 0x07, FS_META_LOW_MASK = 0x1F.
+
+Inodes (FS_MAX_INODES = 3):
+  0 = root  "/"   parent 0, dir=1, first_block=none
+  1 = /dev  "dev" parent 0, dir=1, first_block=none
+  2 = free experiment slot (FS_FREE_INUM), initially unused (name[0]=='\0')
+Unused inode test is name[0] == '\0'. fs_deactivate()/rm do not exist in the
+current syscall-only API.
+
+Block pool:
+  FS_BLOCK_BYTES = 32, FS_BLOCK_DATA_BYTES = 31
+  struct block { int8_t next; char data[31]; }  = 32 bytes
+  FS_POOL_BLOCKS = 7 blocks (224 bytes)
+  FS_BLOCK_NONE = 7 sentinel (also max block count; indexes 0..6)
+  static uint8_t block_pool_used: bitmap bit i = block i allocated
+File data is stored as a linked chain of block indexes. Each block holds 31
+usable text bytes (NUL-terminated; alloc_block zeroes data). Max file size:
+  FS_MAX_FILE_BYTES = FS_POOL_BLOCKS * FS_BLOCK_DATA_BYTES = 7 * 31 = 217 B
+There is no indirect block layer and no per-file size field; content length
+is the position of the first NUL inside the block chain.
+
+Static memory footprint:
+  inode_list          3 * 8 = 24 B
+  block_pool          7 * 32 = 224 B
+  block_pool_used     1 B (plus alignment padding)
+  fstab               16 * 8 B = 128 B in .rodata (0 B SRAM)
+Total runtime SRAM for filesystem data is roughly 249 bytes plus alignment.
+
+Device fstab
+------------
+static const struct dev_entry fstab[FS_DEV_COUNT] in .rodata:
+  struct dev_entry { char name[7]; uint8_t pin; }
+  entries: {"gpio0",0} ... {"gpio15",15}
+Device nodes are identified by id range FS_DEV_BASE (100) .. 100+15.
+fs_is_dev(id) checks that range; fs_dev_name() and fs_dev_pin() return the
+fstab fields or "" / -ENODEV. Device files have parent FS_DEV_INUM for path
+resolution purposes and are not stored in the RAM inode table.
+
+File ids and errors
+-------------------
+An id passed to filesystem functions is either a RAM inode number (0..2) or
+a device id (100..115). Functions return negative errno values from
+rv32nix.h:
+  ENOENT (2), EEXIST (17), ENODEV (19), EINVAL (22), ENOSPC (28).
+
+Directory model and path lookup
+-------------------------------
+Directories have no directory blocks. A file's parent is just the 4-bit
+parent inode number stored in its meta byte. fs_dir_name() formats a path
+for a directory inode:
+  root      -> "/"
+  dev       -> "/dev/"
+  child of root -> "/<name>/"
+  child of dev  -> "/dev/<name>/"
+It appends into a caller buffer of buf_len bytes and NUL-terminates, using
+a tiny append helper; output is truncated rather than overflowing.
+
+fs_find(dir, name, type) and fs_create(dir, name, is_dir) take directory
+path strings. The static helper fs_dir_inum(dir) accepts:
+  "/"            root
+  "/dev/"        /dev
+  "/<name>/"     a directory whose parent is root, or
+  "/dev/<name>/" a directory whose parent is /dev
+It finds components using find_inode() scanning the 3 inode slots; anything
+deeper or missing returns -ENOENT/-EINVAL. fs_find checks RAM inodes first;
+if dir is /dev and type != FS_DIR, it also scans fstab names and returns
+FS_DEV_BASE+i for matching gpio names. Type filter values:
+  FS_ANY = -1, FS_FILE = 0, FS_DIR = 1.
+
+API reference
+-------------
+void fs_init(void)
+  Initializes root and /dev inodes and prints three boot messages:
+  Kernel initialized, Filesystem mounted, Ready for commands.
+
+struct inode *fs_inode(int inum)
+  Returns pointer to inode 0..2 or NULL.
+
+int fs_is_dev(int id) / const char *fs_dev_name(int id) / int fs_dev_pin(int id)
+  Device range test and fstab lookups.
+
+void fs_dir_name(int inum, char *buf, int buf_len)
+  Formats directory path as described above.
+
+int fs_find(const char *dir, const char *name, enum fs_node_type type)
+  Finds a RAM inode (or dev id) matching name in directory path. Returns id
+  >= 0 or -ENOENT.
+
+int fs_create(const char *dir, const char *name, int is_dir)
+  Rejects existing names (-EEXIST); allocates first free inode slot and
+  initializes name/parent/meta; returns inode number or -ENOSPC/-EINVAL.
+
+int fs_write_buf(int id, const char *buf, int len)
+  Rejects devices (-ENODEV), invalid/free inode/negative length (-EINVAL),
+  and lengths > 217 (-ENOSPC). Frees previous chain, allocates blocks for
+  ceil(len/31) blocks, links them, copies bytes. Returns 0 or negative errno.
+
+int fs_read(int id, int pos, char *buf, int len)
+  Walks block chain to byte offset pos, copies up to len bytes stopping at
+  NUL or end, returns bytes copied (0 at EOF) or -EINVAL on bad args.
+
+Inline helpers in filesystem.h:
+  inode_parent(ip)   parent bits
+  inode_is_dir(ip)   dir flag test
+  inode_is_free(ip)  name[0]=='\0'
+
+Internal helpers in filesystem.c:
+  inode_first_block / inode_set_first_block  meta bit packing
+  inode_init        copy name up to 6 chars, set parent/dir/block=none
+  append_str        bounded path concatenation
+  find_inode        scan 3 slots for parent/name/type match
+  fs_dir_inum       temporary directory string resolver
+  free_chain        walk next links, clear bitmap bits
+  alloc_block       first free bit, zero block data, return index or -ENOSPC
+
+Limits and behavior notes
+-------------------------
+- Names: 6 characters max; longer names are truncated by inode_init and
+  comparisons are exact on stored names.
+- Only one persistent user file slot exists beyond root and /dev; sys_open
+  with SYS_O_CREATE creates it in the current directory if free and relative.
+- No hard links, symlinks, timestamps, permissions, uid/gid, rename, unlink,
+  mount table, persistence, or indirect blocks.
+- Filesystem is lost on reset; QEMU/CH32 boot always reinitializes.
+- fs_write_buf overwrite semantics match shell echo "> file": old content
+  blocks are freed and the whole new buffer replaces content.
+- A device read/write is handled in kernel syscalls, not in filesystem.c;
+  filesystem only identifies dev ids and returns pin numbers.
