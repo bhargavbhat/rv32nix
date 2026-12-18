@@ -6,19 +6,18 @@ Overview
 src/process.c/.h provide a minimal cooperative scheduler with four process
 slots, fixed-action signals, and a 1 ms IRQ-flag quantum. Kernel state lives
 in struct kctx (K region), process stacks/user globals in struct uctx
-(U region). src/board/switch.s has the RV32E context switch and trampoline.
+(U region). ISA context switch/trampoline are in src/isa/riscv/switch.s.
 
 Files
 -----
 src/process.h/.c   constants, PCB layout, process table, sched(), signals
 src/kctx.h         kernel context struct (PCBs, FS pool, HAL state, sched)
-src/userland.h     uctx struct (stacks, input/argv/name buffers)
-src/board/switch.s ctx_switch() and proc_trampoline() RV32E assembly
+src/userland.h     uctx struct (stacks, input/argv/scratch buffers)
+src/isa.h          ISA seam; src/isa/riscv/ has RISC-V asm and isa_impl.h
 
 Constants
 ---------
-MAX_PROCS           = 4     pid 0 shell/fg + pids 1..3 bg slots
-PROC_SLOTS          = 4     array sizing in kctx (must be >= MAX_PROCS)
+MAX_PROCS           = 4     pid 0 shell/fg + pids 1..3 bg slots (pow2 mask)
 SHELL_STACK_SIZE    = 128   pid 0 shell stack in uctx.shell_stack
 PROC_STACK_SIZE     = 64    bytes per background stack (16 words)
 BG_STACK_COUNT      = 3     background stack slots in uctx.bg_stack
@@ -39,7 +38,7 @@ on CH32 / 0x80004000 in QEMU's 2 KB window):
     uint32_t bg_stack[3][16];        // offset 0x080, 3 x 64 B
     char input_buffer[32];           // offset 0x140
     char *shell_argv[6];             // offset 0x160, 24 B
-    char name_buf[8];                // offset 0x178, ls/getcwd scratch
+    char scratch_name[8];                // offset 0x178, ls/getcwd scratch
   };                                 // sizeof == 384 B
 kctx is 256 B at the top of K region (0x20000700..0x20000800 CH32,
 0x80004700..0x80004800 QEMU): reserve[40] then hal ptr + hal_state[4],
@@ -75,12 +74,13 @@ proc_init(int root_cwd):
   loops slots 0..MAX_PROCS-1, sets sp4/min_sp4 from stack size, cwd, states
   UNUSED, parent 0xFF, fd ids -1; sets procs[0].state=RUNNING, current_pid=0,
   sched_last_cycle=hal_ticks(), sched_quantum=0 if hal timer present else
-  hal->quantum_ticks, proc_switch_count=0, need_sched=0.
+  kctx.hal->quantum_ticks, proc_switch_count=0, need_sched=0.
 
 proc_spawn(void (*entry)(void)):
-  scans slots 1..MAX_PROCS-1 for UNUSED; frame = bg stack top - 3 words
-  {ra=proc_trampoline, s0=entry, s1=0}; p->sp4 = PROC_STACK_SIZE/4 - 3,
-  cwd = parent cwd, fds -1, state READY, parent current_pid.
+  scans slots 1..MAX_PROCS-1 for UNUSED; calls isa_ctx_init(top, entry) to
+  write the arch context frame and returns words used; p->sp4 =
+  PROC_STACK_SIZE/4 - used, cwd = parent cwd, fds -1, state READY,
+  parent current_pid.
   Returns pid >= 1 or -ENOSPC when all three bg slots are occupied.
 
 proc_exit(int status):
@@ -95,15 +95,16 @@ proc_kill(int pid, int sig):
   validates sig 0..7 and live slot (not UNUSED/ZOMBIE), else -ESRCH; sets
   pending bit. Delivery happens at target's next sched() entry.
 
-Context switch (RV32E / ilp32e)
--------------------------------
-The ilp32e ABI has only ra, sp, s0, s1 callee-saved. ctx_switch() in
-board/switch.s saves ra/s0/s1 on old stack, stores old sp offset (from
-stack base) to *old_sp4, loads new sp = new_base + sp4*4, restores and rets.
-First switch to a spawned proc restores the fake frame and rets into
-proc_trampoline, which calls entry(s0) with ra=trampoline; if entry returns,
-trampoline calls proc_exit(0). Syscalls can call sched() inside entry
-normally; callee-saved state is preserved by ctx_switch.
+Context switch and ISA seam (RV32E reference)
+---------------------------------------------
+ISA primitives live in src/isa.h + src/isa/riscv/isa_impl.h. isa_ctx_switch
+(RV32E) saves ra/s0/s1 on the old stack, stores old sp offset from stack base
+to *old_sp4, loads new sp = new_base + sp4*4, restores and rets. First switch
+to a spawned proc restores the frame built by isa_ctx_init and rets into
+isa_proc_trampoline, which calls entry(s0) with ra=trampoline; if entry
+returns, trampoline calls proc_exit(0). Core process.c contains no asm;
+other ISAs provide their own isa_impl.h/context/trap startup under
+src/isa/<isa>/ and board linker scripts. See docs/porting.txt.
 
 Scheduler
 ---------
@@ -135,7 +136,8 @@ Yield points:
 -------------------------------------
 hal_ops carries quantum_ticks (compile-time const per backend: QEMU mcycle
 ~2,200,000; CH32 SysTick HCLK/8 = 6,000), timer_enable() (NULL = poll-only)
-and timer_irq(code) (validate/rearm, return 1 if handled). proc_init caches
+and timer_irq(code) (validate/rearm, return 1 if handled); board selects one
+hal_ops via Makefile, hal.c binds kctx.hal. proc_init caches
 quantum_ticks in kctx.sched_quantum, or 0 when timer_enable exists (IRQ
 sentinel: skips hal_ticks comparison, relies on kctx.need_sched).
 Poll-only compare: (hal_ticks() - sched_last_cycle) >= sched_quantum
@@ -147,7 +149,7 @@ HCLK/8 (6 MHz), CMP=5999, PFIC IRQ 12 (WCH ch32v00x.h: SysTick_IRQn=12,
 IENR0 at PFIC+0x100; not yet run on hardware); its IRQ handler solely
 advances hal_state[0] (SR cleared by write), tick_now reads hi+CNT with
 no double-count. Traps run on the 128 B istack at K base (mscratch swap in
-trap_entry, which also checks sp >= _istack_bottom and halts if underflow);
+src/isa/riscv/trap.s, which also checks sp >= _istack_bottom and halts if underflow);
 traps never grow a process stack. No interrupt masking is needed: the
 handler touches only kctx.need_sched, irq_count and backend timer state.
 
@@ -166,3 +168,5 @@ Limitations and extension points
   No priorities, sleep queues, fork, exec, or argv passing. Only process 0
   has a caller in release builds unless a future applet spawns bg jobs.
 - No probe task is linked; proc_switch_count remains observable via gdb.
+- Core C/H has no inline asm; all ISA/board code is behind isa.h/HAL and
+  documented in docs/porting.txt.

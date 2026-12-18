@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-#include "hal.h"
+#include "hal_core.h"
 #include "syscall.h"
 
 
@@ -24,7 +24,7 @@ static inline void console_write_line(const char *s)
     console_write(s);
     console_newline();
 }
-static inline void console_write_hex(unsigned long u)
+static inline void console_write_hex(uint32_t u)
 {
     char rev[16];
     int n = 0;
@@ -48,4 +48,4 @@ int strcmp(const char *a, const char *b);
 int str_cat(char *dst, int pos, int len, const char *src);
 void printk(const char *msg);
 void panic(const char *msg);
-void trap_handler(struct trap_frame *frame);
+void trap_handler(void);

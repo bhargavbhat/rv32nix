@@ -3,6 +3,7 @@
 #include "userland.h"
 #include "process.h"
 #include "syscall.h"
+#include "isa.h"
 
 extern char _stext;
 extern char _etext;
@@ -112,18 +113,17 @@ static void trap_halt(uint32_t cause, uint32_t mepc, uint32_t mtval)
 
 struct kctx kctx;
 
-void trap_handler(struct trap_frame *frame)
+void trap_handler(void)
 {
-    uint32_t cause = csr_read_mcause();
-    (void)frame;
-    if ((int32_t)cause < 0 && kctx.hal && kctx.hal->timer_irq &&
-            kctx.hal->timer_irq(cause & 0xFFu))
+    uint32_t cause = isa_trap_cause();
+    if (isa_trap_is_irq(cause) && kctx.hal && kctx.hal->timer_irq &&
+            kctx.hal->timer_irq(isa_trap_code(cause)))
     {
         kctx.irq_count++;
         kctx.need_sched = 1;
         return;
     }
-    trap_halt(cause, csr_read_mepc(), csr_read_mtval());
+    trap_halt(cause, isa_trap_epc(), isa_trap_info_word());
 }
 
 int str_cat(char *dst, int pos, int len, const char *src)
@@ -270,7 +270,7 @@ __attribute__((noinline)) int sys_read(int fd, char *buf, int len)
 int sys_readdir(const char *path, int index, char *name, int name_len, int *is_dir)
 {
     struct proc *p = proc_current();
-    int dir_inum, i, count = 0;
+    int dir_inum;
     sched(0);
     if (name == 0 || name_len <= 0)
         return -EINVAL;
@@ -284,36 +284,7 @@ int sys_readdir(const char *path, int index, char *name, int name_len, int *is_d
         dir_inum = fs_find(proc_current()->cwd, path, FS_DIR);
     if (dir_inum < 0)
         return dir_inum;
-    for (i = 0; i < FS_MAX_INODES; i++)
-    {
-        struct inode *ip = fs_inode(i);
-        if (i != FS_ROOT_INUM && !inode_is_free(ip) && inode_parent(ip) == dir_inum)
-        {
-            if (count == index)
-            {
-                str_cat(name, 0, name_len, ip->name);
-                if (is_dir)
-                    *is_dir = inode_is_dir(ip);
-                return 1;
-            }
-            count++;
-        }
-    }
-    if (dir_inum == FS_DEV_INUM)
-    {
-        for (i = 0; i < FS_DEV_COUNT; i++)
-        {
-            if (count == index)
-            {
-                fs_dev_name(FS_DEV_BASE + i, name, name_len);
-                if (is_dir)
-                    *is_dir = 0;
-                return 1;
-            }
-            count++;
-        }
-    }
-    return 0;
+    return fs_readdir(dir_inum, index, name, name_len, is_dir);
 }
 
 int sys_chdir(const char *path)

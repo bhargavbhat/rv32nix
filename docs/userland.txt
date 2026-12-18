@@ -13,14 +13,22 @@ hal.h, filesystem.h, or process.h.
 Files
 -----
 src/userland.c    shell, tokenizer, applet table, local string/output helpers
-src/userland.h    void userland_run(void); entry called by kernel main
+src/userland.h    uctx layout, shared constants, userland_run() prototype
 
-Constants (local enum in userland.c)
-------------------------------------
-SHELL_MAX_ARGS = 8     max words in one command line (last slot for NULL)
-INPUT_LEN      = 32    line editing input buffer size
-LINE_LEN       = 32    echo text build buffer size
-NAME_LEN       = 8     readdir name buffer size (fits 6-char + NUL names)
+Constants (userland.h)
+----------------------
+SHELL_MAX_ARGS   = 6   max words in one command line (last slot for NULL)
+INPUT_LEN        = 32  line input buffer size (uctx.input_buffer)
+NAME_LEN         = 8   readdir/cwd scratch size (fits 6-char + NUL names)
+SHELL_STACK_SIZE = 128 shell stack size
+PROC_STACK_SIZE  = 64  background stack size
+BG_STACK_COUNT   = 3   background stack slots
+
+struct uctx (384 B .ubss, U region base):
+  shell_stack[32] 128 B, bg_stack[3][16] 192 B, input_buffer[32] 32 B,
+  shell_argv[6] 24 B, scratch_name[8] 8 B
+Userland accesses its stacks/globals through uctx; it includes only
+syscall.h and userland.h.
 
 Local helpers
 -------------
@@ -31,8 +39,9 @@ uline(s)           uputs(s) then sys_write "\r\n"
 Shell startup prints:
   \n--- rv32nix v1.0 (RV32E+Zicsr) ---
   Applets: ls pwd cd echo cat
-  root@rv32nix:<cwd># 
-Prompt is built with sys_getcwd() into a 16-byte buffer.
+  root@rv32nix:<cwd>#
+Prompt uses sys_getcwd() into uctx.scratch_name (8 bytes; current FS cwd paths
+fit, longer future paths would truncate).
 
 Applet dispatch (busybox style)
 -------------------------------
@@ -72,7 +81,8 @@ Applet: ls
 cmd_ls(argc, argv):
   path = (argc > 1) ? argv[1] : ""  (empty = current directory)
   loops index = 0,1,2,... calling:
-    sys_readdir(path, index, name, sizeof(name), &is_dir)
+    sys_readdir(path, index, name, sizeof(uctx.scratch_name), &is_dir)
+  (name aliases uctx.scratch_name)
   rc < 0: prints "not found" and returns rc
   rc == 0: end of listing
   rc == 1: prints name followed by "/  " for dirs or "  " for files
@@ -99,24 +109,22 @@ Applet: echo
 ------------
 cmd_echo(argc, argv):
   - scans argv[1..] for token ">"; first match becomes redir index.
-  - if ">" has no following filename: prints
-    "usage: echo"
-  - builds text from argv[1..redir-1] (or all args when no redirect), inserting
-    one space between words, truncated to LINE_LEN-1 bytes.
-  - no redirect: uline(text) to stdout.
+  - if ">" has no following filename: prints "usage: echo".
+  - no redirect: streams argv[1..] to stdout, one space between words,
+    ending with "\r\n".
   - redirected:
-      fd = sys_open(argv[redir+1], SYS_O_WRITE | SYS_O_CREATE)
-      if fd < 0 -> "not found"
-      sys_write(fd, text, len)
-      sys_close(fd)
-      if write failed -> "No space."
+      fd = sys_open(argv[redir+1], SYS_O_WRITE | SYS_O_CREATE | SYS_O_TRUNC)
+      if fd < 0 -> "not found", return error.
+      streams argv[1..redir-1] with single spaces through sys_write(fd, ...)
+      sys_close(fd); write error -> "not available"
 The kernel handles the target type:
-  - RAM file (created in cwd if missing and relative): overwrites content.
+  - RAM file (created in cwd if missing and relative): TRUNC empties it
+    first, then writes at position 0.
   - /dev/gpioN device: first char '1' drives HIGH, anything else LOW, and
     configures pin as OUTPUT.
 Examples:
   echo hello world              -> hello world
-  echo hello > note             -> creates/overwrites RAM file note
+  echo hello > note             -> creates/replaces RAM file note
   echo 1 > gpio2                (in /dev)
   echo 1 > /dev/gpio13          (absolute from anywhere)
 
@@ -127,12 +135,11 @@ cmd_cat(argc, argv):
   - for each argv token: token "<" consumes the next token as path; missing
     target after "<" prints "usage: cat" and returns.
   - sys_open(path, SYS_O_READ); if fd < 0 print "not found" and continue.
-  - loop sys_read(fd, buf, sizeof(buf)) while n > 0:
-      sys_write(SYS_FD_STDOUT, buf, n)
+  - loop sys_read(fd, &ch, 1) while > 0: sys_write(stdout, &ch, 1)
   - sys_close(fd); emit CRLF.
 For GPIO devices the kernel returns ASCII '0' or '1' once, so cat shows
-status (e.g. "1"). For RAM files it streams stored text. Multiple files are
-processed in sequence.
+status (e.g. "1"). For RAM files it streams stored text one byte at a time.
+Multiple files are processed in sequence.
 
 Path and file capabilities
 --------------------------
@@ -147,6 +154,7 @@ Path and file capabilities
 Exit status / process interaction
 ---------------------------------
 Applets return int but run_command ignores the value; the shell process never
-calls sys_exit. sys_spawn/sys_yield/sys_exit prototypes exist in syscall.h
-for future multicall process spawning. Currently only kernel main spawns the
-QEMU-only standby probe task.
+calls sys_exit. sys_spawn/sys_yield/sys_exit/sys_wait prototypes exist in
+syscall.h for future foreground/background job spawning, but userland has no
+spawn caller yet. Only the shell (pid 0) runs in release builds; pid 1..3
+are background slots. No probe task is linked.

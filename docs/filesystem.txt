@@ -37,9 +37,9 @@ current syscall-only API.
 Block pool:
   FS_BLOCK_BYTES = 32, FS_BLOCK_DATA_BYTES = 31
   struct block { int8_t next; char data[31]; }  = 32 bytes
-  FS_POOL_BLOCKS = 7 blocks (224 bytes)
-  FS_BLOCK_NONE = 7 sentinel (block indexes 0..2 in use, 7 = none)
-  static uint8_t block_pool_used: bitmap bit i = block i allocated
+  FS_POOL_BLOCKS = 3 blocks (96 bytes)
+  FS_BLOCK_NONE = 7 sentinel (block indexes 0..2; 7 = none)
+  kctx.block_pool_used: bitmap bit i = block i allocated
 File data is stored as a linked chain of block indexes. Each block holds 31
 usable text bytes (NUL-terminated; alloc_block zeroes data). Max file size:
   FS_MAX_FILE_BYTES = FS_POOL_BLOCKS * FS_BLOCK_DATA_BYTES = 3 * 31 = 93 B
@@ -81,16 +81,15 @@ for a directory inode:
 It appends into a caller buffer of buf_len bytes and NUL-terminates, using
 a tiny append helper; output is truncated rather than overflowing.
 
-fs_find(dir, name, type) and fs_create(dir, name, is_dir) take directory
-path strings. The static helper fs_dir_inum(dir) accepts:
-  "/"            root
-  "/dev/"        /dev
-  "/<name>/"     a directory whose parent is root, or
-  "/dev/<name>/" a directory whose parent is /dev
-It finds components using find_inode() scanning the 3 inode slots; anything
-deeper or missing returns -ENOENT/-EINVAL. fs_find checks RAM inodes first;
-if dir is /dev and type != FS_DIR, it also parses gpioN names and returns
-FS_DEV_BASE+i for matching gpio names. Type filter values:
+fs_find(cwd_inum, path, type) resolves a path string from cwd_inum (or
+root if path starts with "/"), handling ".", "..", repeated "/", and
+components by scanning the 3 inode slots with find_inode_span(). Paths
+deeper than one child directory or missing entries return -ENOENT/-EINVAL;
+names longer than 6 chars return -ENAMETOOLONG. If the current directory is
+/dev and the component is not a RAM inode, gpioN names are parsed and return
+FS_DEV_BASE+i. fs_create(cwd_inum, name, is_dir) accepts only a single
+name (no '/'), rejects existing RAM or /dev/gpioN names with -EEXIST, and
+allocates the first free inode or returns -ENOSPC. Type filter values:
   FS_ANY = -1, FS_FILE = 0, FS_DIR = 1.
 
 API reference
@@ -126,6 +125,11 @@ int fs_write_at(int id, int pos, const char *buf, int len) / int fs_truncate(int
 int fs_read(int id, int pos, char *buf, int len)
   Walks block chain to byte offset pos, copies up to len bytes stopping at
   NUL or end, returns bytes copied (0 at EOF) or -EINVAL on bad args.
+
+int fs_readdir(int dir_inum, int index, char *name, int name_len, int *is_dir)
+  Enumerates RAM inodes whose parent is dir_inum (skipping root), then valid
+  /dev device entries (hal_gpio_valid(pin), generated gpioN names). Returns 1
+  on entry, 0 at end; kernel sys_readdir handles pointer/path validation.
 
 Inline helpers in filesystem.h:
   inode_parent(ip)   parent bits

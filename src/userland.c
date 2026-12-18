@@ -19,8 +19,12 @@ static int cmd_cat(int argc, char **argv);
 
 static const struct applet applets[] =
 {
-    {"ls", cmd_ls}, {"pwd", cmd_pwd}, {"cd", cmd_cd},
-    {"echo", cmd_echo}, {"cat", cmd_cat}, {0, 0}
+    {.name = "ls", .main = cmd_ls},
+    {.name = "pwd", .main = cmd_pwd},
+    {.name = "cd", .main = cmd_cd},
+    {.name = "echo", .main = cmd_echo},
+    {.name = "cat", .main = cmd_cat},
+    {.name = 0, .main = 0}
 };
 
 static int scmp(const char *a, const char *b)
@@ -60,12 +64,12 @@ static __attribute__((always_inline)) inline void uline(const char *s)
 static int cmd_ls(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : "";
-    char *name = uctx.name_buf;
+    char *name = uctx.scratch_name;
     int index = 0, found = 0;
     for (;;)
     {
         int is_dir = 0;
-        int rc = sys_readdir(path, index, name, sizeof(uctx.name_buf), &is_dir);
+        int rc = sys_readdir(path, index, name, sizeof(uctx.scratch_name), &is_dir);
         if (rc < 0)
         {
             uline("not found");
@@ -86,8 +90,8 @@ static int cmd_ls(int argc, char **argv)
 
 static void put_cwd(void)
 {
-    sys_getcwd(uctx.name_buf, sizeof(uctx.name_buf));
-    uputs(uctx.name_buf);
+    sys_getcwd(uctx.scratch_name, sizeof(uctx.scratch_name));
+    uputs(uctx.scratch_name);
 }
 
 static int cmd_pwd(int argc, char **argv)

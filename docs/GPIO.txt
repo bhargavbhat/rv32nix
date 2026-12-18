@@ -75,8 +75,8 @@ CH32V003 port bases and register behavior:
   ch32_gpio_read returns (INDR >> bit) & 1; for output pins the hardware latch
   is reflected through INDR on real hardware; QEMU backend mirrors readback
   selection explicitly (see below).
-  CH32 backend has no PWM/TIM2 support; only console, GPIO, SysTick ticks and
-  uptime. It is compile/link-verified against ch32v003.ld, not hardware-run.
+  CH32 backend has no PWM/TIM2 support; only console, GPIO and SysTick ticks.
+  It is compile/link-verified against ch32v003.ld, not hardware-run.
 
 QEMU virt backend GPIO stub
 ---------------------------
@@ -97,7 +97,8 @@ QEMU GPIO register semantics:
   Reset state: all bytes zero (MODE=input, OUT=0, IN=0).
 
 All 16 pins (gpio0..gpio15) exist under /dev in QEMU and use the same
-abstract pin numbering as CH32 (up to MAX_PINS). QEMU does not reserve pins
+abstract pin numbering as CH32 (up to MAX_PINS). hal_ops.gpio_valid reports
+valid pins; fs_readdir skips invalid pins (CH32 pin15 is unmapped). QEMU does not reserve pins
 for UART; its console is a separate NS16550A device.
 
 Testing GPIO in QEMU

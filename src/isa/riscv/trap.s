@@ -11,7 +11,6 @@ trap_entry:
     sw x5, 8(sp)
     la x5, _istack_bottom
     bltu sp, x5, trap_bad
-    mv a0, sp
     call trap_handler
     .irp r, 1,3,4,5,6,7,8,9,10,11,12,13,14,15
     lw x\r, \r*4(sp)

@@ -17,7 +17,7 @@ struct uctx
     uint32_t bg_stack[BG_STACK_COUNT][PROC_STACK_SIZE / 4];
     char input_buffer[INPUT_LEN];
     char *shell_argv[SHELL_MAX_ARGS];
-    char name_buf[NAME_LEN];
+    char scratch_name[NAME_LEN];
 };
 
 typedef char uctx_size_ok[(sizeof(struct uctx) == 384) ? 1 : -1];

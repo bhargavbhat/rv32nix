@@ -48,40 +48,10 @@ def elf_metrics(elf):
 def build_ch32_metrics():
     tmp = tempfile.mkdtemp(prefix="rv32nix-ch32-")
     try:
-        shutil.copytree(os.path.join(ROOT, "src"), os.path.join(tmp, "src"))
-        src_dir = os.path.join(tmp, "src")
-        hal = os.path.join(src_dir, "hal.h")
-        with open(hal) as f:
-            hal_text = f.read()
-        hal_text = hal_text.replace("HAL_PLATFORM_QEMU_VIRT;", "HAL_PLATFORM_CH32V003;")
-        with open(hal, "w") as f:
-            f.write(hal_text)
-        arch = ["-march=rv32e_zicsr", "-mabi=ilp32e"]
-        cflags = arch + ["-std=c99", "-pedantic", "-Os", "-ffreestanding",
-                         "-fno-builtin", "-ffunction-sections", "-fdata-sections",
-                         "-I" + src_dir, "-Wall", "-Wextra", "-Werror", "-flto",
-                         "-msmall-data-limit=512", "-mrelax"]
-        objs = []
-        asm_files = ["board/start.s", "board/trap.s", "board/switch.s"]
-        c_files = ["kernel.c", "userland.c", "filesystem.c", "process.c", "hal.c",
-                   "board/qemu-riscv32/hal_qemu.c", "board/ch32v003/hal_ch32v003.c"]
-        for index, rel in enumerate(asm_files + c_files):
-            src = os.path.join(src_dir, rel)
-            obj = os.path.join(tmp, f"obj{index}.o")
-            flags = arch if rel.endswith(".s") else cflags
-            subprocess.run([CC] + flags + ["-c", src, "-o", obj], check=True,
-                           capture_output=True, text=True)
-            objs.append(obj)
-        libgcc = subprocess.check_output(
-            [CC, "-march=rv32e", "-mabi=ilp32e", "-print-libgcc-file-name"],
-            text=True).strip()
-        out_elf = os.path.join(tmp, "rv32nix-ch32.elf")
         subprocess.run(
-            [CC] + arch + ["-nostdlib", "-Wl,-m,elf32lriscv",
-                           "-Wl,-T," + os.path.join(src_dir, "board", "ch32v003", "ch32v003.ld"),
-                           "-Wl,--gc-sections", "-flto", "-o", out_elf] +
-            objs + [libgcc], check=True, capture_output=True, text=True)
-        return elf_metrics(out_elf)
+            ["make", "-s", "-C", ROOT, "BOARD=ch32v003", "BUILD_DIR=" + tmp, "all"],
+            check=True, capture_output=True, text=True)
+        return elf_metrics(os.path.join(tmp, "rv32nix.elf"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -1,8 +1,9 @@
 #include "rv32nix.h"
+#include "isa.h"
 #include "process.h"
 
-extern void ctx_switch(uint8_t *old_sp4, uintptr_t stack_base, uintptr_t new_sp);
-extern void proc_trampoline(void);
+typedef char stack_align_ok[((SHELL_STACK_SIZE % ISA_STACK_ALIGN == 0) &&
+                                                                        (PROC_STACK_SIZE % ISA_STACK_ALIGN == 0)) ? 1 : -1];
 
 static uintptr_t proc_stack_base(int pid)
 {
@@ -41,13 +42,12 @@ void proc_init(int root_cwd)
 
 static __attribute__((always_inline)) inline void sample_sp(void)
 {
-    uint32_t sp;
+    uintptr_t sp = isa_read_sp();
     uintptr_t base = proc_stack_base(kctx.current_pid);
     uint8_t off4;
-    __asm__ volatile("mv %0, sp" : "=r"(sp));
-    if ((uintptr_t)sp < base || (uintptr_t)sp > base + proc_stack_size(kctx.current_pid))
+    if (sp < base || sp > base + proc_stack_size(kctx.current_pid))
         panic("stack fault");
-    off4 = (uint8_t)(((uintptr_t)sp - base) >> 2);
+    off4 = (uint8_t)((sp - base) >> 2);
     if (off4 < kctx.procs[kctx.current_pid].min_sp4)
         kctx.procs[kctx.current_pid].min_sp4 = off4;
 }
@@ -87,12 +87,9 @@ int proc_spawn(void (*entry)(void))
         if (kctx.procs[i].state == PROC_UNUSED)
         {
             uint32_t *top = &uctx.bg_stack[i - 1][PROC_STACK_SIZE / 4];
-            uint32_t *frame = top - 3;
             struct proc *p = &kctx.procs[i];
-            frame[0] = (uint32_t)(uintptr_t)proc_trampoline;
-            frame[1] = (uint32_t)(uintptr_t)entry;
-            frame[2] = 0;
-            p->sp4 = (uint8_t)(PROC_STACK_SIZE / 4 - 3);
+            uint8_t used = isa_ctx_init(top, entry);
+            p->sp4 = (uint8_t)(PROC_STACK_SIZE / 4 - used);
             p->cwd = kctx.procs[kctx.current_pid].cwd;
             p->pending = 0;
             p->blocked = 0;
@@ -235,7 +232,7 @@ void sched(int force)
             if (kctx.sched_quantum != 0)
                 kctx.sched_last_cycle = hal_ticks();
             kctx.proc_switch_count++;
-            ctx_switch(&kctx.procs[prev_pid].sp4, kctx.sched_prev_base, kctx.sched_new_sp);
+            isa_ctx_switch(&kctx.procs[prev_pid].sp4, kctx.sched_prev_base, kctx.sched_new_sp);
             return;
         }
     }

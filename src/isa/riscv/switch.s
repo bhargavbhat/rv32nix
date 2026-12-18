@@ -1,6 +1,6 @@
     .section .text
-    .globl ctx_switch
-ctx_switch:
+    .globl isa_ctx_switch
+isa_ctx_switch:
     addi sp, sp, -12
     sw ra, 0(sp)
     sw s0, 4(sp)
@@ -15,8 +15,8 @@ ctx_switch:
     addi sp, sp, 12
     ret
 
-    .globl proc_trampoline
-proc_trampoline:
+    .globl isa_proc_trampoline
+isa_proc_trampoline:
     jalr ra, s0, 0
     li a0, 0
     call proc_exit

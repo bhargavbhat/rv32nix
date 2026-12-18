@@ -18,23 +18,23 @@ src/userland.h   shell entry point used only by main
 Entry point and boot order
 --------------------------
 main() runs:
-  1. hal_init()        select backend from HAL_PLATFORM and init console
+  1. hal_init()        bind kctx.hal=&hal_ops and init console/timer
   2. fs_init()         seed root and /dev inodes, print boot messages
   3. proc_init()       set up process 0 (shell) with cwd = FS_ROOT_INUM
   4. userland_run()    run the busybox-style shell forever
 
 Trap handling
 -------------
-trap.s swaps sp with mscratch (into the dedicated 128 B istack at K
-base), subtracts 64 B, saves x1,x3..x15 (and original sp at x2 slot),
-checks sp >= _istack_bottom (underflow branches to trap_bad, a j . halt),
-moves a0 = frame pointer, calls trap_handler(), restores registers and
-mrets. rv32nix uses machine mode only; mepc/mcause/mtval/mcycle are read
-with Zicsr helpers in hal.h.
+src/isa/riscv/trap.s swaps sp with mscratch (dedicated 128 B istack at K
+base), subtracts 64 B, saves x1,x3..x15, checks sp >= _istack_bottom
+(underflow branches to trap_bad, a j . halt), calls the generic
+trap_handler(), restores registers and mrets. ISA-specific cause/epc/info
+are read through src/isa.h helpers (RISC-V mcause/mepc/mtval in
+src/isa/riscv/isa_impl.h).
 
-trap_handler() first checks for a timer interrupt: if mcause is an
-interrupt and kctx.hal->timer_irq(cause code) returns 1 (QEMU CLINT MTIP
-code 7; CH32 SysTick code 12 via PFIC), it bumps kctx.irq_count, sets
+trap_handler() checks isa_trap_is_irq(cause); if true and
+kctx.hal->timer_irq(isa_trap_code(cause)) returns 1 (QEMU CLINT MTIP code 7;
+CH32 SysTick code 12 via PFIC), it bumps kctx.irq_count, sets
 kctx.need_sched = 1, and returns. The actual switch happens later at the
 next sched() point; the handler never touches the process table. Any
 other trap is a fault: trap_halt() prints
@@ -72,9 +72,9 @@ Userland does not include rv32nix.h; it uses sys_write(SYS_FD_STDOUT, ...).
 errno values
 ------------
 Kernel/internal calls return -ERRNO on failure using the small enum in
-rv32nix.h:
-  ENOENT=2, EBADF=9, EEXIST=17, ENODEV=19, EINVAL=22, ENOSPC=28,
-  ENAMETOOLONG=36
+syscall.h:
+  ENOENT=2, ESRCH=3, EBADF=9, EFAULT=14, EEXIST=17, ENODEV=19,
+  ENOTDIR=20, EINVAL=22, ENOSPC=28, ENAMETOOLONG=36
 
 Syscall model
 -------------
@@ -96,8 +96,9 @@ Syscall reference
 -----------------
 int sys_open(const char *path, int flags)
   Resolves a file or device node. flags: SYS_O_READ(0), SYS_O_WRITE(1),
-  SYS_O_CREATE(2). On missing relative path with CREATE, calls fs_create()
-  in the current directory. Allocates a proc fd slot; returns fd or -errno
+  SYS_O_CREATE(2), SYS_O_TRUNC(4). On missing relative path with CREATE,
+  calls fs_create() in the current directory; TRUNC empties an existing
+  non-device file. Allocates a proc fd slot; returns fd or -errno
   (-ENOENT/-ENOSPC/-EBADF etc).
 
 int sys_read(int fd, char *buf, int len)
@@ -115,9 +116,10 @@ int sys_close(int fd)
 
 int sys_readdir(const char *path, int index, char *name, int name_len,
                 int *is_dir)
-  path empty/NULL means cwd. Enumerates RAM inodes whose parent is the target
-  directory (skipping root itself), then generated /dev entries when target is
-  FS_DEV_INUM. Returns 1 on entry, 0 at end, negative errno on bad path/args.
+  Validates pointers/path, resolves the directory, and calls
+  fs_readdir(dir_inum, index, ...). Filesystem enumerates RAM inodes then
+  valid /dev gpio entries (hal_gpio_valid), returning 1 on entry, 0 at end,
+  negative errno on bad path/args.
 
 int sys_chdir(const char *path)
   NULL/empty/"..": root (FS_ROOT_INUM). Otherwise resolves FS_DIR; sets
@@ -171,7 +173,7 @@ All mutable kernel state is packed into struct kctx (256 B, kctx.h) at
 the top of the K region (K = istack 128 B + kctx 256 B = 384 B). Process
 stacks and userland globals live in struct uctx (384 B, userland.h) at
 the base of the U region: shell stack 128 B, 3 x 64 B bg stacks,
-input_buffer 32, shell_argv 24, name_buf 8. K and U are separated by a
+input_buffer 32, shell_argv 24, scratch_name 8. K and U are separated by a
 1280 B unlinked gap (see build.txt memory report). Syscall pointer
 protection: read-only args must lie in text/rodata or uctx; writable
 buffers must lie in the caller's own stack slot (proc_stack_ok) or the

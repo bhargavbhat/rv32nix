@@ -386,6 +386,43 @@ int fs_truncate(int id)
     return 0;
 }
 
+int fs_readdir(int dir_inum, int index, char *name, int name_len, int *is_dir)
+{
+    int i, count = 0;
+    for (i = 0; i < FS_MAX_INODES; i++)
+    {
+        struct inode *ip = &kctx.inode_list[i];
+        if (i != FS_ROOT_INUM && !inode_is_free(ip) && inode_parent(ip) == dir_inum)
+        {
+            if (count == index)
+            {
+                str_cat(name, 0, name_len, ip->name);
+                if (is_dir)
+                    *is_dir = inode_is_dir(ip);
+                return 1;
+            }
+            count++;
+        }
+    }
+    if (dir_inum == FS_DEV_INUM)
+    {
+        for (i = 0; i < FS_DEV_COUNT; i++)
+        {
+            if (!hal_gpio_valid(i))
+                continue;
+            if (count == index)
+            {
+                fs_dev_name(FS_DEV_BASE + i, name, name_len);
+                if (is_dir)
+                    *is_dir = 0;
+                return 1;
+            }
+            count++;
+        }
+    }
+    return 0;
+}
+
 int fs_read(int id, int pos, char *buf, int len)
 {
     int b, i = 0, off = pos;

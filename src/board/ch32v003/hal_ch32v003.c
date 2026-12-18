@@ -1,4 +1,5 @@
 #include "hal.h"
+#include "kctx.h"
 
 enum
 {
@@ -27,6 +28,8 @@ enum
     CH32_GPIO_BSHR_RESET_SHIFT = 16
 };
 static const uint32_t CH32_SYSTICK_BASE = 0xE000F000u;
+static const uint32_t CH32_SYSCLK_HZ = 48000000u;
+static const uint32_t CH32_UART_BAUD = 115200u;
 
 enum
 {
@@ -64,7 +67,7 @@ static void ch32_console_init(void)
                 (CH32_GPIO_MODE_AF_PP_50MHZ << (CH32_USART1_TX_PIN * CH32_GPIO_PIN_BITS)) |
                 (CH32_GPIO_MODE_IN_FLOATING << (CH32_USART1_RX_PIN * CH32_GPIO_PIN_BITS));
     *ch32_reg16(CH32_USART1_BASE, CH32_USART_BRR) =
-        (uint16_t)((HAL_CH32_SYSCLK_HZ + HAL_CH32_UART_BAUD / 2u) / HAL_CH32_UART_BAUD);
+        (uint16_t)((CH32_SYSCLK_HZ + CH32_UART_BAUD / 2u) / CH32_UART_BAUD);
     *ch32_reg16(CH32_USART1_BASE, CH32_USART_CTLR1) =
         CH32_USART_CTLR1_UE | CH32_USART_CTLR1_TE | CH32_USART_CTLR1_RE;
 }
@@ -93,7 +96,8 @@ enum
     CH32_STK_STRE = 8,
     CH32_STK_FLAG_BITS = 1,
     CH32_FLAG_STARTED = 1,
-    CH32_FLAG_IRQ = 2
+    CH32_FLAG_IRQ = 2,
+    CH32_MIE_STIE = 1u << 12
 };
 static const uint32_t CH32_STK_PERIOD = 6000u;
 static const uint32_t CH32_PFIC_BASE = 0xE000E000u;
@@ -128,7 +132,7 @@ static void ch32_timer_enable(void)
     *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CTLR) =
         CH32_STK_STE | CH32_STK_STIE | CH32_STK_STRE;
     *ch32_reg32(CH32_PFIC_BASE, CH32_PFIC_IENR0_WORD) |= 1u << CH32_SYSTICK_IRQN;
-    __asm__ volatile("csrs mie, %0" ::"r"(0x1000u));
+    __asm__ volatile("csrs mie, %0" ::"r"(CH32_MIE_STIE));
     __asm__ volatile("csrs mstatus, 0x08");
 }
 static int ch32_timer_irq(uint32_t code)
@@ -205,16 +209,17 @@ static int ch32_gpio_read(int pin)
     return (int)((*ch32_reg32(p->port, CH32_GPIO_INDR) >> p->bit) & 1u);
 }
 
-const struct hal_ops hal_ops_ch32v003 =
+const struct hal_ops hal_ops =
 {
-    ch32_console_init,
-    ch32_console_putc,
-    ch32_console_getc,
-    ch32_ticks,
-    HAL_QUANTUM_MS * 6000u,
-    ch32_timer_enable,
-    ch32_timer_irq,
-    ch32_gpio_configure,
-    ch32_gpio_write,
-    ch32_gpio_read
+    .console_init = ch32_console_init,
+    .console_putc = ch32_console_putc,
+    .console_getc = ch32_console_getc,
+    .ticks = ch32_ticks,
+    .quantum_ticks = HAL_QUANTUM_MS * 6000u,
+    .timer_enable = ch32_timer_enable,
+    .timer_irq = ch32_timer_irq,
+    .gpio_configure = ch32_gpio_configure,
+    .gpio_write = ch32_gpio_write,
+    .gpio_read = ch32_gpio_read,
+    .gpio_valid = ch32_gpio_valid
 };

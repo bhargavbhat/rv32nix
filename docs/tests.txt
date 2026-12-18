@@ -123,15 +123,16 @@ Memory report (printed at end of test run)
 - elf_metrics(elf) parses `readelf -S -W` for .text/.data/.bss/.ubss:
   flash = text+data; static SRAM = data + bss + ubss (uctx+kctx, 640 B;
   istack NOLOAD is additional 128 B).
-- build_ch32_metrics() copies src/ to a temp dir, changes HAL_PLATFORM to
-  CH32V003 in the copy of hal.h, compiles all asm/C with the same flags and
-  links with board/ch32v003/ch32v003.ld, returns ELF metrics, removes temp.
+- build_ch32_metrics() runs `make -C ROOT BOARD=ch32v003 BUILD_DIR=<tmp>
+  all` (Makefile selects ISA/board sources, linker script and flags), then
+  parses the resulting ELF metrics and removes the temp dir.
 - Report prints QEMU and CH32 flash/static SRAM, QEMU main/standby stack
   high-water, gates (flash higher of QEMU/CH32 vs 16 KiB and 10 KiB soft
   gate; static SRAM vs 2 KiB; static+main HWM), and region usage (K/U 384).
-- Latest: QEMU flash 9764 B, static SRAM 640 B, HWM main 100/128 B
-  standby 0/64 B; CH32 flash 10200 B, static 640 B; regions K 384/384,
-  U 384/384 on both; 57/57 checks pass.
+- Latest: QEMU flash 9760 B, static SRAM 640 B, HWM main 108/128 B
+  standby 0/64 B; CH32 flash 10324 B, static 640 B; regions K 384/384,
+  U 384/384 on both; 57/57 checks pass (CH32 soft-gate overrun accepted
+  for this refactor pass).
 
 Known test constraints and debugging tips
 -----------------------------------------

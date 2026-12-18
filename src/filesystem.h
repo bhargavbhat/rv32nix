@@ -70,3 +70,4 @@ void fs_dir_name(int inum, char *buf, int buf_len);
 int fs_truncate(int id);
 int fs_write_at(int id, int pos, const char *buf, int len);
 int fs_read(int id, int pos, char *buf, int len);
+int fs_readdir(int dir_inum, int index, char *name, int name_len, int *is_dir);

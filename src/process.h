@@ -6,7 +6,6 @@
 enum
 {
     MAX_PROCS = 4,
-    PROC_SLOTS = 4,
     PROC_MAX_FDS = 2
 };
 enum
@@ -21,7 +20,7 @@ enum
 typedef char proc_stack_size_ok[(PROC_STACK_SIZE / 4 <= 255) ? 1 : -1];
 typedef char shell_stack_ok[(SHELL_STACK_SIZE / 4 <= 255) ? 1 : -1];
 typedef char proc_slots_ok[((MAX_PROCS - 1) <= BG_STACK_COUNT &&
-                                             MAX_PROCS <= PROC_SLOTS) ? 1 : -1];
+                                             (MAX_PROCS & (MAX_PROCS - 1)) == 0) ? 1 : -1];
 
 struct proc_fd
 {

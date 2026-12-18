@@ -1,4 +1,6 @@
 #include "hal.h"
+#include "kctx.h"
+#include "isa.h"
 
 static const uint32_t QEMU_UART_BASE = 0x10000000u;
 static volatile uint8_t *qemu_uart_reg(uint32_t offset)
@@ -31,7 +33,7 @@ static int qemu_console_getc(void)
 
 static uint32_t qemu_ticks(void)
 {
-    return csr_read_mcycle();
+    return isa_read_cycle();
 }
 
 static const uint32_t QEMU_CLINT_BASE = 0x02000000u;
@@ -49,10 +51,15 @@ static void qemu_timer_rearm(void)
     clint[QEMU_CLINT_MTIMECMP_WORD] = cmp_lo;
     clint[QEMU_CLINT_MTIMECMP_WORD + 1] = cmp_hi;
 }
+enum
+{
+    QEMU_MIE_MTIE = 1u << 7
+};
+
 static void qemu_timer_enable(void)
 {
     qemu_timer_rearm();
-    __asm__ volatile("csrs mie, %0" ::"r"(0x80u));
+    __asm__ volatile("csrs mie, %0" ::"r"(QEMU_MIE_MTIE));
     __asm__ volatile("csrs mstatus, 0x08");
 }
 static int qemu_timer_irq(uint32_t code)
@@ -88,17 +95,22 @@ static int qemu_gpio_read(int pin)
     uint8_t flags = store[pin];
     return (int)((flags >> ((flags & 0x03u) == (uint8_t)GPIO_OUTPUT ? 2 : 3)) & 1u);
 }
-
-const struct hal_ops hal_ops_qemu_virt =
+static int qemu_gpio_valid(int pin)
 {
-    qemu_console_init,
-    qemu_console_putc,
-    qemu_console_getc,
-    qemu_ticks,
-    HAL_QUANTUM_MS * 2200000u,
-    qemu_timer_enable,
-    qemu_timer_irq,
-    qemu_gpio_configure,
-    qemu_gpio_write,
-    qemu_gpio_read
+    return hal_gpio_valid_pin(pin);
+}
+
+const struct hal_ops hal_ops =
+{
+    .console_init = qemu_console_init,
+    .console_putc = qemu_console_putc,
+    .console_getc = qemu_console_getc,
+    .ticks = qemu_ticks,
+    .quantum_ticks = HAL_QUANTUM_MS * 2200000u,
+    .timer_enable = qemu_timer_enable,
+    .timer_irq = qemu_timer_irq,
+    .gpio_configure = qemu_gpio_configure,
+    .gpio_write = qemu_gpio_write,
+    .gpio_read = qemu_gpio_read,
+    .gpio_valid = qemu_gpio_valid
 };

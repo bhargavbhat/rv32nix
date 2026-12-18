@@ -37,10 +37,11 @@ Source layout
 -------------
 src/                 kernel.c, filesystem.c, process.c, userland.c, hal.c,
                      headers (rv32nix.h, syscall.h, filesystem.h, process.h,
-                     hal.h, userland.h, kctx.h)
-src/board/           start.s, trap.s, switch.s (shared startup/trap/context)
+                     hal.h, hal_core.h, userland.h, kctx.h, isa.h)
+src/isa/riscv/       isa_impl.h, start.s, trap.s, switch.s
 src/board/qemu-riscv32/  hal_qemu.c, qemu.ld
 src/board/ch32v003/  hal_ch32v003.c, ch32v003.ld
+docs/porting.txt     ISA/board/linker porting contract
 test/                test_rv32nix.py, qemu_gdb.py
 docs/                module and build documentation (.txt)
 build/               generated artifacts (.o, rv32nix.elf, rv32nix.bin)
@@ -113,33 +114,37 @@ If you edit C/H files, preferred sequence is:
 astyle --dry-run always returns exit status 0 itself; the Makefile wrapper
 greps its output for lines beginning "Formatted" to fail the check.
 
-CH32V003 reference target
---------------------------
-The current default HAL_PLATFORM in src/hal.h is HAL_PLATFORM_QEMU_VIRT.
-There is no Makefile CH32 target yet; to compile/link-check the CH32 backend
-manually, copy src/, change HAL_PLATFORM to HAL_PLATFORM_CH32V003, compile
-all .c/.s with the same ARCHFLAGS/CFLAGS, and link with
--Wl,-T,src/board/ch32v003/ch32v003.ld (flash 16K @0x0, RAM 2K @0x20000000).
-Note: CH32 backend is compile/link-verified only, not run on hardware.
+CH32V003 reference target and board selection
+---------------------------------------------
+Makefile selects one ISA and one board; unused backends are not compiled or
+linked. The board HAL file exports the single `hal_ops` symbol (designated
+initializers); there is no HAL_PLATFORM switch in core.
+  make                                      (default QEMU/RISC-V)
+  make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
+  make ch32                                 convenience CH32 link target
+CH32 uses src/board/ch32v003 instead of qemu-riscv32; see docs/porting.txt
+for the ISA/board/linker contract. CH32 backend is compile/link-verified only,
+not run on hardware.
 Latest measured sizes (also printed by make test memory report):
-  QEMU  flash 9764 B, static SRAM 640 B; CH32 flash 10200 B, static 640 B.
-  Gates use the higher of the two (flash 10200 B, under the 10 KiB soft
-  gate). Static SRAM 640 B counts uctx (384 B) + kctx (256 B) NOBITS; the
-  128 B istack is an additional NOLOAD section (total linked RAM 768 B).
+  QEMU  flash 9760 B, static SRAM 640 B; CH32 flash 10324 B, static 640 B.
+  Static SRAM 640 B counts uctx (384 B) + kctx (256 B) NOBITS; the 128 B
+  istack is an additional NOLOAD section (total linked RAM 768 B).
   Stack high-water is code-tracked via PCB min_sp4 (no sentinel painting),
-  sampled at sched() entry plus switch/delivery/exit: main shell 100 B of
+  sampled at sched() entry plus switch/delivery/exit: main shell 108 B of
   128 B, background slots 0 B of 64 B (unused in release builds). Region
   overflow is a linker error. Four process slots: pid 0 shell/fg + pids
-  1..3 background (64 B stacks, shell 128 B).
+  1..3 background (64 B stacks, shell 128 B). CH32 currently exceeds the
+  10 KiB soft gate (10324 vs 10240); accepted for this refactor pass and
+  to be reduced in a later size pass.
 
 Memory map (QEMU virt, 2 KB window 0x80004000..0x80004800)
 ---------------------------------------------------------
-0x80000000  .text (rom)            9764 B _stext.._etext
+0x80000000  .text (rom)            9760 B _stext.._etext
 0x80004000  U region (proc_ram) 384/384 B   _proc_start.._proc_end
   uctx (384 B, .ubss, `_stack_bottom`):
   +0x000 shell_stack 128 (pid 0; `_stack_top` = +0x080, HWM 100 B)
   +0x080 bg_stack 3 x 64 (pid 1..3, 0 B used)
-  +0x140 input_buffer 32 (+0x160 shell_argv 24, +0x178 name_buf 8)
+  +0x140 input_buffer 32 (+0x160 shell_argv 24, +0x178 scratch_name 8)
 0x80004180  gap 1280 B unlinked (0x80004180..0x80004680; istack cushion)
 0x80004680  K region (kernel_ram) 384/384 B  _kernel_start.._kernel_end
   +0x000 istack 128 (`_istack_bottom`..`_istack_top`=0x80004700)
@@ -151,7 +156,7 @@ Memory map (QEMU virt, 2 KB window 0x80004000..0x80004800)
 
 Memory map (CH32V003, flash 0x00000000 / SRAM 0x20000000..0x20000800)
 --------------------------------------------------------------------
-0x00000000  flash .text            10200 B (of 16 KiB)
+0x00000000  flash .text            10324 B (of 16 KiB)
 0x20000000  U region 384/384 B     uctx: shell 128 + 3x64 bg + ubss 64
 0x20000180  gap 1280 B unlinked (to 0x20000680; also istack underflow area)
 0x20000680  K region 384/384 B     istack 128 (0x20000680..0x20000700) +
