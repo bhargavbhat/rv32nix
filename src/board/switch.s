@@ -5,8 +5,10 @@ ctx_switch:
     sw ra, 0(sp)
     sw s0, 4(sp)
     sw s1, 8(sp)
-    sw sp, 0(a0)
-    mv sp, a1
+    sub t0, sp, a1
+    srli t0, t0, 2
+    sb t0, 0(a0)
+    mv sp, a2
     lw ra, 0(sp)
     lw s0, 4(sp)
     lw s1, 8(sp)

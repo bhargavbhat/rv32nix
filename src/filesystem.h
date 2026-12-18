@@ -1,5 +1,5 @@
 #pragma once
-#include "rv32nix.h"
+#include "syscall.h"
 
 enum
 {
@@ -18,15 +18,25 @@ enum
     FS_MAX_INODES = 3,
     FS_DEV_BASE = 100,
     FS_DEV_COUNT = 16,
-    FS_POOL_BLOCKS = 7,
+    FS_POOL_BLOCKS = 3,
     FS_BLOCK_NONE = 7,
     FS_MAX_FILE_BYTES = FS_POOL_BLOCKS * FS_BLOCK_DATA_BYTES
 };
+
+typedef char fs_limits_ok[(FS_MAX_INODES <= 16 &&
+                           FS_POOL_BLOCKS <= 7 &&
+                           FS_DEV_BASE + FS_DEV_COUNT - 1 <= 127) ? 1 : -1];
 
 struct inode
 {
     char name[FS_NAME_LEN];
     uint8_t meta;
+};
+
+struct block
+{
+    int8_t next;
+    char data[FS_BLOCK_DATA_BYTES];
 };
 
 enum fs_node_type
@@ -51,11 +61,12 @@ static inline int inode_is_free(const struct inode *ip)
 
 void fs_init(void);
 struct inode *fs_inode(int inum);
-int fs_find(const char *dir, const char *name, enum fs_node_type type);
-int fs_create(const char *dir, const char *name, int is_dir);
+int fs_find(int cwd_inum, const char *path, enum fs_node_type type);
+int fs_create(int cwd_inum, const char *name, int is_dir);
 int fs_is_dev(int id);
-const char *fs_dev_name(int id);
+void fs_dev_name(int id, char *buf, int buf_len);
 int fs_dev_pin(int id);
 void fs_dir_name(int inum, char *buf, int buf_len);
-int fs_write_buf(int id, const char *buf, int len);
+int fs_truncate(int id);
+int fs_write_at(int id, int pos, const char *buf, int len);
 int fs_read(int id, int pos, char *buf, int len);

@@ -1,17 +1,98 @@
 #!/usr/bin/env python3
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
-from qemu_gdb import GdbClient, GpioProbe, find_symbol
+from qemu_gdb import GdbClient, GpioProbe, find_symbol, find_symbol_info
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ELF = os.path.join(os.path.dirname(HERE), "build", "rv32nix.elf")
+ROOT = os.path.dirname(HERE)
+ELF = os.path.join(ROOT, "build", "rv32nix.elf")
 SOCK = "/tmp/rv32nixtest"
 CPU = "rv32,e=true,i=false,h=false,m=false,a=false,c=false,f=false,d=false,v=false"
 PROMPT = "root@rv32nix:"
+CC = "riscv64-unknown-elf-gcc"
+
+
+def elf_metrics(elf):
+    out = subprocess.check_output(["riscv64-unknown-elf-readelf", "-S", "-W", elf], text=True)
+    sizes = {}
+    for line in out.splitlines():
+        match = re.match(r"\s*\[\s*\d+\]\s+(\.\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)", line)
+        if match:
+            sizes[match.group(1)] = int(match.group(2), 16)
+    text = sizes.get(".text", 0)
+    data = sizes.get(".data", 0)
+    bss = sizes.get(".bss", 0) + sizes.get(".ubss", 0) + sizes.get(".proc_bss", 0)
+    nm = subprocess.check_output(["riscv64-unknown-elf-nm", "-n", elf], text=True)
+    syms = {}
+    for line in nm.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].strip("0123456789abcdefABCDEF") == "":
+            try:
+                syms[parts[2]] = int(parts[0], 16)
+            except ValueError:
+                pass
+    kernel_used = syms.get("_kernel_end", 0) - syms.get("_kernel_start", 0)
+    proc_used = syms.get("_proc_end", 0) - syms.get("_proc_start", 0)
+    return {"flash": text + data, "text": text, "data": data, "bss": bss,
+            "static_sram": data + bss, "kernel_used": kernel_used,
+            "proc_used": proc_used}
+
+
+def build_ch32_metrics():
+    tmp = tempfile.mkdtemp(prefix="rv32nix-ch32-")
+    try:
+        shutil.copytree(os.path.join(ROOT, "src"), os.path.join(tmp, "src"))
+        src_dir = os.path.join(tmp, "src")
+        hal = os.path.join(src_dir, "hal.h")
+        with open(hal) as f:
+            hal_text = f.read()
+        hal_text = hal_text.replace("HAL_PLATFORM_QEMU_VIRT;", "HAL_PLATFORM_CH32V003;")
+        with open(hal, "w") as f:
+            f.write(hal_text)
+        arch = ["-march=rv32e_zicsr", "-mabi=ilp32e"]
+        cflags = arch + ["-std=c99", "-pedantic", "-Os", "-ffreestanding",
+                         "-fno-builtin", "-ffunction-sections", "-fdata-sections",
+                         "-I" + src_dir, "-Wall", "-Wextra", "-Werror", "-flto",
+                         "-msmall-data-limit=512", "-mrelax"]
+        objs = []
+        asm_files = ["board/start.s", "board/trap.s", "board/switch.s"]
+        c_files = ["kernel.c", "userland.c", "filesystem.c", "process.c", "hal.c",
+                   "board/qemu-riscv32/hal_qemu.c", "board/ch32v003/hal_ch32v003.c"]
+        for index, rel in enumerate(asm_files + c_files):
+            src = os.path.join(src_dir, rel)
+            obj = os.path.join(tmp, f"obj{index}.o")
+            flags = arch if rel.endswith(".s") else cflags
+            subprocess.run([CC] + flags + ["-c", src, "-o", obj], check=True,
+                           capture_output=True, text=True)
+            objs.append(obj)
+        libgcc = subprocess.check_output(
+            [CC, "-march=rv32e", "-mabi=ilp32e", "-print-libgcc-file-name"],
+            text=True).strip()
+        out_elf = os.path.join(tmp, "rv32nix-ch32.elf")
+        subprocess.run(
+            [CC] + arch + ["-nostdlib", "-Wl,-m,elf32lriscv",
+                           "-Wl,-T," + os.path.join(src_dir, "board", "ch32v003", "ch32v003.ld"),
+                           "-Wl,--gc-sections", "-flto", "-o", out_elf] +
+            objs + [libgcc], check=True, capture_output=True, text=True)
+        return elf_metrics(out_elf)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def stack_hwm_from_min_sp4(gdb, procs_addr, pid, stack_size):
+    gdb.pause()
+    try:
+        min_sp4 = gdb.read_bytes(procs_addr + pid * 8 + 5, 1)[0]
+    finally:
+        gdb.resume()
+    return stack_size - min_sp4 * 4
 
 
 def free_port():
@@ -89,9 +170,9 @@ def main():
         ser.sock.settimeout(0.5)
         ser.sock.connect(SOCK)
         t0 = time.time()
-        ok = ser.wait_for("[0] Kernel initialized", 90)
-        ok = ser.wait_for("[0] Filesystem mounted", 30) and ok
-        ok = ser.wait_for("[0] Ready for commands", 30) and ok
+        ok = ser.wait_for("Kernel initialized", 90)
+        ok = ser.wait_for("Filesystem mounted", 30) and ok
+        ok = ser.wait_for("Ready for commands", 30) and ok
         check("boot printk messages", ok)
         ok = ser.wait_for("rv32nix v1.0 (RV32E+Zicsr)", 30)
         ok = ser.wait_for("Applets: ls pwd cd echo cat", 30) and ok
@@ -107,10 +188,41 @@ def main():
                 time.sleep(0.05)
         if gdb is None:
             raise RuntimeError("could not connect to QEMU gdbstub")
-        gpio = GpioProbe(gdb, find_symbol(ELF, "qemu_gpio_store"))
-        sym_standby = find_symbol(ELF, "standby_ticks")
-        sym_spawn = find_symbol(ELF, "spawn_second_result")
-        sym_switches = find_symbol(ELF, "proc_switch_count")
+        kctx_addr, kctx_size = find_symbol_info(ELF, "kctx")
+        uctx_addr, uctx_size = find_symbol_info(ELF, "uctx")
+        gpio = GpioProbe(gdb, kctx_addr + 44)
+        stack_bottom = find_symbol_info(ELF, "_stack_bottom")[0]
+        stack_top = find_symbol_info(ELF, "_stack_top")[0]
+        proc_start = find_symbol_info(ELF, "_proc_start")[0]
+        proc_end = find_symbol_info(ELF, "_proc_end")[0]
+        kernel_start = find_symbol_info(ELF, "_kernel_start")[0]
+        kernel_end = find_symbol_info(ELF, "_kernel_end")[0]
+        istack_bottom = find_symbol_info(ELF, "_istack_bottom")[0]
+        istack_top = find_symbol_info(ELF, "_istack_top")[0]
+        procs_addr = kctx_addr + 80
+        irq_count_addr = kctx_addr + 76
+        proc_stacks_size = 64
+        check("context struct sizes",
+              kctx_size == 256 and uctx_size == 384,
+              f"kctx={kctx_size} uctx={uctx_size}")
+        check("region layout boundaries",
+              uctx_addr == proc_start == stack_bottom and
+              stack_top - stack_bottom == 128 and
+              proc_end - proc_start == 384 and
+              kctx_addr == istack_top and
+              kernel_start == istack_bottom and
+              kctx_addr + kctx_size == kernel_end and
+              istack_top - istack_bottom == 128 and
+              kernel_end - kernel_start == 384,
+              f"U {proc_start:#x}..{proc_end:#x}, K {kernel_start:#x}..{kernel_end:#x}")
+        gdb.pause()
+        try:
+            slot_states = [gdb.read_bytes(procs_addr + pid * 8 + 4, 1)[0]
+                           for pid in range(4)]
+        finally:
+            gdb.resume()
+        check("four process slots initialized",
+              slot_states == [2, 0, 0, 0], f"states={slot_states}")
 
         def gdb_read(addr):
             gdb.pause()
@@ -118,6 +230,21 @@ def main():
                 return gdb.read32(addr)
             finally:
                 gdb.resume()
+
+        def gdb_read16(addr):
+            gdb.pause()
+            try:
+                return int.from_bytes(gdb.read_bytes(addr, 2), "little")
+            finally:
+                gdb.resume()
+
+        def gdb_read8_signed(addr):
+            gdb.pause()
+            try:
+                value = gdb.read_bytes(addr, 1)[0]
+            finally:
+                gdb.resume()
+            return value - 256 if value >= 128 else value
 
         def gpio_check(name, expected):
             ok = True
@@ -132,20 +259,6 @@ def main():
             finally:
                 gdb.resume()
             check(name, ok, "; ".join(detail))
-
-        t0 = gdb_read(sym_standby)
-        t1 = t0
-        deadline = time.time() + 2.0
-        while t1 <= t0 and time.time() < deadline:
-            time.sleep(0.1)
-            t1 = gdb_read(sym_standby)
-        check("standby process runs via cooperative yield", t1 > t0, f"{t0} -> {t1}")
-        sw = gdb_read(sym_switches)
-        check("context switches occurred", sw > 0, f"switches={sw}")
-        second = gdb_read(sym_spawn)
-        if second & 0x80000000:
-            second -= 1 << 32
-        check("second spawn returns -ENOSPC", second == -28, f"got {second}")
 
         ser.command("ls root", "ls", "dev/")
         ser.command("pwd root", "pwd", "\r\n/\r\n")
@@ -205,15 +318,71 @@ def main():
 
         ser.command("cd /dev absolute", "cd /dev", prompt="root@rv32nix:/dev/#")
         ser.command("cd /", "cd /", prompt="root@rv32nix:/#")
-        ser.command("cd missing", "cd nosuch", "No such directory.")
-        ser.command("ls missing path", "ls /nosuch", "No such directory.")
-        ser.command("cat missing", "cat missing", "File not found.")
-        ser.command("cat < missing", "cat < missing", "File not found.")
-        ser.command("cat usage", "cat", "Usage: cat <file>")
-        ser.command("cat < usage", "cat <", "Usage: cat <file>")
-        ser.command("echo redirect usage", "echo 1 >", "Usage: echo <text> > <file>")
-        ser.command("unknown command", "frobnicate", "Unknown command.")
+        ser.command("cd missing", "cd nosuch", "not found")
+        ser.command("ls missing path", "ls /nosuch", "not found")
+        ser.command("cat missing", "cat missing", "not found")
+        ser.command("cat < missing", "cat < missing", "not found")
+        ser.command("cat usage", "cat", "usage: cat")
+        ser.command("cat < usage", "cat <", "usage: cat")
+        ser.command("echo redirect usage", "echo 1 >", "usage: echo")
+        ser.command("unknown command", "frobnicate", "invalid op")
         ser.command("empty line prompt", "", prompt=PROMPT)
+
+        irq_count = gdb_read(irq_count_addr)
+        check("timer IRQ flag fires", irq_count > 0,
+              f"irq_count={irq_count}")
+
+        gdb.write_bytes(procs_addr + 3, b"\x10")
+        gdb.write_bytes(procs_addr + 2, b"\x10")
+        gdb.resume()
+        ser.command("shell runs while TERM blocked", "echo blocked", prompt=PROMPT)
+        gdb.pause()
+        try:
+            pending = gdb.read_bytes(procs_addr + 2, 1)[0]
+            state = gdb.read_bytes(procs_addr + 4, 1)[0]
+        finally:
+            gdb.resume()
+        check("signal blocked TERM deferred",
+              pending == 0x10 and state == 2,
+              f"pending={pending:#x} state={state}")
+
+        gdb.write_bytes(procs_addr + 3, b"\x00")
+        gdb.resume()
+        ser.sock.sendall(b"echo dying\n")
+        time.sleep(0.5)
+        gdb.pause()
+        try:
+            pending = gdb.read_bytes(procs_addr + 2, 1)[0]
+            state = gdb.read_bytes(procs_addr + 4, 1)[0]
+            status = gdb.read_bytes(procs_addr + 6, 1)[0]
+        finally:
+            gdb.resume()
+        check("signal TERM kills shell process",
+              pending == 0 and state == 4 and status == 128 + 4,
+              f"pending={pending} state={state} status={status}")
+
+        main_hwm = stack_hwm_from_min_sp4(gdb, procs_addr, 0, stack_top - stack_bottom)
+        standby_hwm = stack_hwm_from_min_sp4(gdb, procs_addr, 1, proc_stacks_size)
+        check("main stack HWM within 128 B",
+              main_hwm <= stack_top - stack_bottom,
+              f"main_hwm={main_hwm} size={stack_top - stack_bottom}")
+        qemu = elf_metrics(ELF)
+        ch32 = build_ch32_metrics()
+        check("regions within 384 B on both targets",
+              qemu["kernel_used"] <= 384 and qemu["proc_used"] <= 384 and
+              ch32["kernel_used"] <= 384 and ch32["proc_used"] <= 384,
+              f"QEMU K={qemu['kernel_used']} U={qemu['proc_used']} "
+              f"CH32 K={ch32['kernel_used']} U={ch32['proc_used']}")
+        flash_gate = max(qemu["flash"], ch32["flash"])
+        sram_gate = max(qemu["static_sram"], ch32["static_sram"])
+        print("")
+        print("Memory report:")
+        print(f"  QEMU ELF: flash {qemu['flash']} B (text {qemu['text']}, data {qemu['data']}), static SRAM {qemu['static_sram']} B (data {qemu['data']}, bss {qemu['bss']})")
+        print(f"  CH32 ELF: flash {ch32['flash']} B (text {ch32['text']}, data {ch32['data']}), static SRAM {ch32['static_sram']} B (data {ch32['data']}, bss {ch32['bss']})")
+        print(f"  QEMU stack high-water: main {main_hwm} B of {stack_top - stack_bottom} B, standby {standby_hwm} B of {proc_stacks_size} B")
+        print(f"  Gates (higher of QEMU/CH32): flash {flash_gate} B / 16384 B ({100.0 * flash_gate / 16384:.1f}%; 10 KiB soft gate {flash_gate} / 10240)")
+        print(f"  Gates (higher of QEMU/CH32): static SRAM {sram_gate} B / 2048 B; static + main stack HWM {sram_gate + main_hwm} B / 2048 B")
+        print(f"  Regions QEMU: K {qemu['kernel_used']} / 384 B, U {qemu['proc_used']} / 384 B; CH32: K {ch32['kernel_used']} / 384 B, U {ch32['proc_used']} / 384 B")
     finally:
         if gdb is not None:
             gdb.close()

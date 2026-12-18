@@ -8,11 +8,11 @@ QEMU_DIR  := $(BOARD_DIR)/qemu-riscv32
 CH32_DIR  := $(BOARD_DIR)/ch32v003
 BUILD_DIR := build
 
-ARCHFLAGS := -march=rv32e_zicsr -mabi=ilp32e
+ARCHFLAGS := -march=rv32e_zicsr -mabi=ilp32e -msmall-data-limit=512 -mrelax
 LIBGCC_RV32E := $(shell $(CC) -march=rv32e -mabi=ilp32e -print-libgcc-file-name)
 
-CFLAGS  := $(ARCHFLAGS) -std=c99 -pedantic -Os -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -I$(SRC_DIR) -Wall -Wextra -Werror
-LDFLAGS := -nostdlib -Wl,-m,elf32lriscv -Wl,-T,$(QEMU_DIR)/qemu.ld -Wl,--no-relax -Wl,--gc-sections
+CFLAGS  := $(ARCHFLAGS) -std=c99 -pedantic -Os -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -I$(SRC_DIR) -Wall -Wextra -Werror -flto
+LDFLAGS := -nostdlib -Wl,-m,elf32lriscv -Wl,-T,$(QEMU_DIR)/qemu.ld -Wl,--gc-sections -flto
 
 QEMU       := qemu-system-riscv32
 QEMU_CPU   := rv32,e=true,i=false,h=false,m=false,a=false,c=false,f=false,d=false,v=false
@@ -38,13 +38,9 @@ $(BIN): $(ELF)
 $(BUILD_DIR)/%.o: $(BOARD_DIR)/%.s | $(BUILD_DIR)
 	$(CC) $(ARCHFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+VPATH := $(SRC_DIR) $(QEMU_DIR) $(CH32_DIR)
 
-$(BUILD_DIR)/%.o: $(QEMU_DIR)/%.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-$(BUILD_DIR)/%.o: $(CH32_DIR)/%.c | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: %.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/kernel.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/filesystem.h $(SRC_DIR)/userland.h $(SRC_DIR)/process.h $(SRC_DIR)/syscall.h

@@ -21,28 +21,26 @@ main() runs:
   1. hal_init()        select backend from HAL_PLATFORM and init console
   2. fs_init()         seed root and /dev inodes, print boot messages
   3. proc_init()       set up process 0 (shell) with cwd = FS_ROOT_INUM
-  4. QEMU only: spawn standby_task() and attempt a second spawn
-  5. userland_run()    run the busybox-style shell forever
-
-The QEMU-only block is guarded by the runtime constant
-HAL_PLATFORM == HAL_PLATFORM_QEMU_VIRT, so CH32 builds contain neither the
-standby task nor its stack use in practice (the unused stack may still be
-linked; gc-sections removes unused code paths where possible).
+  4. userland_run()    run the busybox-style shell forever
 
 Trap handling
 -------------
-trap.s saves x1,x3..x15 (and the original x2 slot) into a 64-byte stack frame,
-moves a0 = frame pointer, calls trap_handler(), restores registers and mrets.
-rv32nix uses machine mode only; mepc/mcause/mtval/mcycle are read with Zicsr
-helpers in hal.h.
+trap.s swaps sp with mscratch (into the dedicated 128 B istack at K
+base), subtracts 64 B, saves x1,x3..x15 (and original sp at x2 slot),
+checks sp >= _istack_bottom (underflow branches to trap_bad, a j . halt),
+moves a0 = frame pointer, calls trap_handler(), restores registers and
+mrets. rv32nix uses machine mode only; mepc/mcause/mtval/mcycle are read
+with Zicsr helpers in hal.h.
 
-trap_handler() first asks the active HAL backend:
-  if (hal && hal->emulate_mmio && hal->emulate_mmio(...)) return;
-If the backend handled the fault (QEMU GPIO MMIO stub), execution resumes.
-Anything else calls trap_halt(), prints:
-  TRAP cause=<n> mepc=0x<hex> mtval=0x<hex> - halting
-and spins forever. There is no exception recovery, signal delivery, or
-syscall-by-ecall path.
+trap_handler() first checks for a timer interrupt: if mcause is an
+interrupt and kctx.hal->timer_irq(cause code) returns 1 (QEMU CLINT MTIP
+code 7; CH32 SysTick code 12 via PFIC), it bumps kctx.irq_count, sets
+kctx.need_sched = 1, and returns. The actual switch happens later at the
+next sched() point; the handler never touches the process table. Any
+other trap is a fault: trap_halt() prints
+  TRAP cause=<n> mepc=0x<hex> mtval=0x<hex>
+and spins forever. There is no exception recovery or syscall-by-ecall
+path.
 
 String routines
 ---------------
@@ -55,8 +53,8 @@ unused routine sections.
 
 printk
 ------
-printk(msg) prints "[<uptime_seconds>] <msg>\r\n" via hal_uptime_ms(),
-console_write(), and console_write_line(). Boot messages from fs_init() are:
+printk(msg) prints "[<uptime_ticks_hex>] <msg>\r\n" via hal_ticks(),
+console_write(), console_write_hex(), and console_write_line(). Boot messages from fs_init() are:
   [0] Kernel initialized
   [0] Filesystem mounted
   [0] Ready for commands
@@ -68,7 +66,7 @@ rv32nix.h defines tiny static inline helpers used only by kernel side code:
   console_write(s)        emit NUL-terminated string via hal_console_putc
   console_newline()       emit "\r\n"
   console_write_line(s)   string + newline
-  console_write_num(u)    decimal formatting for unsigned long
+  console_write_hex(u)    hexadecimal formatting for unsigned long
 Userland does not include rv32nix.h; it uses sys_write(SYS_FD_STDOUT, ...).
 
 errno values
@@ -110,7 +108,7 @@ int sys_read(int fd, char *buf, int len)
 int sys_write(int fd, const char *buf, int len)
   fd 1: outputs len bytes on console. Device fd: if len > 0 configures the
   pin output and drives HIGH when buf[0]=='1', otherwise LOW. Regular file
-  fd: fs_write_buf(id, buf, len) replaces content; returns wrote len or errno.
+  fd: fs_write_at(id, pos, buf, len) writes at the fd offset; returns wrote len or errno.
 
 int sys_close(int fd)
   Releases fd >= SYS_FD_FIRST; returns 0 or -EBADF.
@@ -118,7 +116,7 @@ int sys_close(int fd)
 int sys_readdir(const char *path, int index, char *name, int name_len,
                 int *is_dir)
   path empty/NULL means cwd. Enumerates RAM inodes whose parent is the target
-  directory (skipping root itself), then /dev fstab entries when target is
+  directory (skipping root itself), then generated /dev entries when target is
   FS_DEV_INUM. Returns 1 on entry, 0 at end, negative errno on bad path/args.
 
 int sys_chdir(const char *path)
@@ -129,7 +127,19 @@ int sys_getcwd(char *buf, int len)
   Formats current directory with fs_dir_name() into buf. Returns 0 or -EINVAL.
 
 int sys_spawn(void (*entry)(void))
-  Calls proc_preempt(), then proc_spawn(entry); returns pid or -ENOSPC.
+  Calls sched(0) (quantum check), then proc_spawn(entry); returns pid or -ENOSPC.
+int sys_kill(int pid, int sig)
+  Sets a pending signal bit (sig 0..7) on a live process via proc_kill();
+  returns -ESRCH for a dead/zombie pid or bad sig. Fixed-action delivery
+  at the target's next sched() entry: SIGHUP/SIGINT/SIGQUIT/SIGKILL/
+  SIGTERM terminate (status 128+sig), SIGTSTP stops, SIGCONT resumes a
+  stopped process, SIGCHLD is cleared. SIGKILL and SIGCONT bypass the
+  per-process blocked mask; other signals respect it.
+
+int sys_wait(int pid)
+  Calls sched(0), then proc_wait(pid): blocks (via repeated sched(1))
+  until the child is ZOMBIE, returns its exit status and frees the slot.
+  -EINVAL if pid is not a child of the caller, -ESRCH if already reaped.
 
 void sys_yield(void)
   Calls sched() directly.
@@ -139,34 +149,32 @@ void sys_exit(int status)
 
 Preemption hook
 ---------------
-Each syscall begins with proc_preempt(). This checks whether another process
-is READY and the HAL tick counter (hal_ticks(); QEMU mcycle, CH32 SysTick) has
-advanced by PROC_QUANTUM_CYCLES (1,000,000 ticks) since the last switch. If so
-it calls sched(). This is hybrid cooperative scheduling: tasks swap on
-blocking I/O/yield or at the next syscall boundary after their quantum.
-A tight loop with no syscalls is not preempted until a timer interrupt is
-added later.
+Each syscall begins with sched(0): signal delivery for the current
+process first, then rotation if another process is READY and either the
+timer IRQ set need_sched or (poll-only backends) the backend quantum
+expired. The 1 ms quantum value is a per-backend hal_ops constant
+(quantum_ticks); see process.txt. sys_yield/sys_read blocking call
+sched(1) to force rotation. This is cooperative scheduling with an
+IRQ-flag trigger: tasks swap on blocking I/O/yield or at the next
+syscall boundary after their quantum. A tight loop with no syscalls is
+not preempted (full IRQ preemption is deferred; see process.txt).
 
-QEMU scheduling probe
----------------------
-For QEMU tests kernel.c defines:
-  volatile uint32_t standby_ticks;
-  int spawn_second_result;
-  static void standby_task(void) {
-      for (;;) { standby_ticks++; sys_write(SYS_FD_STDOUT, "", 0); }
-  }
-main() calls proc_spawn(standby_task) once (success expected pid 1) and calls
-proc_spawn(standby_task) a second time (expected -ENOSPC, stored in
-spawn_second_result). The loop calls sys_write with zero length so it does
-not print anything but does run proc_preempt(), proving quantum preemption
-allows the shell process to regain CPU while the standby task never yields
-explicitly. Tests inspect standby_ticks, proc_switch_count, and
-spawn_second_result through the QEMU gdbstub.
+Scheduling probes
+-----------------
+No debug/probe task is linked into release builds. proc_switch_count remains
+a kernel counter; QEMU tests validate scheduling through shell behavior
+(sys_read yielding) rather than a dedicated standby task.
 
 Memory and footprint notes
 --------------------------
-Kernel-side statics live in process.c, filesystem.c, kernel.c and backends.
-The CH32 reference link (before future growth) measured about 9.3 KiB text
-and 344 B static data/bss with the standalone linker script, leaving roughly
-1.7 KiB of the 2 KiB SRAM as the stack region. Main stack is the linker
-stack; the one standby process stack is 64 B inside process.c.
+All mutable kernel state is packed into struct kctx (256 B, kctx.h) at
+the top of the K region (K = istack 128 B + kctx 256 B = 384 B). Process
+stacks and userland globals live in struct uctx (384 B, userland.h) at
+the base of the U region: shell stack 128 B, 3 x 64 B bg stacks,
+input_buffer 32, shell_argv 24, name_buf 8. K and U are separated by a
+1280 B unlinked gap (see build.txt memory report). Syscall pointer
+protection: read-only args must lie in text/rodata or uctx; writable
+buffers must lie in the caller's own stack slot (proc_stack_ok) or the
+uctx global tail; kctx and K are never valid user ranges. Violations
+return -EFAULT. str_ok validates the whole window once then scans for NUL.
+Stack pointer checks in process.c panic noisily on under/overflow.

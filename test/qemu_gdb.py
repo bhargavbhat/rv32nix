@@ -62,6 +62,32 @@ class GdbClient:
         if reply != b"OK":
             raise RuntimeError(f"gdb write failed: {reply!r}")
 
+    def write_bytes(self, addr: int, data: bytes):
+        self.pause()
+        self._send(f"M{addr:x},{len(data):x}:{data.hex()}".encode())
+        reply = self._recv()
+        if reply != b"OK":
+            raise RuntimeError(f"gdb write failed: {reply!r}")
+
+    def read_bytes(self, addr: int, length: int, chunk: int = 512) -> bytes:
+        self.pause()
+        out = bytearray()
+        cur = addr
+        remaining = length
+        while remaining > 0:
+            n = min(chunk, remaining)
+            self._send(f"m{cur:x},{n:x}".encode())
+            reply = self._recv()
+            if reply[:1] == b"E":
+                raise RuntimeError(f"gdb read error at {cur:#x}: {reply!r}")
+            data = bytes.fromhex(reply.decode())
+            if len(data) != n:
+                raise RuntimeError(f"short read at {cur:#x}: {len(data)}/{n}")
+            out += data
+            cur += n
+            remaining -= n
+        return bytes(out)
+
     def close(self):
         try:
             if self.halted:
@@ -70,13 +96,19 @@ class GdbClient:
             self.sock.close()
 
 
-def find_symbol(elf: str, name: str) -> int:
-    nm = subprocess.check_output(["riscv64-unknown-elf-nm", "-a", elf], text=True)
+def find_symbol_info(elf: str, name: str):
+    nm = subprocess.check_output(["riscv64-unknown-elf-nm", "-aS", elf], text=True)
     for line in nm.splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[2] == name:
-            return int(parts[0], 16)
+        if len(parts) >= 4 and parts[3] == name:
+            return int(parts[0], 16), int(parts[1], 16)
+        if len(parts) == 3 and parts[2] == name:
+            return int(parts[0], 16), 0
     raise RuntimeError(f"symbol not found: {name}")
+
+
+def find_symbol(elf: str, name: str) -> int:
+    return find_symbol_info(elf, name)[0]
 
 
 class GpioProbe:
@@ -88,11 +120,23 @@ class GpioProbe:
         self.gdb = gdb
         self.store = store_addr
 
-    def _addr(self, pin: int, reg: int) -> int:
-        return self.store + (pin * 4 + reg) * 4
+    def _byte(self, pin: int) -> int:
+        return self.gdb.read_bytes(self.store + pin, 1)[0]
 
     def read(self, pin: int, reg: int) -> int:
-        return self.gdb.read32(self._addr(pin, reg))
+        flags = self._byte(pin)
+        if reg == self.MODE:
+            return flags & 0x03
+        if reg == self.OUT:
+            return (flags >> 2) & 1
+        return (flags >> 3) & 1
 
     def write(self, pin: int, reg: int, value: int):
-        self.gdb.write32(self._addr(pin, reg), value)
+        flags = self._byte(pin)
+        if reg == self.MODE:
+            flags = (flags & ~0x03) | (value & 0x03)
+        elif reg == self.OUT:
+            flags = (flags & ~0x04) | ((value & 1) << 2)
+        else:
+            flags = (flags & ~0x08) | ((value & 1) << 3)
+        self.gdb.write_bytes(self.store + pin, bytes([flags]))

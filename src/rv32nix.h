@@ -2,17 +2,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "hal.h"
+#include "syscall.h"
 
-enum
-{
-    ENOENT = 2,
-    EBADF = 9,
-    EEXIST = 17,
-    ENODEV = 19,
-    EINVAL = 22,
-    ENOSPC = 28,
-    ENAMETOOLONG = 36
-};
+
 
 static inline void console_write(const char *s)
 {
@@ -32,7 +24,7 @@ static inline void console_write_line(const char *s)
     console_write(s);
     console_newline();
 }
-static inline void console_write_num(unsigned long u)
+static inline void console_write_hex(unsigned long u)
 {
     char rev[16];
     int n = 0;
@@ -43,8 +35,9 @@ static inline void console_write_num(unsigned long u)
     }
     while (u != 0)
     {
-        rev[n++] = (char)('0' + (int)(u % 10ul));
-        u /= 10ul;
+        int d = (int)(u & 0x0F);
+        rev[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        u >>= 4;
     }
     while (n > 0)
         hal_console_putc(rev[--n]);
@@ -52,5 +45,7 @@ static inline void console_write_num(unsigned long u)
 
 size_t strlen(const char *s);
 int strcmp(const char *a, const char *b);
+int str_cat(char *dst, int pos, int len, const char *src);
 void printk(const char *msg);
+void panic(const char *msg);
 void trap_handler(struct trap_frame *frame);

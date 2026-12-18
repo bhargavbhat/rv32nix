@@ -2,9 +2,12 @@
     .globl _start
 _start:
     la sp, _stack_top
+    la t0, _istack_top
+    csrw mscratch, t0
     la t0, trap_entry
     csrw mtvec, t0
     csrw mie, zero
+    la gp, _gp
     la t0, _sidata
     la t1, _sdata
     la t2, _edata
@@ -24,6 +27,14 @@ _start:
     addi t0, t0, 4
     j 1b
 3:
-    call main
+    la t0, _proc_bss_start
+    la t1, _proc_bss_end
+1:
+    bgeu t0, t1, 4f
+    sw zero, 0(t0)
+    addi t0, t0, 4
+    j 1b
 4:
-    j 4b
+    call main
+5:
+    j 5b

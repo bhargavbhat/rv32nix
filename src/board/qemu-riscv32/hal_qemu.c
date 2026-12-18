@@ -29,113 +29,64 @@ static int qemu_console_getc(void)
     return *qemu_uart_reg(0);
 }
 
-static const uint32_t QEMU_MCYCLES_PER_SEC = 2200000000u;
-static const uint32_t QEMU_MCYCLES_PER_MS = QEMU_MCYCLES_PER_SEC / 1000u;
-static uint32_t qemu_cycle_last;
-static uint32_t qemu_cycle_rem;
-static uint32_t qemu_uptime_counter;
-static int qemu_cycle_started;
-
 static uint32_t qemu_ticks(void)
 {
     return csr_read_mcycle();
 }
-static unsigned long qemu_uptime_ms(void)
+
+static const uint32_t QEMU_CLINT_BASE = 0x02000000u;
+static const uint32_t QEMU_CLINT_MTIMECMP_WORD = 0x4000u / 4u;
+static const uint32_t QEMU_CLINT_MTIME_WORD = 0xBFF8u / 4u;
+static const uint32_t QEMU_CLINT_TICKS_PER_MS = 10000u;
+
+static void qemu_timer_rearm(void)
 {
-    uint32_t now = csr_read_mcycle();
-    if (!qemu_cycle_started)
-    {
-        qemu_cycle_started = 1;
-        qemu_cycle_last = now;
+    volatile uint32_t *clint = (volatile uint32_t *)(uintptr_t)QEMU_CLINT_BASE;
+    uint32_t lo = clint[QEMU_CLINT_MTIME_WORD];
+    uint32_t hi = clint[QEMU_CLINT_MTIME_WORD + 1];
+    uint32_t cmp_lo = lo + QEMU_CLINT_TICKS_PER_MS * HAL_QUANTUM_MS;
+    uint32_t cmp_hi = hi + (cmp_lo < lo ? 1u : 0u);
+    clint[QEMU_CLINT_MTIMECMP_WORD] = cmp_lo;
+    clint[QEMU_CLINT_MTIMECMP_WORD + 1] = cmp_hi;
+}
+static void qemu_timer_enable(void)
+{
+    qemu_timer_rearm();
+    __asm__ volatile("csrs mie, %0" ::"r"(0x80u));
+    __asm__ volatile("csrs mstatus, 0x08");
+}
+static int qemu_timer_irq(uint32_t code)
+{
+    if (code != 7u)
         return 0;
-    }
-    qemu_cycle_rem += now - qemu_cycle_last;
-    qemu_cycle_last = now;
-    if (qemu_cycle_rem >= QEMU_MCYCLES_PER_MS)
-    {
-        qemu_uptime_counter += qemu_cycle_rem / QEMU_MCYCLES_PER_MS;
-        qemu_cycle_rem %= QEMU_MCYCLES_PER_MS;
-    }
-    return (unsigned long)qemu_uptime_counter;
+    qemu_timer_rearm();
+    return 1;
 }
 
-static const uint32_t QEMU_GPIO_BASE = 0x12000000u;
-static const uint32_t QEMU_GPIO_BYTES = 16u;
-static const uint32_t QEMU_GPIO_WINDOW_BYTES = MAX_PINS * 16u;
-static uint32_t qemu_gpio_store[MAX_PINS * 4];
-
-static volatile uint32_t *qemu_gpio_regs(int pin)
+static uint8_t *qemu_gpio_store(void)
 {
-    return (volatile uint32_t *)(uintptr_t)(QEMU_GPIO_BASE + (uint32_t)pin * QEMU_GPIO_BYTES);
+    return (uint8_t *)kctx.hal_state;
 }
+
 static void qemu_gpio_configure(int pin, int mode)
 {
-    volatile uint32_t *r = qemu_gpio_regs(pin);
-    r[0] = (uint32_t)mode;
+    uint8_t *store = qemu_gpio_store();
+    uint8_t flags = (uint8_t)(store[pin] & 0x0Cu);
     if (mode == GPIO_INPUT_PULLUP)
-        r[2] = (uint32_t)GPIO_HIGH;
+        flags = (uint8_t)(flags | 0x08u);
+    store[pin] = (uint8_t)(flags | (uint8_t)mode);
 }
 static void qemu_gpio_write(int pin, int value)
 {
-    qemu_gpio_regs(pin)[1] = value ? (uint32_t)GPIO_HIGH : (uint32_t)GPIO_LOW;
+    uint8_t *store = qemu_gpio_store();
+    store[pin] = (uint8_t)((store[pin] & ~0x04u) |
+                           (value ? 0x04u : 0u));
 }
 static int qemu_gpio_read(int pin)
 {
-    volatile uint32_t *r = qemu_gpio_regs(pin);
-    return (int)r[r[0] == (uint32_t)GPIO_OUTPUT ? 1 : 2];
-}
-
-static uint32_t qemu_sign_extend(uint32_t value, int bits)
-{
-    uint32_t sign_bit = 1u << (bits - 1);
-    return (value & sign_bit) ? value | (~0u << bits) : value;
-}
-
-static int qemu_emulate_mmio(struct trap_frame *frame, uint32_t cause,
-                             uint32_t mepc, uint32_t mtval)
-{
-    uint32_t insn = *(volatile uint32_t *)(uintptr_t)mepc;
-    uint32_t opcode = insn & 0x7Fu;
-    uint32_t funct3 = (insn >> 12) & 0x7u;
-    (void)mtval;
-    if (cause != 5 && cause != 7)
-        return 0;
-    if (funct3 != 2u)
-        return 0;
-    if (opcode == 0x03u)
-    {
-        uint32_t rs1 = (insn >> 15) & 0x1Fu;
-        uint32_t rd = (insn >> 7) & 0x1Fu;
-        uint32_t addr, offset;
-        if (rs1 > 15 || rd > 15)
-            return 0;
-        addr = frame->x[rs1] + qemu_sign_extend(insn >> 20, 12);
-        offset = addr - QEMU_GPIO_BASE;
-        if (addr < QEMU_GPIO_BASE || offset >= QEMU_GPIO_WINDOW_BYTES || (offset & 3u) != 0)
-            return 0;
-        if (rd != 0)
-            frame->x[rd] = qemu_gpio_store[offset >> 2];
-    }
-    else if (opcode == 0x23u)
-    {
-        uint32_t rs1 = (insn >> 15) & 0x1Fu;
-        uint32_t rs2 = (insn >> 20) & 0x1Fu;
-        uint32_t imm = ((insn >> 25) << 5) | ((insn >> 7) & 0x1Fu);
-        uint32_t addr, offset;
-        if (rs1 > 15 || rs2 > 15)
-            return 0;
-        addr = frame->x[rs1] + qemu_sign_extend(imm, 12);
-        offset = addr - QEMU_GPIO_BASE;
-        if (addr < QEMU_GPIO_BASE || offset >= QEMU_GPIO_WINDOW_BYTES || (offset & 3u) != 0)
-            return 0;
-        qemu_gpio_store[offset >> 2] = frame->x[rs2];
-    }
-    else
-    {
-        return 0;
-    }
-    csr_write_mepc(mepc + 4u);
-    return 1;
+    uint8_t *store = qemu_gpio_store();
+    uint8_t flags = store[pin];
+    return (int)((flags >> ((flags & 0x03u) == (uint8_t)GPIO_OUTPUT ? 2 : 3)) & 1u);
 }
 
 const struct hal_ops hal_ops_qemu_virt =
@@ -143,10 +94,11 @@ const struct hal_ops hal_ops_qemu_virt =
     qemu_console_init,
     qemu_console_putc,
     qemu_console_getc,
-    qemu_uptime_ms,
     qemu_ticks,
+    HAL_QUANTUM_MS * 2200000u,
+    qemu_timer_enable,
+    qemu_timer_irq,
     qemu_gpio_configure,
     qemu_gpio_write,
-    qemu_gpio_read,
-    qemu_emulate_mmio
+    qemu_gpio_read
 };

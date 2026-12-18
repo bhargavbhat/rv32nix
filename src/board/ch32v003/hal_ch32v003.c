@@ -23,6 +23,7 @@ enum
     CH32_GPIO_MODE_MASK = 0x0F,
     CH32_GPIO_PIN_BITS = 4,
     CH32_GPIO_PINS_PER_CFG = 8,
+    CH32_GPIO_PIN_MASK = CH32_GPIO_PINS_PER_CFG - 1, // requires pow2 pins-per-config
     CH32_GPIO_BSHR_RESET_SHIFT = 16
 };
 static const uint32_t CH32_SYSTICK_BASE = 0xE000F000u;
@@ -54,7 +55,6 @@ static volatile uint16_t *ch32_reg16(uint32_t base, uint32_t word_index)
 
 static void ch32_console_init(void)
 {
-    uint32_t baud = HAL_CH32_UART_BAUD;
     volatile uint32_t *pd_cfglr;
     *ch32_reg32(CH32_RCC_BASE, CH32_RCC_APB2PCENR) |= CH32_RCC_IOPDEN | CH32_RCC_USART1EN;
     pd_cfglr = ch32_reg32(CH32_GPIOD_BASE, CH32_GPIO_CFGLR);
@@ -64,7 +64,7 @@ static void ch32_console_init(void)
                 (CH32_GPIO_MODE_AF_PP_50MHZ << (CH32_USART1_TX_PIN * CH32_GPIO_PIN_BITS)) |
                 (CH32_GPIO_MODE_IN_FLOATING << (CH32_USART1_RX_PIN * CH32_GPIO_PIN_BITS));
     *ch32_reg16(CH32_USART1_BASE, CH32_USART_BRR) =
-        (uint16_t)((HAL_CH32_SYSCLK_HZ + baud / 2u) / baud);
+        (uint16_t)((HAL_CH32_SYSCLK_HZ + HAL_CH32_UART_BAUD / 2u) / HAL_CH32_UART_BAUD);
     *ch32_reg16(CH32_USART1_BASE, CH32_USART_CTLR1) =
         CH32_USART_CTLR1_UE | CH32_USART_CTLR1_TE | CH32_USART_CTLR1_RE;
 }
@@ -85,31 +85,60 @@ static int ch32_console_getc(void)
 enum
 {
     CH32_STK_CTLR = 0,
+    CH32_STK_SR = 1,
     CH32_STK_CNT = 2,
     CH32_STK_CMP = 4,
     CH32_STK_STE = 1,
+    CH32_STK_STIE = 2,
+    CH32_STK_STRE = 8,
+    CH32_STK_FLAG_BITS = 1,
+    CH32_FLAG_STARTED = 1,
+    CH32_FLAG_IRQ = 2
 };
-static int ch32_started;
-
+static const uint32_t CH32_STK_PERIOD = 6000u;
+static const uint32_t CH32_PFIC_BASE = 0xE000E000u;
+static const uint32_t CH32_PFIC_IENR0_WORD = 0x100u / 4u;
+static const uint32_t CH32_PFIC_IPRR0_WORD = 0x280u / 4u;
+static const uint32_t CH32_SYSTICK_IRQN = 12u;
+static const uint32_t CH32_SYSTICK_CODE = 12u;
 static uint32_t ch32_tick_now(void)
 {
-    if (!ch32_started)
+    if ((kctx.hal_state[1] & CH32_FLAG_STARTED) == 0)
     {
         *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CTLR) = 0;
         *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CNT) = 0;
-        *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CMP) = 0xFFFFFFFFu;
-        *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CTLR) = CH32_STK_STE;
-        ch32_started = 1;
+        *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CMP) = CH32_STK_PERIOD - 1u;
+        *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CTLR) =
+            CH32_STK_STE | CH32_STK_STRE;
+        kctx.hal_state[1] |= CH32_FLAG_STARTED;
     }
-    return *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CNT);
+    if ((kctx.hal_state[1] & CH32_FLAG_IRQ) == 0 &&
+            (*ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_SR) & CH32_STK_FLAG_BITS) != 0)
+        kctx.hal_state[0] += CH32_STK_PERIOD;
+    return kctx.hal_state[0] + *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CNT);
 }
 static uint32_t ch32_ticks(void)
 {
     return ch32_tick_now();
 }
-static unsigned long ch32_uptime_ms(void)
+static void ch32_timer_enable(void)
 {
-    return (unsigned long)(ch32_tick_now() / (HAL_CH32_SYSCLK_HZ / 8u / 1000u));
+    (void)ch32_tick_now();
+    kctx.hal_state[1] |= CH32_FLAG_IRQ;
+    *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CTLR) =
+        CH32_STK_STE | CH32_STK_STIE | CH32_STK_STRE;
+    *ch32_reg32(CH32_PFIC_BASE, CH32_PFIC_IENR0_WORD) |= 1u << CH32_SYSTICK_IRQN;
+    __asm__ volatile("csrs mie, %0" ::"r"(0x1000u));
+    __asm__ volatile("csrs mstatus, 0x08");
+}
+static int ch32_timer_irq(uint32_t code)
+{
+    if (code != CH32_SYSTICK_CODE)
+        return 0;
+    kctx.hal_state[0] += CH32_STK_PERIOD;
+    *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_SR) = 0;
+    *ch32_reg32(CH32_PFIC_BASE, CH32_PFIC_IPRR0_WORD) = 1u << CH32_SYSTICK_IRQN;
+    return 1;
 }
 
 struct ch32_pin
@@ -137,7 +166,7 @@ static void ch32_gpio_configure(int pin, int mode)
 {
     const struct ch32_pin *p = &ch32_pin_map[pin];
     volatile uint32_t *cfg;
-    uint32_t shift = (uint32_t)(p->bit % CH32_GPIO_PINS_PER_CFG) * CH32_GPIO_PIN_BITS;
+    uint32_t shift = (uint32_t)(p->bit & CH32_GPIO_PIN_MASK) * CH32_GPIO_PIN_BITS;
     uint32_t nibble;
     if (!ch32_gpio_valid(pin))
         return;
@@ -181,10 +210,11 @@ const struct hal_ops hal_ops_ch32v003 =
     ch32_console_init,
     ch32_console_putc,
     ch32_console_getc,
-    ch32_uptime_ms,
     ch32_ticks,
+    HAL_QUANTUM_MS * 6000u,
+    ch32_timer_enable,
+    ch32_timer_irq,
     ch32_gpio_configure,
     ch32_gpio_write,
-    ch32_gpio_read,
-    0
+    ch32_gpio_read
 };

@@ -1,29 +1,6 @@
 #include "rv32nix.h"
 #include "filesystem.h"
 
-struct block
-{
-    int8_t next;
-    char data[FS_BLOCK_DATA_BYTES];
-};
-
-struct dev_entry
-{
-    char name[FS_NAME_LEN];
-    uint8_t pin;
-};
-
-static struct inode inode_list[FS_MAX_INODES];
-static struct block block_pool[FS_POOL_BLOCKS];
-static uint8_t block_pool_used;
-static const struct dev_entry fstab[FS_DEV_COUNT] =
-{
-    {"gpio0", 0}, {"gpio1", 1}, {"gpio2", 2}, {"gpio3", 3},
-    {"gpio4", 4}, {"gpio5", 5}, {"gpio6", 6}, {"gpio7", 7},
-    {"gpio8", 8}, {"gpio9", 9}, {"gpio10", 10}, {"gpio11", 11},
-    {"gpio12", 12}, {"gpio13", 13}, {"gpio14", 14}, {"gpio15", 15}
-};
-
 static int inode_first_block(const struct inode *ip)
 {
     return (int)((ip->meta >> FS_META_BLOCK_SHIFT) & FS_META_BLOCK_MASK);
@@ -35,7 +12,7 @@ static void inode_set_first_block(struct inode *ip, int block)
 }
 static void inode_init(int inum, const char *name, int parent, int is_dir)
 {
-    struct inode *ip = &inode_list[inum];
+    struct inode *ip = &kctx.inode_list[inum];
     int i = 0;
     while (name[i] != '\0' && i < FS_NAME_CHARS)
     {
@@ -63,26 +40,38 @@ void fs_init(void)
 
 struct inode *fs_inode(int inum)
 {
-    return (inum >= 0 && inum < FS_MAX_INODES) ? &inode_list[inum] : 0;
+    return (inum >= 0 && inum < FS_MAX_INODES) ? &kctx.inode_list[inum] : 0;
 }
 int fs_is_dev(int id)
 {
     return id >= FS_DEV_BASE && id < FS_DEV_BASE + FS_DEV_COUNT;
 }
-const char *fs_dev_name(int id)
+void fs_dev_name(int id, char *buf, int buf_len)
 {
-    return fs_is_dev(id) ? fstab[id - FS_DEV_BASE].name : "";
+    int pos = 0, pin;
+    if (buf_len <= 0)
+        return;
+    buf[0] = '\0';
+    if (!fs_is_dev(id))
+        return;
+    pin = id - FS_DEV_BASE;
+    while (pos < 4 && pos < buf_len - 1)
+    {
+        buf[pos] = "gpio"[pos];
+        pos++;
+    }
+    if (pin >= 10 && pos < buf_len - 1)
+    {
+        buf[pos++] = '1';
+        pin -= 10;
+    }
+    if (pos < buf_len - 1)
+        buf[pos++] = (char)('0' + pin);
+    buf[pos] = '\0';
 }
 int fs_dev_pin(int id)
 {
-    return fs_is_dev(id) ? (int)fstab[id - FS_DEV_BASE].pin : -ENODEV;
-}
-
-static int append_str(char *buf, int pos, int buf_len, const char *s)
-{
-    while (*s != '\0' && pos < buf_len - 1)
-        buf[pos++] = *s++;
-    return pos;
+    return fs_is_dev(id) ? id - FS_DEV_BASE : -ENODEV;
 }
 
 void fs_dir_name(int inum, char *buf, int buf_len)
@@ -90,99 +79,167 @@ void fs_dir_name(int inum, char *buf, int buf_len)
     int pos = 0;
     if (buf_len <= 0)
         return;
+    buf[0] = '\0';
     if (inum == FS_ROOT_INUM)
     {
-        if (buf_len > 1)
-            buf[pos++] = '/';
+        pos = str_cat(buf, pos, buf_len, "/");
     }
     else if (inum == FS_DEV_INUM)
     {
-        pos = append_str(buf, pos, buf_len, "/dev/");
+        pos = str_cat(buf, pos, buf_len, "/dev/");
     }
     else if (inum >= 0 && inum < FS_MAX_INODES)
     {
-        pos = append_str(buf, pos, buf_len,
-                         inode_parent(&inode_list[inum]) == FS_DEV_INUM ? "/dev/" : "/");
-        pos = append_str(buf, pos, buf_len, inode_list[inum].name);
-        pos = append_str(buf, pos, buf_len, "/");
+        pos = str_cat(buf, pos, buf_len,
+                      inode_parent(&kctx.inode_list[inum]) == FS_DEV_INUM ? "/dev/" : "/");
+        pos = str_cat(buf, pos, buf_len, kctx.inode_list[inum].name);
+        pos = str_cat(buf, pos, buf_len, "/");
     }
     buf[pos] = '\0';
 }
 
-static int find_inode(int parent, const char *name, enum fs_node_type type)
+static __attribute__((always_inline)) inline int name_eq_span(const char *path, int len, const char *name)
+{
+    int i;
+    if (len < 0 || len >= FS_NAME_LEN)
+        return 0;
+    for (i = 0; i < len; i++)
+    {
+        if (name[i] == '\0' || path[i] != name[i])
+            return 0;
+    }
+    return name[len] == '\0';
+}
+
+static __attribute__((always_inline)) inline int find_inode_span(int parent, const char *path, int len, enum fs_node_type type)
 {
     int i;
     for (i = 0; i < FS_MAX_INODES; i++)
     {
-        if (!inode_is_free(&inode_list[i]) &&
-                inode_parent(&inode_list[i]) == parent &&
-                strcmp(name, inode_list[i].name) == 0 &&
-                (type == FS_ANY || inode_is_dir(&inode_list[i]) == type))
+        if (!inode_is_free(&kctx.inode_list[i]) &&
+                inode_parent(&kctx.inode_list[i]) == parent &&
+                name_eq_span(path, len, kctx.inode_list[i].name) &&
+                (type == FS_ANY || inode_is_dir(&kctx.inode_list[i]) == type))
             return i;
     }
     return -ENOENT;
 }
 
-static int fs_dir_inum(const char *dir)
+static int dev_id_from_span(const char *path, int len)
 {
-    const char *p;
-    char comp[FS_NAME_LEN];
-    int n = 0, found;
-    if (strcmp(dir, "/") == 0)
-        return FS_ROOT_INUM;
-    if (strcmp(dir, "/dev/") == 0)
-        return FS_DEV_INUM;
-    if (dir[0] != '/')
-        return -EINVAL;
-    p = dir + 1;
-    while (p[n] != '\0' && p[n] != '/' && n < FS_NAME_CHARS)
-    {
-        comp[n] = p[n];
-        n++;
-    }
-    comp[n] = '\0';
-    p += (p[n] == '/') ? n + 1 : n;
-    found = find_inode(FS_ROOT_INUM, comp, FS_DIR);
-    if (found < 0)
-        found = find_inode(FS_DEV_INUM, comp, FS_DIR);
-    if (found < 0)
+    int pin;
+    if (len < 5 || len > 6)
         return -ENOENT;
-    return (strcmp(p, "") == 0 || strcmp(p, "/") == 0) ? found : -ENOENT;
+    if (path[0] != 'g' || path[1] != 'p' || path[2] != 'i' || path[3] != 'o')
+        return -ENOENT;
+    if (len == 5)
+    {
+        if (path[4] < '0' || path[4] > '9')
+            return -ENOENT;
+        pin = path[4] - '0';
+    }
+    else
+    {
+        if (path[4] != '1' || path[5] < '0' || path[5] > '5')
+            return -ENOENT;
+        pin = 10 + (path[5] - '0');
+    }
+    return FS_DEV_BASE + pin;
 }
 
-int fs_find(const char *dir, const char *name, enum fs_node_type type)
+static int type_ok(int id, enum fs_node_type type)
 {
-    int dir_inum = fs_dir_inum(dir);
-    int found, i;
-    if (dir_inum < 0)
-        return -ENOENT;
-    found = find_inode(dir_inum, name, type);
-    if (found >= 0)
-        return found;
-    if (dir_inum == FS_DEV_INUM && type != FS_DIR)
+    if (type == FS_ANY)
+        return 1;
+    if (fs_is_dev(id))
+        return type == FS_FILE;
+    return inode_is_dir(&kctx.inode_list[id]) == type;
+}
+
+int fs_find(int cwd_inum, const char *path, enum fs_node_type type)
+{
+    int cur = FS_ROOT_INUM;
+    const char *p = path;
+    if (path == 0 || path[0] == '\0')
+        return -EINVAL;
+    if (path[0] == '/')
     {
-        for (i = 0; i < FS_DEV_COUNT; i++)
+        cur = FS_ROOT_INUM;
+        p++;
+    }
+    else
+    {
+        if (cwd_inum < 0 || cwd_inum >= FS_MAX_INODES)
+            return -EINVAL;
+        cur = cwd_inum;
+    }
+    while (*p != '\0')
+    {
+        const char *start = p;
+        int len, id, last;
+        if (*p == '/')
         {
-            if (strcmp(name, fstab[i].name) == 0)
-                return FS_DEV_BASE + i;
+            p++;
+            continue;
         }
+        while (*p != '\0' && *p != '/')
+            p++;
+        len = (int)(p - start);
+        last = (*p == '\0');
+        if (len == 1 && start[0] == '.')
+        {
+            if (last)
+                return type_ok(cur, type) ? cur : -EINVAL;
+            continue;
+        }
+        if (len == 2 && start[0] == '.' && start[1] == '.')
+        {
+            cur = inode_is_free(&kctx.inode_list[cur]) ? FS_ROOT_INUM
+                  : inode_parent(&kctx.inode_list[cur]);
+            if (last)
+                return type_ok(cur, type) ? cur : -EINVAL;
+            continue;
+        }
+        if (len >= FS_NAME_LEN)
+            return -ENAMETOOLONG;
+        id = find_inode_span(cur, start, len, FS_ANY);
+        if (id < 0 && cur == FS_DEV_INUM)
+            id = dev_id_from_span(start, len);
+        if (id < 0)
+            return -ENOENT;
+        if (last)
+            return type_ok(id, type) ? id : -EINVAL;
+        if (fs_is_dev(id) || !inode_is_dir(&kctx.inode_list[id]))
+            return -ENOTDIR;
+        cur = id;
     }
-    return -ENOENT;
+    return type_ok(cur, type) ? cur : -EINVAL;
 }
 
-int fs_create(const char *dir, const char *name, int is_dir)
+int fs_create(int cwd_inum, const char *name, int is_dir)
 {
-    int dir_inum = fs_dir_inum(dir);
     int i;
-    if (dir_inum < 0)
+    if (cwd_inum < 0 || cwd_inum >= FS_MAX_INODES || name == 0 || name[0] == '\0')
         return -EINVAL;
-    if (fs_find(dir, name, FS_ANY) >= 0)
-        return -EEXIST;
+    for (i = 0; name[i] != '\0'; i++)
+    {
+        if (name[i] == '/')
+            return -EINVAL;
+    }
+    {
+        int nlen = 0;
+        while (name[nlen] != '\0' && nlen < FS_NAME_CHARS)
+            nlen++;
+        if (find_inode_span(cwd_inum, name, nlen, FS_ANY) >= 0)
+            return -EEXIST;
+        if (cwd_inum == FS_DEV_INUM && dev_id_from_span(name, nlen) >= 0)
+            return -EEXIST;
+    }
     for (i = 0; i < FS_MAX_INODES; i++)
     {
-        if (inode_is_free(&inode_list[i]))
+        if (inode_is_free(&kctx.inode_list[i]))
         {
-            inode_init(i, name, dir_inum, is_dir);
+            inode_init(i, name, cwd_inum, is_dir);
             return i;
         }
     }
@@ -194,8 +251,8 @@ static void free_chain(int first)
     int b = first;
     while (b != FS_BLOCK_NONE && b >= 0 && b < FS_POOL_BLOCKS)
     {
-        int next = block_pool[b].next;
-        block_pool_used = (uint8_t)(block_pool_used & ~(1u << b));
+        int next = kctx.block_pool[b].next;
+        kctx.block_pool_used = (uint8_t)(kctx.block_pool_used & ~(1u << b));
         b = next;
     }
 }
@@ -204,53 +261,128 @@ static int alloc_block(void)
     int b;
     for (b = 0; b < FS_POOL_BLOCKS; b++)
     {
-        if (!(block_pool_used & (1u << b)))
+        if (!(kctx.block_pool_used & (1u << b)))
         {
             int i;
-            block_pool_used |= (uint8_t)(1u << b);
-            block_pool[b].next = -1;
+            kctx.block_pool_used |= (uint8_t)(1u << b);
+            kctx.block_pool[b].next = -1;
             for (i = 0; i < FS_BLOCK_DATA_BYTES; i++)
-                block_pool[b].data[i] = '\0';
+                kctx.block_pool[b].data[i] = '\0';
             return b;
         }
     }
     return -ENOSPC;
 }
-int fs_write_buf(int id, const char *buf, int len)
+static int ensure_blocks(int id, int need)
 {
-    int need, pos = 0, b, prev, i;
-    if (fs_is_dev(id))
-        return -ENODEV;
-    if (id < 0 || id >= FS_MAX_INODES || inode_is_free(&inode_list[id]) || len < 0)
-        return -EINVAL;
-    if (len > FS_MAX_FILE_BYTES)
-        return -ENOSPC;
-    free_chain(inode_first_block(&inode_list[id]));
-    inode_set_first_block(&inode_list[id], FS_BLOCK_NONE);
-    if (len == 0)
+    int first = inode_first_block(&kctx.inode_list[id]);
+    int last = first, count = 0, b;
+    if (need == 0)
         return 0;
-    need = (len + FS_BLOCK_DATA_BYTES - 1) / FS_BLOCK_DATA_BYTES;
-    b = alloc_block();
-    if (b < 0)
-        return b;
-    inode_set_first_block(&inode_list[id], b);
-    prev = b;
-    for (i = 1; i < need; i++)
+    if (first == FS_BLOCK_NONE)
+    {
+        first = alloc_block();
+        if (first < 0)
+            return first;
+        inode_set_first_block(&kctx.inode_list[id], first);
+        last = first;
+        count = 1;
+    }
+    else
+    {
+        b = first;
+        while (b != FS_BLOCK_NONE && b >= 0 && b < FS_POOL_BLOCKS)
+        {
+            last = b;
+            count++;
+            b = kctx.block_pool[b].next;
+        }
+    }
+    while (count < need)
     {
         int nb = alloc_block();
         if (nb < 0)
             return nb;
-        block_pool[prev].next = (int8_t)nb;
-        prev = nb;
+        kctx.block_pool[last].next = (int8_t)nb;
+        last = nb;
+        count++;
     }
-    b = inode_first_block(&inode_list[id]);
-    while (pos < len && b >= 0 && b < FS_POOL_BLOCKS)
+    return 0;
+}
+
+static int seek_block(int id, int pos, int *off_out)
+{
+    int b = inode_first_block(&kctx.inode_list[id]);
+    int off = pos;
+    while (b != FS_BLOCK_NONE && b >= 0 && b < FS_POOL_BLOCKS && off >= FS_BLOCK_DATA_BYTES)
     {
-        int off = 0;
-        while (off < FS_BLOCK_DATA_BYTES && pos < len)
-            block_pool[b].data[off++] = buf[pos++];
-        b = block_pool[b].next;
+        b = kctx.block_pool[b].next;
+        off -= FS_BLOCK_DATA_BYTES;
     }
+    *off_out = off;
+    return b;
+}
+
+__attribute__((noinline)) int fs_write_at(int id, int pos, const char *buf, int len)
+{
+    int need = 0, rem, b, off, written = 0, rc;
+    if (fs_is_dev(id))
+        return -ENODEV;
+    if (id < 0 || id >= FS_MAX_INODES || inode_is_free(&kctx.inode_list[id]))
+        return -EINVAL;
+    if (pos < 0 || len < 0)
+        return -EINVAL;
+    if (len == 0)
+        return 0;
+    if (pos > FS_MAX_FILE_BYTES || len > FS_MAX_FILE_BYTES - pos)
+        return -ENOSPC;
+    rem = pos + len;
+    while (rem > 0)
+    {
+        need++;
+        rem -= FS_BLOCK_DATA_BYTES;
+    }
+    rc = ensure_blocks(id, need);
+    if (rc < 0)
+        return rc;
+    b = seek_block(id, pos, &off);
+    while (written < len)
+    {
+        int chunk = FS_BLOCK_DATA_BYTES - off;
+        if (chunk > len - written)
+            chunk = len - written;
+        while (chunk > 0)
+        {
+            kctx.block_pool[b].data[off++] = buf[written++];
+            chunk--;
+        }
+        if (written < len)
+        {
+            b = kctx.block_pool[b].next;
+            off = 0;
+        }
+    }
+    if (off < FS_BLOCK_DATA_BYTES)
+    {
+        kctx.block_pool[b].data[off] = '\0';
+    }
+    else
+    {
+        int nb = kctx.block_pool[b].next;
+        if (nb >= 0 && nb < FS_POOL_BLOCKS)
+            kctx.block_pool[nb].data[0] = '\0';
+    }
+    return len;
+}
+
+int fs_truncate(int id)
+{
+    if (fs_is_dev(id))
+        return -ENODEV;
+    if (id < 0 || id >= FS_MAX_INODES || inode_is_free(&kctx.inode_list[id]))
+        return -EINVAL;
+    free_chain(inode_first_block(&kctx.inode_list[id]));
+    inode_set_first_block(&kctx.inode_list[id], FS_BLOCK_NONE);
     return 0;
 }
 
@@ -259,24 +391,19 @@ int fs_read(int id, int pos, char *buf, int len)
     int b, i = 0, off = pos;
     if (id < 0 || id >= FS_MAX_INODES || pos < 0 || len < 0)
         return -EINVAL;
-    b = inode_first_block(&inode_list[id]);
-    while (b != FS_BLOCK_NONE && b >= 0 && b < FS_POOL_BLOCKS && off >= FS_BLOCK_DATA_BYTES)
-    {
-        b = block_pool[b].next;
-        off -= FS_BLOCK_DATA_BYTES;
-    }
+    b = seek_block(id, off, &off);
     if (b == FS_BLOCK_NONE || b < 0 || b >= FS_POOL_BLOCKS)
         return 0;
     while (i < len && b != FS_BLOCK_NONE && b >= 0 && b < FS_POOL_BLOCKS)
     {
-        char c = block_pool[b].data[off];
+        char c = kctx.block_pool[b].data[off];
         if (c == '\0')
             break;
         buf[i++] = c;
         off++;
         if (off == FS_BLOCK_DATA_BYTES)
         {
-            b = block_pool[b].next;
+            b = kctx.block_pool[b].next;
             off = 0;
         }
     }

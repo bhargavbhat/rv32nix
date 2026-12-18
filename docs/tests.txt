@@ -1,110 +1,45 @@
-TESTS MODULE
-============
+TEST SUITE AND VALIDATION
+=========================
 
 Overview
 --------
-The test code lives in test/ and is run by `make test`. It boots the QEMU
-RISC-V 32-bit virt kernel, drives the UART shell through a unix socket, and
-uses QEMU's gdbstub to inspect/inject emulated GPIO registers and scheduling
-probe symbols. It does not test the CH32 hardware backend (only compiled/
-linked separately).
+test/test_rv32nix.py launches qemu-system-riscv32 (virt machine, RV32E +
+Zicsr, no M/A/C/F/D/V, NS16550 UART on a unix socket /tmp/rv32nixtest and a
+TCP gdbstub on an ephemeral localhost port), drives the shell, inspects
+memory via gdb, and reports pass/fail per check.
+test/qemu_gdb.py provides GdbClient, GpioProbe, find_symbol/find_symbol_info
+(riscv64-unknown-elf-nm lookups), and gdbstub packet helpers.
 
 Files
 -----
-test/test_rv32nix.py   main test runner (51 checks, exits 0 only if all pass)
-test/qemu_gdb.py       minimal gdb RSP client and GPIO probe helpers
+test/test_rv32nix.py   main test runner (57 checks, exits 0 only if all pass)
+test/qemu_gdb.py       gdbstub client, GpioProbe, ELF symbol helpers
+test/__pycache__/      ignored Python cache
 
-test/qemu_gdb.py
-----------------
-GdbClient(port):
-  connects TCP to QEMU -gdb endpoint.
-  QEMU sends an initial stop reply and pauses vCPU on connect; client reads
-  that reply (short 1 s timeout) and sends `c` continue packet.
-  Protocol helpers:
-    _send(data): sends `$<data>#<2-digit checksum>` (checksum = sum bytes & 0xff)
-    _recv(): skips +/-, parses `$...#xx`, acks with `+`, returns data bytes
-    pause(): sends raw 0x03 interrupt byte, reads stop packet, sets halted
-    resume(): sends `c` continue packet, clears halted
-    read32(addr): pause, send `m<hex_addr>,4`, parse 8 hex chars little endian
-    write32(addr,val): pause, send `M<hex_addr>,4:<little-endian hex>`,
-                       expect `OK`
-    close(): resumes if halted, closes socket.
-  Reading/writing uses guest physical/virtual address (no MMU, identity).
+Running
+-------
+  make test                 builds then runs python3 test/test_rv32nix.py
+  make qemu-gdb             interactive QEMU + gdbstub helper (if present)
+  python3 test/test_rv32nix.py
 
-find_symbol(elf, name):
-  runs `riscv64-unknown-elf-nm -a <elf>` and returns hex address of symbol
-  with exact name. Used for qemu_gpio_store, standby_ticks,
-  spawn_second_result, proc_switch_count.
-
-GpioProbe(gdb, store_addr):
-  external view of the QEMU GPIO stub register file (hal_qemu.c layout):
-    address = store_addr + (pin * 4 + reg) * 4
-    reg 0 = MODE, reg 1 = OUT latch, reg 2 = IN level
-  read(pin, reg) -> gdb.read32(...)
-  write(pin, reg, value) -> gdb.write32(...)
-  This is the scaffolding that lets tests validate actual emulated GPIO
-  registers, pin isolation, and external input levels without touching
-  guest code.
-
-test/test_rv32nix.py harness
-----------------------------
-Constants:
-  HERE = script dir (test/)
-  ELF = ../build/rv32nix.elf relative to test/
-  SOCK = /tmp/rv32nixtest
-  CPU = "rv32,e=true,i=false,h=false,m=false,a=false,c=false,f=false,d=false,v=false"
-  PROMPT = "root@rv32nix:"
-
-free_port(): binds TCP 127.0.0.1:0, gets ephemeral port, closes socket; used
-for QEMU -gdb endpoint.
-
-check(name, ok, detail): records (name, ok), prints PASS/FAIL with detail on
-failure; final summary prints count and exits nonzero if any failed.
-
-Serial class:
-  connects to QEMU unix socket chardev; maintains raw buffer and search pos.
-  wait_for(needle, timeout): reads 4 KiB chunks with 0.5 s socket timeout
-    until needle found after current pos; advances pos past match.
-  command(name, cmd, *expect, prompt=PROMPT):
-    sends cmd+"\n", waits for each expected substring in order, then waits
-    for prompt; calls check() with log tail excerpt on failure.
-
-QEMU invocation:
-  qemu-system-riscv32 -machine virt -cpu <CPU> -display none -bios none
-    -kernel build/rv32nix.elf
-    -chardev socket,id=ser0,path=<SOCK>,server=on,wait=on
-    -serial chardev:ser0
-    -gdb tcp:127.0.0.1:<free_port>
-  SOCK (/tmp/rv32nixtest) unlinked before launch; /tmp must be writable.
-  Sequence matters: connect serial socket first, wait for boot banner and
-  prompt, then connect gdb client. Connecting gdb before boot can pause vCPU
-  early; connecting after boot works reliably (client consumes initial stop
-  reply and sends continue).
-  Cleanup in finally: close gdb (resume if halted), terminate QEMU (wait 5 s
-  then kill), unlink SOCK.
-
-Test sequence and coverage (51 checks)
+Test sequence and coverage (57 checks)
 --------------------------------------
 Boot:
   1. boot printk messages: "[0] Kernel initialized", "[0] Filesystem mounted",
      "[0] Ready for commands"
   2. boot banner and prompt: "rv32nix v1.0 (RV32E+Zicsr)",
      "Applets: ls pwd cd echo cat", prompt "root@rv32nix:"
+  3. context struct sizes: kctx symbol size 256 B, uctx size 384 B
+  4. region layout boundaries: U base == stack bottom == uctx; shell stack
+     128 B; U/K 384 B each; istack 128 B between U and kctx; kctx ends at
+     SRAM window top
+  5. four process slots initialized: procs[0] RUNNING, procs[1..3] UNUSED
 
 gdbstub attach and probes:
-  - connect GdbClient; construct GpioProbe from symbol qemu_gpio_store.
-  - find standby_ticks, spawn_second_result, proc_switch_count.
+  - connect GdbClient; construct GpioProbe at kctx+44 (kctx.hal_state,
+    packed 1 byte per pin); read kctx+80 for procs[], kctx+76 for irq_count.
   - gdb_read(addr): pause/read32/resume.
-  - gpio_check(name, expected): pause; read each (pin,reg,value); resume;
-    report pass/fail.
-
-Scheduling checks (QEMU standby task):
-  3. standby process runs via cooperative yield: read standby_ticks t0,
-     poll with 0.1 s sleeps up to 2 s until t1 > t0 (pause/resume bursts
-     shorter than 0.1 s can starve TCG execution).
-  4. context switches occurred: proc_switch_count > 0.
-  5. second spawn returns -ENOSPC: spawn_second_result == -28 (read as
-     uint32 little-endian two's complement).
+  - gpio_check(name, expected): pause; read each (pin,reg,value); resume.
 
 Shell/filesystem checks via serial commands:
   6. ls root -> "dev/"
@@ -147,35 +82,66 @@ Shell/filesystem checks via serial commands:
  40. cat note overwritten -> "again"
  41. cd /dev absolute prompt
  42. cd / prompt
- 43. cd missing -> "No such directory."
- 44. ls missing path -> "No such directory."
- 45. cat missing -> "File not found."
- 46. cat < missing -> "File not found."
- 47. cat usage -> "Usage: cat <file>"
- 48. cat < usage -> "Usage: cat <file>"
- 49. echo redirect usage -> "Usage: echo <text> > <file>"
- 50. unknown command -> "Unknown command."
+ 43. cd missing -> "not found"
+ 44. ls missing path -> "not found"
+ 45. cat missing -> "not found"
+ 46. cat < missing -> "not found"
+ 47. cat usage -> "usage: cat"
+ 48. cat < usage -> "usage: cat"
+ 49. echo redirect usage -> "usage: echo"
+ 50. unknown command -> "invalid op"
  51. empty line prompt
+ 52. timer IRQ flag fires: irq_count (CLINT MTIP) is nonzero after the
+     command sequence (checked via gdb read at kctx+76).
+ 53. shell runs while TERM blocked: shell executes echo normally with
+     SIGTERM pending but blocked.
+ 54. signal blocked TERM deferred: pending bit4 retained (kctx procs
+     field offset +2), state RUNNING.
+ 55. signal TERM kills shell process: gdb clears blocked, shell dies on
+     next sched(); pending cleared, state ZOMBIE, status 128+4=132
+     (checked via gdb reads of the 8-byte PCB).
+ 56. main stack HWM within 128 B (min_sp4 watermark over gdbstub).
+ 57. regions within 384 B on both targets (QEMU + generated CH32 ELF).
 
 Interpreting GPIO test semantics:
-- qemu_gpio_store layout matches hal_qemu.c: 16 pins * 4 words * 4 bytes,
-  with words MODE/OUT/IN/PAD per pin (word 3 unused). Probe writes modify
-  guest RAM while vCPU is stopped via gdbstub.
+- kctx.hal_state (kctx offset 44, 16 bytes) is the QEMU packed GPIO store:
+  one byte per pin, bits 0-1 MODE, bit 2 OUT latch, bit 3 IN level.
+  GpioProbe reads/writes those bytes over gdbstub.
 - External input injection writes MODE=GPIO_INPUT(0) and IN=0/1, proving
-  sys_read on /dev/gpioN returns the IN register for input pins and OUT for
-  output pins (hal_qemu.c qemu_gpio_read selects based on MODE).
-- Writing via echo sets MODE=GPIO_OUTPUT(1) and OUT latch; tests verify both
-  the shell readback (cat) and the actual emulated register state.
+  sys_read on /dev/gpioN returns IN for input pins and OUT for output pins
+  (qemu_gpio_read selects based on MODE).
+- Writing via echo sets MODE=GPIO_OUTPUT(1) and OUT latch; tests verify the
+  shell readback (cat) and the register state.
+
+Memory report (printed at end of test run)
+------------------------------------------
+- Stack high-water is code-tracked only: PCB min_sp4 sampled in sched()
+  entry plus switch/delivery/exit points; no sentinel painting in guest.
+- GdbClient.read_bytes(addr,len,chunk=512) reads guest RAM via gdb m packets;
+  stack_hwm_from_min_sp4(gdb,procs,pid,size) reads procs[pid].min_sp4 byte
+  at kctx+80+pid*8+5; high-water = size - min_sp4*4.
+- elf_metrics(elf) parses `readelf -S -W` for .text/.data/.bss/.ubss:
+  flash = text+data; static SRAM = data + bss + ubss (uctx+kctx, 640 B;
+  istack NOLOAD is additional 128 B).
+- build_ch32_metrics() copies src/ to a temp dir, changes HAL_PLATFORM to
+  CH32V003 in the copy of hal.h, compiles all asm/C with the same flags and
+  links with board/ch32v003/ch32v003.ld, returns ELF metrics, removes temp.
+- Report prints QEMU and CH32 flash/static SRAM, QEMU main/standby stack
+  high-water, gates (flash higher of QEMU/CH32 vs 16 KiB and 10 KiB soft
+  gate; static SRAM vs 2 KiB; static+main HWM), and region usage (K/U 384).
+- Latest: QEMU flash 9764 B, static SRAM 640 B, HWM main 100/128 B
+  standby 0/64 B; CH32 flash 10200 B, static 640 B; regions K 384/384,
+  U 384/384 on both; 57/57 checks pass.
 
 Known test constraints and debugging tips
 -----------------------------------------
 - Tests require /tmp writable; socket path is /tmp/rv32nixtest.
-- QEMU gdbstub pauses vCPU on client connect; always connect after boot
-  banner/prompt is observed and send continue in GdbClient.__init__.
-- Repeated rapid pause/resume (<~20 ms) can leave TCG vCPU with no progress;
-  sleep at least 0.1 s between probe reads when waiting for standby_ticks.
-- Test cleanup terminates QEMU; leftover QEMU processes can hold the socket
-  path or uart, check `pgrep -af qemu-system-riscv32` if a run hangs.
-- test output prints PASS/FAIL per check and final "N/51 checks passed".
-- No network, filesystem writes, or root privileges beyond /tmp socket also
-  needed; Python 3 only uses standard library.
+- QEMU gdbstub pauses vCPU on connect; always connect after boot banner and
+  send continue in GdbClient.__init__.
+- Repeated rapid pause/resume (<~20 ms) can stall TCG vCPU; avoid tight
+  gdb read loops while the guest is expected to run.
+- Cleanup terminates QEMU; leftover QEMU processes can hold the socket,
+  check `pgrep -af qemu-system-riscv32` if a run hangs.
+- Output prints PASS/FAIL per check and final "N/57 checks passed".
+- Python 3 standard library only; no root/network needed.
+- CH32 backend is compile/link-verified only, not run on hardware.

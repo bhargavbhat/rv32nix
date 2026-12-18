@@ -42,16 +42,16 @@ static const struct applet applets[] = {
   {"echo", cmd_echo}, {"cat", cmd_cat}, {0, 0}
 };
 run_command(argc, argv) scans the table, calls the first matching main, or
-prints "Unknown command.". There is no busybox symlink/argv[0] mechanism;
+prints "invalid op". There is no busybox symlink/argv[0] mechanism;
 names are matched in the shell tokenizer.
 
 Shell input loop
 ----------------
 userland_run() initializes input_len=0 and enters an infinite loop:
   - sys_read(SYS_FD_STDIN, &ch, 1) blocks; kernel yields to other processes
-    while the UART is empty, so the standby process runs cooperatively.
-  - CR or LF: echo "\r\n"; NUL-terminate input_buffer; if nonempty,
-    split_line() tokenizes on spaces/tabs into argv and run_command() executes;
+    while the UART is empty, so another READY process can run cooperatively.
+  - CR or LF: echo "\r\n"; NUL-terminate uctx.input_buffer; if nonempty,
+    split_line() tokenizes on spaces/tabs into uctx.shell_argv and run_command() executes;
     reset input_len; reprint prompt.
   - ASCII 8 or 127 (backspace/DEL): if input_len > 0, shorten buffer, NUL it,
     emit "\b \b".
@@ -73,7 +73,7 @@ cmd_ls(argc, argv):
   path = (argc > 1) ? argv[1] : ""  (empty = current directory)
   loops index = 0,1,2,... calling:
     sys_readdir(path, index, name, sizeof(name), &is_dir)
-  rc < 0: prints "No such directory." and returns rc
+  rc < 0: prints "not found" and returns rc
   rc == 0: end of listing
   rc == 1: prints name followed by "/  " for dirs or "  " for files
   if nothing was found prints "(empty)"
@@ -91,7 +91,7 @@ Applet: cd
 ----------
 cmd_cd(argc, argv):
   sys_chdir(argc > 1 ? argv[1] : "/")
-  on error prints "No such directory." and returns rc.
+  on error prints "not found" and returns rc.
 Kernel sys_chdir special-cases NULL/""/".." to root; relative names resolve
 inside current cwd; absolute paths such as /dev resolve from root.
 
@@ -100,13 +100,13 @@ Applet: echo
 cmd_echo(argc, argv):
   - scans argv[1..] for token ">"; first match becomes redir index.
   - if ">" has no following filename: prints
-    "Usage: echo <text> > <file>"
+    "usage: echo"
   - builds text from argv[1..redir-1] (or all args when no redirect), inserting
     one space between words, truncated to LINE_LEN-1 bytes.
   - no redirect: uline(text) to stdout.
   - redirected:
       fd = sys_open(argv[redir+1], SYS_O_WRITE | SYS_O_CREATE)
-      if fd < 0 -> "File not found."
+      if fd < 0 -> "not found"
       sys_write(fd, text, len)
       sys_close(fd)
       if write failed -> "No space."
@@ -123,10 +123,10 @@ Examples:
 Applet: cat
 -----------
 cmd_cat(argc, argv):
-  - requires argc >= 2 else "Usage: cat <file>"
+  - requires argc >= 2 else "usage: cat"
   - for each argv token: token "<" consumes the next token as path; missing
-    target after "<" prints "Usage: cat <file>" and returns.
-  - sys_open(path, SYS_O_READ); if fd < 0 print "File not found." and continue.
+    target after "<" prints "usage: cat" and returns.
+  - sys_open(path, SYS_O_READ); if fd < 0 print "not found" and continue.
   - loop sys_read(fd, buf, sizeof(buf)) while n > 0:
       sys_write(SYS_FD_STDOUT, buf, n)
   - sys_close(fd); emit CRLF.
@@ -139,8 +139,8 @@ Path and file capabilities
 - Absolute paths: "/", "/dev", "/dev/<name>" (trailing slash accepted in
   kernel path lookup only for root/trim logic; userland normally uses "dev").
 - Relative paths: a single name resolved in current cwd.
-- RAM filesystem has one free inode, 6-char name limit, 217 B max content.
-- /dev contains 16 virtual GPIO files gpio0..gpio15 from fstab.
+- RAM filesystem has one free inode, 6-char name limit, 93 B max content.
+- /dev contains 16 virtual GPIO files gpio0..gpio15 (generated names).
 - Shell stdout is always fd 1; stderr does not exist; errors go to fd 1.
 - No environment, no PATH, no command-line args passed to spawned tasks.
 
