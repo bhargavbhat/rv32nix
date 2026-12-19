@@ -5,8 +5,8 @@ Overview
 --------
 GPIO is accessed through the abstract pin range 0..15 (MAX_PINS = 16).
 Userland never touches GPIO registers directly: each pin appears as a device
-file /dev/gpioN (N = 0..15) via generated device names in filesystem.c, handled by
-kernel syscalls and the active HAL backend.
+file /dev/gpioN (N = 0..15) via generated device names in rv32fs.c, handled
+by kernel syscalls and the active HAL backend.
 
 Shell usage:
   echo 1 > gpio2        configure pin output and drive HIGH (in /dev)
@@ -81,7 +81,7 @@ CH32V003 port bases and register behavior:
 QEMU virt backend GPIO stub
 ---------------------------
 src/board/qemu-riscv32/hal_qemu.c keeps GPIO state directly in RAM:
-  kctx.hal_state (kctx offset 44, 16 bytes, 1 byte per pin)
+  kctx.hal_state (kctx offset 4, 16 bytes, 1 byte per pin)
   byte layout: bits0-1 MODE, bit2 OUT latch, bit3 IN level
 HAL configure/write/read update these packed bytes directly; no MMIO trap
 is involved in normal GPIO operation (trap_handler halts on faults and
@@ -103,7 +103,7 @@ for UART; its console is a separate NS16550A device.
 
 Testing GPIO in QEMU
 --------------------
-make test runs test/test_rv32nix.py (57 checks total). GPIO checks combine
+make test runs test/test_rv32nix.py (117 checks total). GPIO checks combine
 shell redirection tests with external register verification through the
 QEMU gdbstub probe (test/qemu_gdb.py).
 
@@ -142,7 +142,7 @@ gdbstub register checks (GpioProbe, MODE=0 OUT=1 IN=2):
     pin7 MODE=0, OUT=0, IN=0 confirms injected input cleanup
 
 GpioProbe address calculation:
-  address = kctx + 44 + pin (packed byte in hal_state); fields extracted
+  address = kctx + 4 + pin (packed byte in hal_state); fields extracted
   in Python. kctx symbol address is looked up from build/rv32nix.elf with
   riscv64-unknown-elf-nm. The gdbstub client consumes QEMU's initial stop
 reply on connect, sends `c` to resume, pauses with Ctrl-C (0x03), uses

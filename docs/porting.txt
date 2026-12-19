@@ -5,7 +5,7 @@ Overview
 --------
 rv32nix is split into three layers so a new CPU or board only touches the
 outer layers:
-  core:     src/*.c, src/*.h (kernel, process, filesystem, userland)
+  core:     src/*.c, src/*.h (kernel, process, rv32fs, userland)
   ISA:      src/isa.h + selected src/isa/<isa>/ (CPU primitives, context
             switch, trap entry, startup assembly)
   board:    src/board/<board>/ (HAL callbacks, memory-map linker script)
@@ -18,7 +18,7 @@ Canonical layout references
 - Memory map, context layout and measured sizes: docs/build.txt
 - Scheduler, signals, stacks and quantum: docs/process.txt
 - Syscall/pointer-check/trap contracts: docs/kernel.txt
-- Filesystem API and limits: docs/filesystem.txt
+- Filesystem API and limits: docs/rv32fs.txt (media seam: docs/rv32ftl.txt)
 This file is the canonical description of the ISA, board and linker seams.
 
 ISA seam (src/isa.h, src/isa/<isa>/)
@@ -56,12 +56,18 @@ Stack contract
 - Stack sizes and layout are in struct uctx (src/userland.h): shell stack,
   three background stacks, input_buffer, shell_argv, scratch_name.
 - `sp4` in struct proc is an offset from the owning stack base in 4-byte
-  words; `min_sp4` is the code-tracked minimum offset (watermark). Stacks
-  must therefore be 4-byte addressable and at most 1020 B; keep sizes
+  words. Stack usage is not measured on target at all (no painting, no
+  watermark, no sched-entry check): QEMU tests estimate worst-case stack
+  statically from objdump frames + call graph and gate it at the shell
+  stack size. Runtime safety is the physical SRAM edges (shell stack at
+  SRAM base faults on overflow on CH32), the sp4 switch sanity panic, the
+  trap-entry istack underflow check, and linker asserts.
+  Stacks must therefore be 4-byte addressable and at most 1020 B; keep sizes
   aligned to ISA_STACK_ALIGN (compile-time assert checks shell/bg sizes).
 - Stack grows downward on supported targets. On CH32 the shell stack starts
-  at SRAM base, so downward overflow faults; on QEMU tests rely on explicit
-  sp bounds checks and linker asserts.
+  at SRAM base, so downward overflow faults; on QEMU there is no fault at
+  the window edge, so tests rely on the static stack estimate gate and
+  linker asserts.
 - Interrupt stack is separate (mscratch swap on RISC-V) and has a lower-bound
   check in trap entry; core never runs on a process stack during a trap.
 - Userland pointers are validated by pointer checks, not hardware MMU:
@@ -123,7 +129,7 @@ Makefile variables select architecture and board:
   make                       default: ISA=riscv BOARD=qemu-riscv32
   make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
   make ch32                  convenience CH32 build target
-  make test                  QEMU suite (57 checks); build_ch32_metrics uses
+  make test                  QEMU suite (117 checks); build_ch32_metrics uses
                              the Makefile ch32 path in a temp BUILD_DIR
 FORMAT_SRCS uses wildcards over core, ISA and board C/H files. ISA flags,
 linker script and board HAL C file are selected per ISA/BOARD; adding ARM
@@ -156,5 +162,5 @@ test/qemu_gdb.py is QEMU-specific and uses hardcoded kctx field offsets; keep
 the C offset asserts in kctx.h synchronized. CH32 build is compile/link-only
 today (no hardware run). QEMU's 2 KB window is a layout convention, not a
 hardware fault boundary; CH32 SRAM edges are physical. Soft flash gate is
-10 KiB; current CH32 build slightly exceeds it by design after the seam pass
-and will be reduced in a later size pass.
+10 KiB; the current CH32 build (14120 B) overruns it intentionally under the
+14,336 B firmware hard cap (216 B margin) after flat rm/mv additions.

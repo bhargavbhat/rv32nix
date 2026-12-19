@@ -3,6 +3,7 @@ ENTRY(_start)
 MEMORY
 {
     rom (rx) : ORIGIN = 0x80000000, LENGTH = 64K
+    storage (rw) : ORIGIN = 0x80010000, LENGTH = 2048
     proc_ram (rwx) : ORIGIN = 0x80004000, LENGTH = 384
     free_ram (rwx) : ORIGIN = 0x80004180, LENGTH = 1280
     kernel_ram (rwx) : ORIGIN = 0x80004680, LENGTH = 384
@@ -18,6 +19,12 @@ SECTIONS
         *(.srodata .srodata.*)
         _etext = .;
     } >rom
+
+    .storage (NOLOAD) : {
+        _storage_start = .;
+        . = . + 2048;
+        _storage_end = .;
+    } >storage
 
     .ubss (NOLOAD) : {
         . = ALIGN(4);
@@ -65,6 +72,8 @@ SECTIONS
 }
 
 ASSERT(_start == 0x80000000, "_start must be at DRAM base 0x80000000")
+ASSERT(_storage_start == 0x80010000, "storage base")
+ASSERT(_storage_end == 0x80010800, "storage end")
 ASSERT(_kernel_end - _kernel_start <= 384, "kernel_ram overflow")
 ASSERT(_proc_end - _proc_start <= 384, "proc_ram overflow")
 ASSERT(_stack_bottom == ORIGIN(proc_ram), "stack region base")

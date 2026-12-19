@@ -6,12 +6,18 @@ rv32nix is a v6 UNIX-like OS for RISC-V 32-bit MMU-less microcontrollers which:
 
 Project goals are:
 - a minimal kernel with busybox-style userland, separated cleanly by a syscall layer
-- a small in-memory filesystem
+- a small persistent XS flash-log filesystem
 - portability to other similar ISAs like ARM and MIPS
 
 Current State:
-- applets supported: ls, pwd, cd, echo and cat
-- basic redirection with '<' and '>' is supported; pipes are not supported
+- applets supported: ls, pwd, cd, echo, cat, cp, wc, head, tail, stat,
+  ps, kill, rm, mv/rename and exit
+- basic redirection with '<' and '>' plus sequential '|' pipelines are
+  supported; background jobs and fork/exec are deferred
+- persistent XS flash-log filesystem (flat root + synthetic /dev, 50 B
+  inline files, 7-char names, flat rm and mv/rename); directories,
+  chunked 511 B files and GC are deferred
+- console exposed as /dev/ttyS0 with stdin/stdout/stderr aliases
 - GPIO pins for CH32V003 are mapped, but not yet tested on the real board
 
 The docs/ directory contains detailed documentation for each submodule and instructions for building and testing with QEMU.

@@ -4,11 +4,12 @@ USERLAND MODULE
 Overview
 --------
 src/userland.c is a tiny busybox-style multicall userland linked into the
-kernel image. It contains only the shell and five applets:
-  ls, pwd, cd, echo, cat
+kernel image. It contains the shell and sixteen applet names:
+  ls, pwd, cd, echo, cat, cp, wc, head, tail, stat, ps, kill, rm, mv,
+  rename, exit
 It includes only syscall.h and userland.h. All filesystem, GPIO, console,
 and process interactions go through sys_* calls; it never includes rv32nix.h,
-hal.h, filesystem.h, or process.h.
+hal.h, rv32fs.h, or process.h.
 
 Files
 -----
@@ -17,18 +18,25 @@ src/userland.h    uctx layout, shared constants, userland_run() prototype
 
 Constants (userland.h)
 ----------------------
-SHELL_MAX_ARGS   = 6   max words in one command line (last slot for NULL)
-INPUT_LEN        = 32  line input buffer size (uctx.input_buffer)
-NAME_LEN         = 8   readdir/cwd scratch size (fits 6-char + NUL names)
+SHELL_MAX_ARGS   = 6   pointer slots: up to 5 words plus trailing NULL
+INPUT_LEN        = 26  line input buffer size (uctx.input_buffer)
+NAME_LEN         = 8   readdir/cwd scratch size (7-char name + NUL)
 SHELL_STACK_SIZE = 128 shell stack size
 PROC_STACK_SIZE  = 64  background stack size
 BG_STACK_COUNT   = 3   background stack slots
 
 struct uctx (384 B .ubss, U region base):
-  shell_stack[32] 128 B, bg_stack[3][16] 192 B, input_buffer[32] 32 B,
-  shell_argv[6] 24 B, scratch_name[8] 8 B
-Userland accesses its stacks/globals through uctx; it includes only
-syscall.h and userland.h.
+  +0x000 shell_stack[32]    128 B, pid 0 shell stack
+  +0x080 bg_stack[3][16]    192 B, 3 x 64 B background stacks
+  +0x140 input_buffer[26]    26 B, current command line
+  +0x15a scalar fields        6 B: input_len, esc, pl_idx, pl_start,
+                                  pl_argc (16-bit)
+  +0x160 shell_argv[6]       24 B, token pointers (last slot NULL)
+  +0x178 scratch_name[8]      8 B, shared scratch/ls name buffer
+Userland accesses stacks and globals through uctx; it includes only
+syscall.h and userland.h. Tools temporarily reuse unused background stack
+words (bg_stack[1]/bg_stack[2]) as scratch because no release applet spawns
+background processes yet; revisit if background jobs are added.
 
 Local helpers
 -------------
@@ -36,43 +44,76 @@ scmp(a,b)          minimal lexicographic string compare (unsigned chars)
 ulen(s)            string length
 uputs(s)           sys_write(SYS_FD_STDOUT, s, ulen(s))
 uline(s)           uputs(s) then sys_write "\r\n"
+uwr(fd,s)          sys_write(fd, s, ulen(s))
+atoi_small(s)      decimal parse, ignores non-digits, clamps at 9999
+put_u16(v)         noinline decimal output via repeated subtraction
+                   (avoids libgcc division; values 0..9999)
 Shell startup prints:
   \n--- rv32nix v1.0 (RV32E+Zicsr) ---
-  Applets: ls pwd cd echo cat
+  Applets: ls pwd cd echo cat cp wc head tail stat ps kill rm mv rename exit
   root@rv32nix:<cwd>#
-Prompt uses sys_getcwd() into uctx.scratch_name (8 bytes; current FS cwd paths
-fit, longer future paths would truncate).
+Prompt uses sys_getcwd() into uctx.scratch_name (8 bytes; current FS cwd
+paths fit, longer future paths would truncate).
 
 Applet dispatch (busybox style)
 -------------------------------
 struct applet { const char *name; applet_fn main; };
 static const struct applet applets[] = {
   {"ls", cmd_ls}, {"pwd", cmd_pwd}, {"cd", cmd_cd},
-  {"echo", cmd_echo}, {"cat", cmd_cat}, {0, 0}
+  {"echo", cmd_echo}, {"cat", cmd_cat}, {"cp", cmd_cp},
+  {"wc", cmd_wc}, {"head", cmd_head}, {"tail", cmd_tail},
+  {"stat", cmd_stat}, {"ps", cmd_ps}, {"kill", cmd_kill},
+  {"rm", cmd_rm}, {"mv", cmd_mv}, {"rename", cmd_mv},
+  {"exit", cmd_exit}, {0, 0}
 };
-run_command(argc, argv) scans the table, calls the first matching main, or
-prints "invalid op". There is no busybox symlink/argv[0] mechanism;
-names are matched in the shell tokenizer.
+run_one() scans the table, calls the first matching main, or prints
+"invalid op". There is no busybox symlink/argv[0] mechanism; names are
+matched in the shell tokenizer. Applet functions receive the parsed argv
+slice, so pipeline stages see their own argv[0]. Return values are not
+used by the shell except internally in applets.
 
 Shell input loop
 ----------------
 userland_run() initializes input_len=0 and enters an infinite loop:
-  - sys_read(SYS_FD_STDIN, &ch, 1) blocks; kernel yields to other processes
-    while the UART is empty, so another READY process can run cooperatively.
+  - sys_read(SYS_FD_STDIN, &ch, 1) blocks; the kernel yields to READY
+    processes while the UART is empty, so other processes can run
+    cooperatively.
   - CR or LF: echo "\r\n"; NUL-terminate uctx.input_buffer; if nonempty,
-    split_line() tokenizes on spaces/tabs into uctx.shell_argv and run_command() executes;
-    reset input_len; reprint prompt.
-  - ASCII 8 or 127 (backspace/DEL): if input_len > 0, shorten buffer, NUL it,
-    emit "\b \b".
-  - Any other byte while input_len < INPUT_LEN-1: store in buffer and echo it.
-No history, quoting, escaping, variables, pipes, or job control exist.
+    split_line() tokenizes on spaces/tabs into uctx.shell_argv and
+    run_command() executes; reset input_len; reprint prompt. run_command
+    splits the token list on "|" into pipeline stages (see Pipelines below).
+  - ASCII 8 or 127 (backspace/DEL): if input_len > 0, shorten buffer, NUL
+    it, emit "\b \b".
+  - ESC starts a swallowed escape sequence (CSI "ESC["/SS3 "ESCO" through
+    the final byte 0x40..0x7E, or one Alt-style byte); other control and
+    non-ASCII bytes are ignored. None of these consume input buffer space.
+  - Printable ASCII (32..126) or tab while input_len < INPUT_LEN-1:
+    store in buffer and echo it.
+No history, quoting, variables, or job control exist.
+
+Pipelines (basic, sequential)
+-----------------------------
+A command line may contain "|" separators (echo hi | cat). Stages run
+sequentially in the shell process: between stages the runner calls
+sys_redirect to point the previous stage's stdout and the next stage's
+stdin at a single in-kernel pipe (104 B ring buffer in the kctx tail).
+The writer never blocks (short count when full, excess output is
+dropped); the reader drains buffered bytes then sees EOF. This works for
+small outputs (echo lines, <=50 B files) and truncates larger ones (e.g.
+long ls output). True concurrent multi-process pipelines are deferred;
+the pipe kinds and redirect seam are in place for them.
+cat, wc, head and tail with no file operands read stdin only when stdin is
+redirected from the pipe (otherwise they print usage or block on console
+input as appropriate). Because one shell line holds at most 5 tokens,
+pipeline commands must attach numeric flag values (e.g. "echo x | head -c2",
+"echo b | tail -n1"); the split form "-c 2" can exceed the token limit.
 
 Tokenizer
 ---------
 split_line(char *line, char **argv) scans left to right:
   - skips spaces and tabs
-  - stops on NUL or when argc reaches SHELL_MAX_ARGS - 1
-  - records token start, advances to whitespace/NUL, writes NUL and skips one
+  - stops on NUL or when argc reaches SHELL_MAX_ARGS - 1 (5 words)
+  - records token start, advances to whitespace/NUL, writes NUL and skips
   - terminates argv[argc] = 0
 Command words are case-sensitive (applet lookup uses scmp).
 
@@ -80,22 +121,28 @@ Applet: ls
 ----------
 cmd_ls(argc, argv):
   path = (argc > 1) ? argv[1] : ""  (empty = current directory)
+  "-l" as argv[1] enables long form and optional path becomes argv[2].
   loops index = 0,1,2,... calling:
     sys_readdir(path, index, name, sizeof(uctx.scratch_name), &is_dir)
   (name aliases uctx.scratch_name)
   rc < 0: prints "not found" and returns rc
   rc == 0: end of listing
-  rc == 1: prints name followed by "/  " for dirs or "  " for files
+  rc == 1: plain form prints name followed by "/  " for dirs or "  " for
+           files; long form stats path/name (path built in bg_stack[2]+8,
+           a 56 B scratch buffer) and prints "dir name[ /]" or
+           "size name[ /]" where size comes from sys_stat.
   if nothing was found prints "(empty)"
-  always ends with CRLF.
+  plain form ends with CRLF; long form prints CRLF per entry.
 Examples:
   ls               -> "dev/  " at root; 16 gpio names under /dev
-  ls /dev          -> gpio0 .. gpio15
+  ls /dev          -> gpio0 .. gpio15, ttyS0, ttyS1, stdin/stdout/stderr
+  ls -l /dev       -> "0 gpio0", ..., "0 ttyS0", ...
 
 Applet: pwd
 -----------
-cmd_pwd(): sys_getcwd(dir, sizeof(dir)); uline(dir). At root prints "/".
-/dev prints "/dev/". (Trailing slash is how fs_dir_name formats dirs.)
+cmd_pwd(): sys_getcwd(dir, sizeof(dir)); prints dir + CRLF. At root prints
+"/". /dev prints "/dev/" (trailing slash is how rv32fs_dir_name formats
+directories).
 
 Applet: cd
 ----------
@@ -108,22 +155,27 @@ inside current cwd; absolute paths such as /dev resolve from root.
 Applet: echo
 ------------
 cmd_echo(argc, argv):
+  - "-n" as argv[1] suppresses the trailing CRLF on stdout.
   - scans argv[1..] for token ">"; first match becomes redir index.
   - if ">" has no following filename: prints "usage: echo".
   - no redirect: streams argv[1..] to stdout, one space between words,
-    ending with "\r\n".
+    ending with "\r\n" unless -n.
   - redirected:
       fd = sys_open(argv[redir+1], SYS_O_WRITE | SYS_O_CREATE | SYS_O_TRUNC)
       if fd < 0 -> "not found", return error.
       streams argv[1..redir-1] with single spaces through sys_write(fd, ...)
       sys_close(fd); write error -> "not available"
+    Redirected echo historically emits no trailing newline (only stdout
+    mode appends CRLF), so created files contain the words only.
 The kernel handles the target type:
   - RAM file (created in cwd if missing and relative): TRUNC empties it
     first, then writes at position 0.
   - /dev/gpioN device: first char '1' drives HIGH, anything else LOW, and
     configures pin as OUTPUT.
+  - /dev/ttyS0 device: writes text to the console.
 Examples:
   echo hello world              -> hello world
+  echo -n raw                   -> raw without CRLF
   echo hello > note             -> creates/replaces RAM file note
   echo 1 > gpio2                (in /dev)
   echo 1 > /dev/gpio13          (absolute from anywhere)
@@ -131,30 +183,146 @@ Examples:
 Applet: cat
 -----------
 cmd_cat(argc, argv):
-  - requires argc >= 2 else "usage: cat"
-  - for each argv token: token "<" consumes the next token as path; missing
-    target after "<" prints "usage: cat" and returns.
+  - optional leading "-n" numbers lines: each output line starts with the
+    1-based decimal line number plus a tab. The counter is continuous over
+    all operands of one command and counts '\n' bytes.
+  - with file operands: cats each operand; token "<" consumes the next
+    token as path; missing target after "<" prints "usage: cat" and returns.
+  - with no file operands and stdin redirected from a pipe, copies stdin to
+    stdout until EOF (numbered when -n was given); otherwise prints
+    "usage: cat".
   - sys_open(path, SYS_O_READ); if fd < 0 print "not found" and continue.
-  - loop sys_read(fd, &ch, 1) while > 0: sys_write(stdout, &ch, 1)
-  - sys_close(fd); emit CRLF.
+  - loop sys_read(fd, &ch, 1) while > 0: optional line prefix, then
+    sys_write(stdout, &ch, 1)
+  - sys_close(fd); emit CRLF after each file.
 For GPIO devices the kernel returns ASCII '0' or '1' once, so cat shows
-status (e.g. "1"). For RAM files it streams stored text one byte at a time.
+status (e.g. "1"). For RAM files it streams stored bytes one at a time.
 Multiple files are processed in sequence.
+
+Applet: cp
+----------
+cmd_cp(argc, argv):
+  requires two operands ("usage: cp" otherwise).
+  fd0 = sys_open(argv[1], SYS_O_READ); missing -> "not found".
+  fd1 = sys_open(argv[2], WRITE|CREATE|TRUNC); failure -> close source,
+        "not available".
+  streams bytes from source fd to destination fd one at a time, closes
+  both. Uses both per-process fd slots (fd 2 and fd 3), demonstrating the
+  2-fd model.
+
+Applet: wc
+----------
+cmd_wc(argc, argv):
+  flags -l (lines), -w (words), -c (bytes), combinable (-lw, -lc...).
+  With no flags all three are selected. No operand reads stdin (e.g. from
+  a pipe or console); one operand opens that file.
+  Counts bytes, '\n' lines, and words (maximal runs of non-whitespace;
+  whitespace is space, tab, CR, LF). Output order is lines, words, bytes;
+  each selected count is followed by a space, then the filename if any,
+  then CRLF. put_u16 formats counts without division.
+
+Applet: head
+------------
+cmd_head(argc, argv):
+  defaults to 5 lines. Leading options:
+    -n N / -nN   number of lines
+    -c N / -cN   number of bytes
+  Missing value prints "usage: head". One operand opens a file; otherwise
+  reads stdin (pipe or console). Streams bytes until the line or byte limit
+  is reached; no trailing newline is added by head itself.
+
+Applet: tail
+------------
+cmd_tail(argc, argv):
+  defaults to 5 lines. Leading options -n N/-nN and -c N/-cN as for head;
+  missing value prints "usage: tail"; -n0/-c0 produce no output.
+  File mode:
+    -c: sys_lseek(fd, END) to get size, seek to size-count, stream bytes.
+    -n: first pass counts '\n', seek to SET 0, skip (lines-count) newlines,
+        stream the remainder. Files with no trailing newline work; zero
+        lines takes the early empty-output path.
+  Stdin mode uses a 64 B ring buffer carved out of uctx.bg_stack[1] (only
+  the last 64 bytes of piped input are retained); line mode scans backwards
+  in the ring for the requested newline count, byte mode returns the last
+  count bytes (clamped to available). Reading drains stdin completely.
+
+Applet: stat
+------------
+cmd_stat(argc, argv):
+  requires one path ("usage: stat").
+  sys_stat(path, &st) fills struct sys_stat { uint16_t size; uint8_t is_dir; }.
+  error -> "not found". Directory -> "dir <path>"; file/device ->
+  "size=<n> <path>" (devices report size 0). Ends with CRLF.
+
+Applet: ps
+----------
+cmd_ps(argc, argv):
+  loops pid index 0..3; for each uses a 20-byte local buffer (stack,
+  writable-check compliant) and calls sys_ps_line(i, line, 20).
+  Kernel formats "<pid> <state> <cwd> <status>" using rv32fs_dir_name and
+  decimal status without division. States: U unused, R ready/running,
+  S stopped, Z zombie. Example: "0 R / 0". All four slots are printed.
+
+Applet: kill
+------------
+cmd_kill(argc, argv):
+  requires pid and signal numbers ("usage: kill" otherwise); parsed with
+  atoi_small. sys_kill(pid, sig) sets the pending bit for sig 0..7.
+  Errors (bad pid, bad sig, UNUSED/ZOMBIE slot) print "not found". Fixed
+  signal delivery happens at the target's next sched() point. Signal 7
+  (SIGCHLD) is delivered/cleared without terminating, useful for testing
+  delivery without stopping the shell.
+
+Applet: rm
+----------
+cmd_rm(argc, argv):
+  requires one operand ("usage: rm" otherwise). Calls sys_remove(argv[1]).
+  Success prints nothing. -EBUSY prints "busy" (the inode is open in some
+  process fd slot); any other error prints "not found". Flat files only;
+  /dev device nodes are rejected.
+
+Applet: mv / rename
+-------------------
+cmd_mv(argc, argv) (also dispatched as "rename"):
+  requires source and destination ("usage: mv" otherwise). Calls
+  sys_rename(argv[1], argv[2]). Flat root files only: the ID and inline
+  content are preserved while the name changes; open fds remain valid.
+  Destination must not already exist (+EEXIST prints "exists").
+  Source is resolved like other flat paths; destination accepts a plain
+  name when cwd is root or a single leading "/" absolute name. Missing
+  source, device source, or invalid destination prints "not found".
+
+Applet: exit
+------------
+cmd_exit(): calls sys_exit(0), which marks the shell slot ZOMBIE and never
+returns. With no spawn caller in release builds the scheduler has no READY
+process afterwards, so the system stays in the idle scheduler loop (no
+reboot/shutdown command). Kept for future foreground job/exit semantics.
 
 Path and file capabilities
 --------------------------
 - Absolute paths: "/", "/dev", "/dev/<name>" (trailing slash accepted in
   kernel path lookup only for root/trim logic; userland normally uses "dev").
 - Relative paths: a single name resolved in current cwd.
-- RAM filesystem has one free inode, 6-char name limit, 93 B max content.
-- /dev contains 16 virtual GPIO files gpio0..gpio15 (generated names).
-- Shell stdout is always fd 1; stderr does not exist; errors go to fd 1.
+- Persistent XS filesystem: flat root plus synthetic /dev, max 7-char names,
+  30 live file IDs, max 50 B inline file content in the current milestone
+  (511 B chunked design deferred). Flat rm and mv/rename are implemented;
+  persistent subdirectories, mkdir and rmdir are not implemented yet.
+- /dev contains 16 virtual GPIO files gpio0..gpio15 (generated names) and
+  ttyS0/ttyS1/stdin/stdout/stderr. ttyS0 and the alias names map to the
+  console; ttyS1 is a stub (-ENODEV) until the bitbang serial port lands.
+- Two per-process open slots (fd 2 and fd 3), 3-byte folded open state;
+  O_APPEND is supported by the kernel, O_CREATE/O_TRUNC used by echo/cp.
+- Shell stdout is fd 1; stderr does not exist; errors go to fd 1.
 - No environment, no PATH, no command-line args passed to spawned tasks.
+- Tool scratch uses uctx fields and unused bg_stack words; stdin tail's
+  64 B ring in bg_stack[1] is an intentional temporary limitation.
 
 Exit status / process interaction
 ---------------------------------
-Applets return int but run_command ignores the value; the shell process never
-calls sys_exit. sys_spawn/sys_yield/sys_exit/sys_wait prototypes exist in
-syscall.h for future foreground/background job spawning, but userland has no
-spawn caller yet. Only the shell (pid 0) runs in release builds; pid 1..3
-are background slots. No probe task is linked.
+Applets return int but run_command ignores the value. sys_exit from the
+exit applet terminates the shell process slot; sys_spawn/sys_yield/
+sys_wait prototypes exist in syscall.h for future foreground/background
+job spawning, but userland has no spawn caller yet. Only the shell (pid 0)
+runs in release builds; pids 1..3 are background slots. No probe task is
+linked.

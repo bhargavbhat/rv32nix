@@ -1,6 +1,7 @@
 #include "hal.h"
 #include "kctx.h"
 #include "isa.h"
+#include "rv32ftl.h"
 
 static const uint32_t QEMU_UART_BASE = 0x10000000u;
 static volatile uint8_t *qemu_uart_reg(uint32_t offset)
@@ -113,4 +114,70 @@ const struct hal_ops hal_ops =
     .gpio_write = qemu_gpio_write,
     .gpio_read = qemu_gpio_read,
     .gpio_valid = qemu_gpio_valid
+};
+
+extern char _storage_start;
+
+static uint8_t *qemu_storage_bytes(void)
+{
+    return (uint8_t *)(uintptr_t)&_storage_start;
+}
+
+static int qemu_storage_init(const void *context)
+{
+    uint32_t i;
+    uint8_t *p = qemu_storage_bytes();
+    (void)context;
+    for (i = 0; i < 2048u; i++)
+        p[i] = 0xFFu;
+    return RV32FTL_OK;
+}
+
+static int qemu_storage_read16(const void *context, uint32_t offset, uint16_t *value)
+{
+    uint8_t *p = qemu_storage_bytes();
+    (void)context;
+    *value = (uint16_t)p[offset] | ((uint16_t)p[offset + 1u] << 8);
+    return RV32FTL_OK;
+}
+
+static int qemu_storage_program16(const void *context, uint32_t offset, uint16_t value)
+{
+    uint8_t *p = qemu_storage_bytes();
+    (void)context;
+    p[offset] = (uint8_t)(value & 0xFFu);
+    p[offset + 1u] = (uint8_t)((value >> 8) & 0xFFu);
+    return RV32FTL_OK;
+}
+
+static int qemu_storage_erase(const void *context, uint32_t erase_index)
+{
+    uint32_t i;
+    uint8_t *p = qemu_storage_bytes();
+    uint32_t offset = erase_index << 6;
+    (void)context;
+    for (i = 0; i < 64u; i++)
+        p[offset + i] = 0xFFu;
+    return RV32FTL_OK;
+}
+
+const struct rv32ftl_media rv32fs_media =
+{
+    .volume_bytes = 2048u,
+    .record_size = 64u,
+    .erase_size = 64u,
+    .program_unit = 2u,
+    .record_shift = 6u,
+    .erase_shift = 6u,
+    .erased_byte = 0xFFu,
+    .flags = 0u,
+    .context = 0,
+    .init = qemu_storage_init,
+    .read16 = qemu_storage_read16,
+    .program16 = qemu_storage_program16,
+    .erase_block = qemu_storage_erase,
+    .sync = 0,
+    .is_bad = 0,
+    .mark_bad = 0,
+    .ecc_status = 0
 };

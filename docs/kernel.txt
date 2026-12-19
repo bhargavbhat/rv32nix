@@ -10,25 +10,29 @@ isolates userland from filesystem, process, and HAL internals.
 
 Files
 -----
-src/kernel.c     entry point, traps, printk, strlen/strcmp, sys_* calls
-src/syscall.h    userland-facing syscall ABI and constants
+src/kernel.c     entry point, traps, printk, strlen/strcmp/str_cat, sys_* calls
+src/syscall.h    userland-facing syscall ABI, constants, struct sys_stat
 src/rv32nix.h    errno subset, string prototypes, console helpers, printk
-src/userland.h   shell entry point used only by main
+src/rv32fs.h     filesystem API, open-state helpers, flags (kernel side)
+src/userland.h   uctx layout and shell entry point used only by main
+src/kctx.h       kernel context struct and pipe ring
 
 Entry point and boot order
 --------------------------
 main() runs:
   1. hal_init()        bind kctx.hal=&hal_ops and init console/timer
-  2. fs_init()         seed root and /dev inodes, print boot messages
-  3. proc_init()       set up process 0 (shell) with cwd = FS_ROOT_INUM
-  4. userland_run()    run the busybox-style shell forever
+  2. rv32fs_init()     validate/mount the board media and scan XS records
+  3. printk()          "Kernel initialized", "Filesystem mounted",
+                       "Ready for commands"
+  4. proc_init()       set up process 0 (shell) with cwd = RV32FS_ROOT_INUM
+  5. userland_run()    run the busybox-style shell forever
 
 Trap handling
 -------------
 src/isa/riscv/trap.s swaps sp with mscratch (dedicated 128 B istack at K
 base), subtracts 64 B, saves x1,x3..x15, checks sp >= _istack_bottom
 (underflow branches to trap_bad, a j . halt), calls the generic
-trap_handler(), restores registers and mrets. ISA-specific cause/epc/info
+trap_handler(), restores registers and mret. ISA-specific cause/epc/info
 are read through src/isa.h helpers (RISC-V mcause/mepc/mtval in
 src/isa/riscv/isa_impl.h).
 
@@ -38,7 +42,7 @@ CH32 SysTick code 12 via PFIC), it bumps kctx.irq_count, sets
 kctx.need_sched = 1, and returns. The actual switch happens later at the
 next sched() point; the handler never touches the process table. Any
 other trap is a fault: trap_halt() prints
-  TRAP cause=<n> mepc=0x<hex> mtval=0x<hex>
+  trap <cause> 0x<mepc> 0x<mtval>
 and spins forever. There is no exception recovery or syscall-by-ecall
 path.
 
@@ -47,6 +51,7 @@ String routines
 The kernel is freestanding and links only libgcc. kernel.c provides:
   strlen(s)            length as size_t
   strcmp(a, b)         unsigned-byte comparison result
+  str_cat(dst,pos,len,src) bounded append returning new position
 No memcpy/memset/strcpy/strncpy/strncmp/strncat are present; filesystem and
 userland use explicit loops. This keeps the binary small and avoids pulling
 unused routine sections.
@@ -54,7 +59,8 @@ unused routine sections.
 printk
 ------
 printk(msg) prints "[<uptime_ticks_hex>] <msg>\r\n" via hal_ticks(),
-console_write(), console_write_hex(), and console_write_line(). Boot messages from fs_init() are:
+console_write(), console_write_hex(), and console_write_line(). Boot
+messages are:
   [0] Kernel initialized
   [0] Filesystem mounted
   [0] Ready for commands
@@ -73,8 +79,8 @@ errno values
 ------------
 Kernel/internal calls return -ERRNO on failure using the small enum in
 syscall.h:
-  ENOENT=2, ESRCH=3, EBADF=9, EFAULT=14, EEXIST=17, ENODEV=19,
-  ENOTDIR=20, EINVAL=22, ENOSPC=28, ENAMETOOLONG=36
+  ENOENT=2, ESRCH=3, EIO=5, EBADF=9, EFAULT=14, EBUSY=16, EEXIST=17,
+  ENODEV=19, ENOTDIR=20, EINVAL=22, ENOSPC=28, ENAMETOOLONG=36
 
 Syscall model
 -------------
@@ -85,58 +91,116 @@ is the isolation seam. A future upgrade can replace the bodies with an ecall
 dispatch table in trap_handler() without changing userland callers.
 
 FD model:
-  fd 0  = stdin (blocking console read; yields via sched())
-  fd 1  = stdout (console write)
-  fd 2.. = per-process open slots (PROC_MAX_FDS = 2 in process.h)
-Paths resolve relative to proc_current()->cwd_inum or absolute from "/".
-Absolute path parsing supports "/" and two-level paths such as "/dev/gpio2".
-sys_open with SYS_O_CREATE creates a RAM file only for relative names.
+  fd 0  = stdin (blocking console read; yields via sched()); may be
+          redirected to the sequential kernel pipe
+  fd 1  = stdout (console write); may be redirected to the pipe
+  fd 2  = per-process open slot 0 (3-byte packed open state)
+  fd 3  = per-process open slot 1 (PROC_MAX_FDS = 2)
+  The redirect bits live in struct proc.redirect (PROC_STDIN_PIPE=1,
+  PROC_STDOUT_PIPE=2). The pipe is a 104 B ring buffer (RV32PIPE_BYTES)
+  in the kctx tail plus head/tail/count/writer_done bytes.
+  /dev/ttyS0 (and stdin/stdout/stderr aliases) opens the console as a
+  regular device fd; /dev/ttyS1 is reserved and returns -ENODEV.
+Paths resolve relative to proc_current()->cwd or absolute from "/".
+Absolute path parsing supports "/", "/dev", and "/dev/<name>"; SYS_O_CREATE
+only creates files for relative names in the current directory.
+Open state layout (rv32fs_open_* helpers):
+  byte 0 offset bits 0..7, byte 1 file id/device pin,
+  byte 2 bit0 READ, bit1 WRITE, bit2 APPEND, bit3 DEVICE,
+         bit4 offset bit 8, bit5 TTY, bits 6..7 reserved, bit7 VALID.
 
 Syscall reference
 -----------------
 int sys_open(const char *path, int flags)
   Resolves a file or device node. flags: SYS_O_READ(0), SYS_O_WRITE(1),
-  SYS_O_CREATE(2), SYS_O_TRUNC(4). On missing relative path with CREATE,
-  calls fs_create() in the current directory; TRUNC empties an existing
-  non-device file. Allocates a proc fd slot; returns fd or -errno
-  (-ENOENT/-ENOSPC/-EBADF etc).
+  SYS_O_CREATE(2), SYS_O_TRUNC(4), SYS_O_APPEND(8). On a missing relative
+  path with CREATE, calls rv32fs_create() in the current directory; TRUNC
+  empties an existing non-device file through rv32fs_write_at(id, 0, 0, 0).
+  Allocates the first free slot of the two per-process fd slots; returns
+  fd 2/3 or -errno (-ENOENT/-ENOSPC/-EBADF etc). Devices record pin plus
+  DEVICE and (for ttyS0/ttyS1) TTY open flags; O_APPEND sets a persistent
+  append flag for files.
 
 int sys_read(int fd, char *buf, int len)
-  fd 0: loops hal_console_getc(); while no char, calls sched(), then stores
-  one byte and returns 1. File fd: fs_read(id, pos, buf, len), advances pos.
-  Device fd: returns ASCII '0' or '1' once from hal_gpio_read(pin), then EOF 0.
+  sched(0); validates len and writable buf. fd 0: pipe_read when redirected
+  to the pipe, otherwise con_read() which loops hal_console_getc() and
+  calls sched(1) while empty, then stores one byte. fd 2/3: looks up the
+  open slot; tty device reads via con_read() (ttyS1 returns -ENODEV); GPIO
+  returns ASCII '0' or '1' once then EOF 0; file calls rv32fs_read(id,
+  offset, buf, len) and advances the offset. Supports both fd slots.
 
 int sys_write(int fd, const char *buf, int len)
-  fd 1: outputs len bytes on console. Device fd: if len > 0 configures the
-  pin output and drives HIGH when buf[0]=='1', otherwise LOW. Regular file
-  fd: fs_write_at(id, pos, buf, len) writes at the fd offset; returns wrote len or errno.
+  sched(0); validates read-only buf. fd 1: pipe_write() when stdout is
+  redirected, otherwise con_write() to the console. fd 2/3: tty device
+  writes to the console (ttyS1 -> -ENODEV); GPIO device configures the pin
+  as OUTPUT and drives HIGH when buf[0]=='1', else LOW (on first write),
+  returning len; regular file calls rv32fs_write_at(id, pos, buf, len),
+  using pos=-1 for O_APPEND, and advances the offset for non-append opens.
 
 int sys_close(int fd)
-  Releases fd >= SYS_FD_FIRST; returns 0 or -EBADF.
+  Releases fd 2/3 (clears the 3-byte open state); returns 0 or -EBADF.
+
+int sys_lseek(int fd, int offset, int whence)
+  fd 2/3 non-device only. whence SYS_SEEK_SET(0), SYS_SEEK_CUR(1),
+  SYS_SEEK_END(2, size via rv32fs_size). Target must be 0..511; updates
+  the packed offset and returns the new offset or -errno.
+
+int sys_redirect(int fd, int kind)
+  fd 0 or 1; kind SYS_REDIRECT_CONSOLE(0), SYS_REDIRECT_PIPE(1),
+  SYS_REDIRECT_QUERY(2). Setting stdout to pipe resets ring head/tail/
+  count and clears writer_done; clearing stdout to console marks
+  writer_done=1 so a reader drains then sees EOF. stdin only toggles its
+  PROC_STDIN_PIPE bit. QUERY returns the current kind for the fd.
+
+int sys_stat(const char *path, struct sys_stat *st)
+  struct sys_stat { uint16_t size; uint8_t is_dir; }. Validates st and path.
+  Root and /dev report is_dir=1, size=0; devices report size=0,is_dir=0;
+  ordinary files report inline size from rv32fs_size(); returns 0 or errno.
+
+int sys_ps_line(int index, char *buf, int len)
+  Requires len >= 16 and writable buf. Formats one process slot as
+  "<pid> <state> <cwd> <status>" (state U/R/S/Z, cwd via
+  rv32fs_dir_name, decimal status without division) and returns 1.
+
+int sys_remove(const char *path)
+  Resolves a flat file, rejects synthetic /dev devices (-ENODEV), scans all
+  process open slots and returns -EBUSY if any non-device open slot holds
+  that file ID, then erases all valid records for the ID. Returns 0 or
+  -ENOENT/-EFAULT/-ENODEV/-EBUSY.
+
+int sys_rename(const char *oldpath, const char *newpath)
+  Resolves a flat file source (rejecting /dev devices), validates the flat
+  root destination name (optional single leading "/", 1..7 chars, no
+  further slash, root cwd required for relative destination), then calls
+  rv32fs_rename(). Same name is a no-op; an existing other destination
+  returns -EEXIST. Preserves ID/content so open fds stay valid.
 
 int sys_readdir(const char *path, int index, char *name, int name_len,
                 int *is_dir)
   Validates pointers/path, resolves the directory, and calls
-  fs_readdir(dir_inum, index, ...). Filesystem enumerates RAM inodes then
-  valid /dev gpio entries (hal_gpio_valid), returning 1 on entry, 0 at end,
-  negative errno on bad path/args.
+  rv32fs_readdir(dir_inum, index, ...). Enumerates persistent files then
+  valid /dev entries (gpio0..gpio15 plus ttyS0/ttyS1/stdin/stdout/stderr),
+  returning 1 on entry, 0 at end, negative errno on bad path/args.
 
 int sys_chdir(const char *path)
-  NULL/empty/"..": root (FS_ROOT_INUM). Otherwise resolves FS_DIR; sets
-  current process cwd_inum. Returns 0 or -ENOENT.
+  NULL/empty/"..": root (RV32FS_ROOT_INUM). Otherwise resolves RV32FS_DIR;
+  sets current process cwd. Returns 0 or -ENOENT.
 
 int sys_getcwd(char *buf, int len)
-  Formats current directory with fs_dir_name() into buf. Returns 0 or -EINVAL.
+  Formats current directory with rv32fs_dir_name() into buf. Returns 0 or
+  -EINVAL/-EFAULT.
 
 int sys_spawn(void (*entry)(void))
-  Calls sched(0) (quantum check), then proc_spawn(entry); returns pid or -ENOSPC.
+  sched(0), checks entry lies in [_stext,_etext), then proc_spawn(entry);
+  returns pid or -ENOSPC/-EFAULT.
+
 int sys_kill(int pid, int sig)
   Sets a pending signal bit (sig 0..7) on a live process via proc_kill();
-  returns -ESRCH for a dead/zombie pid or bad sig. Fixed-action delivery
-  at the target's next sched() entry: SIGHUP/SIGINT/SIGQUIT/SIGKILL/
-  SIGTERM terminate (status 128+sig), SIGTSTP stops, SIGCONT resumes a
-  stopped process, SIGCHLD is cleared. SIGKILL and SIGCONT bypass the
-  per-process blocked mask; other signals respect it.
+  returns -ESRCH for a dead/zombie/unused pid or out-of-range sig. Fixed-
+  action delivery at the target's next sched() entry: SIGHUP/SIGINT/
+  SIGQUIT/SIGKILL/SIGTERM terminate (status 128+sig), SIGTSTP stops,
+  SIGCONT resumes a stopped process, SIGCHLD is cleared. SIGKILL and
+  SIGCONT bypass the per-process blocked mask; other signals respect it.
 
 int sys_wait(int pid)
   Calls sched(0), then proc_wait(pid): blocks (via repeated sched(1))
@@ -144,7 +208,7 @@ int sys_wait(int pid)
   -EINVAL if pid is not a child of the caller, -ESRCH if already reaped.
 
 void sys_yield(void)
-  Calls sched() directly.
+  Calls sched(1).
 
 void sys_exit(int status)
   Calls proc_exit(status), which never returns.
@@ -173,10 +237,12 @@ All mutable kernel state is packed into struct kctx (256 B, kctx.h) at
 the top of the K region (K = istack 128 B + kctx 256 B = 384 B). Process
 stacks and userland globals live in struct uctx (384 B, userland.h) at
 the base of the U region: shell stack 128 B, 3 x 64 B bg stacks,
-input_buffer 32, shell_argv 24, scratch_name 8. K and U are separated by a
-1280 B unlinked gap (see build.txt memory report). Syscall pointer
-protection: read-only args must lie in text/rodata or uctx; writable
-buffers must lie in the caller's own stack slot (proc_stack_ok) or the
-uctx global tail; kctx and K are never valid user ranges. Violations
+input_buffer 26 B, scalar pipeline state 6 B, shell_argv[6] 24 B,
+scratch_name[8] 8 B. K and U are separated by a 1280 B unlinked gap
+(see build.txt memory map). Syscall pointer protection: read-only args
+must lie in text/rodata or uctx; writable buffers must lie in the
+caller's own stack slot (proc_stack_ok) or the uctx global tail starting
+at uctx.input_buffer; kctx and K are never valid user ranges. Violations
 return -EFAULT. str_ok validates the whole window once then scans for NUL.
-Stack pointer checks in process.c panic noisily on under/overflow.
+Stack pointer checks in process.c panic noisily on under/overflow; stack
+use is otherwise estimated statically in test/test_rv32nix.py.

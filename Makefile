@@ -1,6 +1,7 @@
 CROSS   ?= riscv64-unknown-elf-
 CC      := $(CROSS)gcc
 OBJCOPY := $(CROSS)objcopy
+STRIP   := $(CROSS)strip
 
 SRC_DIR   := src
 BOARD_DIR := $(SRC_DIR)/board
@@ -11,9 +12,9 @@ ISA       ?= riscv
 
 ifeq ($(ISA),riscv)
 ISA_DIR    := $(ISA_BASE)/riscv
-ARCHFLAGS  := -march=rv32e_zicsr -mabi=ilp32e -msmall-data-limit=512 -mrelax
-LIBGCC     := $(shell $(CC) -march=rv32e -mabi=ilp32e -print-libgcc-file-name)
-LDFLAGS    := -nostdlib -Wl,-m,elf32lriscv -Wl,--gc-sections -flto
+ARCHFLAGS  := -march=rv32ec_zicsr -mabi=ilp32e -msmall-data-limit=512 -mrelax
+LIBGCC     := $(shell $(CC) -march=rv32ec -mabi=ilp32e -print-libgcc-file-name)
+LDFLAGS    := -nostdlib -Os -Wl,-m,elf32lriscv -Wl,--gc-sections -flto
 ISA_ASRC   := start.s trap.s switch.s
 else
 $(error unsupported ISA $(ISA))
@@ -34,13 +35,13 @@ CFLAGS := $(ARCHFLAGS) -std=c99 -pedantic -Os -ffreestanding -fno-builtin \
           -Wall -Wextra -Werror -flto
 
 QEMU       := qemu-system-riscv32
-QEMU_CPU   := rv32,e=true,i=false,h=false,m=false,a=false,c=false,f=false,d=false,v=false
+QEMU_CPU   := rv32,e=true,i=false,h=false,m=false,a=false,c=true,f=false,d=false,v=false
 QEMU_FLAGS := -machine virt -cpu $(QEMU_CPU) -display none -bios none -kernel $(BUILD_DIR)/rv32nix.elf
 
 ELF  := $(BUILD_DIR)/rv32nix.elf
 BIN  := $(BUILD_DIR)/rv32nix.bin
 OBJS := $(addprefix $(BUILD_DIR)/,$(ISA_ASRC:.s=.o)) \
-        $(BUILD_DIR)/kernel.o $(BUILD_DIR)/userland.o $(BUILD_DIR)/filesystem.o \
+        $(BUILD_DIR)/kernel.o $(BUILD_DIR)/userland.o $(BUILD_DIR)/rv32fs.o \
         $(BUILD_DIR)/process.o $(BUILD_DIR)/hal.o $(BUILD_DIR)/board_hal.o
 
 FORMAT_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/*.h \
@@ -53,7 +54,10 @@ $(ELF): $(OBJS) $(BOARD_LDSCRIPT) $(SRC_DIR)/rv32nix.h
 		-o $@ $(OBJS) $(LIBGCC)
 
 $(BIN): $(ELF)
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) --strip-all -O binary $< $@
+
+release: $(ELF)
+	$(STRIP) --strip-all -o $(BUILD_DIR)/rv32nix.stripped.elf $(ELF)
 
 $(BUILD_DIR)/%.o: $(ISA_DIR)/%.s | $(BUILD_DIR)
 	$(CC) $(ARCHFLAGS) -c $< -o $@
@@ -63,18 +67,19 @@ VPATH := $(SRC_DIR) $(ISA_DIR) $(BOARD_DIR)/$(BOARD)
 $(BUILD_DIR)/%.o: %.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/board_hal.o: $(BOARD_CSRC) | $(BUILD_DIR)
+$(BUILD_DIR)/board_hal.o: $(BOARD_CSRC) $(SRC_DIR)/rv32ftl.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/kernel.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
 	$(SRC_DIR)/kctx.h $(SRC_DIR)/isa.h $(ISA_DIR)/isa_impl.h \
-	$(SRC_DIR)/filesystem.h $(SRC_DIR)/userland.h $(SRC_DIR)/process.h $(SRC_DIR)/syscall.h
+	$(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32fs_geom.h $(SRC_DIR)/rv32ftl.h \
+	$(SRC_DIR)/userland.h $(SRC_DIR)/process.h $(SRC_DIR)/syscall.h
 $(BUILD_DIR)/userland.o: $(SRC_DIR)/userland.h $(SRC_DIR)/syscall.h
-$(BUILD_DIR)/filesystem.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
-	$(SRC_DIR)/kctx.h $(SRC_DIR)/filesystem.h
+$(BUILD_DIR)/rv32fs.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
+	$(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32fs_geom.h $(SRC_DIR)/rv32ftl.h $(SRC_DIR)/syscall.h
 $(BUILD_DIR)/process.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
-	$(SRC_DIR)/kctx.h $(SRC_DIR)/isa.h $(ISA_DIR)/isa_impl.h \
-	$(SRC_DIR)/process.h $(SRC_DIR)/syscall.h
+	$(SRC_DIR)/kctx.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32fs_geom.h $(SRC_DIR)/rv32ftl.h \
+	$(SRC_DIR)/isa.h $(ISA_DIR)/isa_impl.h $(SRC_DIR)/process.h $(SRC_DIR)/syscall.h
 $(BUILD_DIR)/hal.o: $(SRC_DIR)/hal.h $(SRC_DIR)/kctx.h
 
 $(BUILD_DIR):
@@ -103,4 +108,4 @@ check-format:
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all run test ch32 format check-format clean
+.PHONY: all run test ch32 release format check-format clean

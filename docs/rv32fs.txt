@@ -1,0 +1,164 @@
+rv32fs - V6-INSPIRED LOG FILESYSTEM
+==================================
+
+Overview
+--------
+rv32fs is the persistent, V6-inspired filesystem for rv32nix. It stores
+named files and directories as self-contained fixed-size records inside a
+small circular log managed by rv32ftl. It is designed for the CH32V003
+XS profile first and for wider profiles on larger media later.
+
+The implementation lives in:
+  src/rv32fs.h/.c      filesystem API, records, liveness, paths, devices
+  src/rv32fs_geom.h    header/geometry codec and profile descriptors
+  src/rv32ftl.h        board media seam (descriptor/callbacks; primitives
+                       folded into rv32fs.c as static helpers)
+
+Design goals
+------------
+- No static SRAM in the filesystem or FTL.
+- Small, bounded stack and no large local buffers.
+- Streaming record I/O through media callbacks.
+- Best-effort power-loss behavior rather than a transactional guarantee.
+- One record per fixed block on XS; larger profiles may group records.
+- Synthetic /dev GPIO nodes and ordinary persistent files share one API.
+
+Namespace and devices
+---------------------
+Root is inode 0 and is implicit. /dev is a synthetic directory with a fixed
+ID (31) and contains generated names gpio0..gpio15 plus ttyS0, ttyS1,
+stdin, stdout and stderr. ttyS0 and its stdin/stdout/stderr aliases are
+the serial console (fd 0/1 semantics through the normal open path);
+ttyS1 is reserved for a future bitbanged 9600 baud port and currently
+returns -ENODEV on read/write. Device IDs returned to the kernel are
+RV32FS_DEV_BASE (100) + pin (116/117 for ttyS0/ttyS1). Device files are
+not stored in the log; the kernel drives GPIO/console through HAL calls.
+The open-state flags byte distinguishes GPIO devices from tty devices
+with the RV32FS_OPEN_TTY bit.
+
+Persistent files/directories use IDs 1..30. IDs are 5 bits in the header on
+all profiles; the XS allocator avoids IDs present in any valid record.
+There are no hard links, symlinks, permissions, timestamps, or ownership.
+
+Supported V6-inspired operations
+--------------------------------
+- rv32fs_init
+- rv32fs_find(cwd, path, type): root/dev/device lookup (flat files)
+- rv32fs_create(cwd, name): create a file record in root
+- rv32fs_write_at(id, pos, buf, len): overwrite/extend; pos=-1 appends;
+  pos=0/len=0 truncates to zero bytes
+- rv32fs_read(id, pos, buf, len): positional read
+- rv32fs_readdir(dir, index, name, name_len, is_dir): root or /dev entries
+- rv32fs_size(id): file size (used by lseek SEEK_END)
+- rv32fs_dir_name(dir, buf, len): format cwd path
+- rv32fs_lseek(id, offset): validate seek target
+- rv32fs_remove(id): erase every valid record for a flat file ID
+- rv32fs_rename(id, name): rewrite the metadata record with a new name and
+  same ID/inline content, then erase the previous record; same-name is a
+  no-op, existing other name returns -EEXIST
+- Device helpers: rv32fs_is_dev, rv32fs_dev_pin, rv32fs_dev_name
+
+Current milestone is intentionally flat: root files plus synthetic /dev;
+persistent subdirectories/mkdir/rename/unlink are deferred for code budget.
+Names are limited to 7 characters in the XS profile (8-byte fixed field
+including NUL). Paths resolve without recursion or local path buffers.
+Relative paths resolve from the process cwd byte; absolute paths start at
+root. Directory nesting (max 4) is reserved by the geometry format but not
+yet active in this XS runtime.
+
+Open-file state
+---------------
+rv32fs itself keeps no open-file table. The kernel stores two 3-byte open
+states per process in kctx.open_state[4][PROC_MAX_FDS][3] (24 B, fds 2 and
+3, within the fixed 256 B kctx):
+  byte 0      current byte offset bits 0..7
+  byte 1      file id or device pin
+  byte 2      bit0 READ, bit1 WRITE, bit2 APPEND, bit3 DEVICE,
+              bit4 offset bit 8, bit5 TTY, bit6 reserved, bit7 VALID
+
+rv32fs_open_* inline helpers read/write this state. O_APPEND is persistent:
+a write on an append-open descriptor calls write_at with pos=-1, which
+resolves current file size and writes at EOF. Two open objects per process
+are supported (cp is the first userland two-fd client). Access-mode flags
+are recorded; current runtime does not enforce read/write permission bits.
+
+Current XS implementation status
+--------------------------------
+The current firmware implementation is an inline-record milestone:
+- One record per 64 B block; 32 blocks total.
+- Body contains 7-char name and up to 50 bytes of inline file data;
+  parent/dir byte is reserved/zero in the flat runtime.
+- Max file size is 50 B in the current build; max 30 live file ids.
+- Truncate and overwrite write a replacement record and erase the previous
+  record block; a free erased block is required before each emit. Records
+  are emitted streaming (bytes selected from source record/patch/name per
+  half-word), so the workspace needs no 60 B body buffer.
+- CRC-8 currently validates the 3-byte header tag only; body integrity is
+  best-effort in this size-optimized milestone.
+- Chunked files up to 511 B, chunk conversion, dead-record reclamation,
+  sequence relocation/wear rotation, profile markers and EXT runtime are
+  reserved by the design/geometry but not yet wired into this milestone.
+- The 50 B limit and header-only CRC are temporary code-budget tradeoffs
+  to keep CH32 firmware within the 14 KiB hard cap.
+
+Record liveness and GC policy
+-----------------------------
+Each valid record has a 12-bit sequence on XS. Normally only the newest
+record for an (id) is live. The format also reserves op=DATA (chunks),
+op=DELETE (tombstones), and the full 511 B layout:
+- CREATE/UPDATE is the file/directory metadata record.
+- DATA chunks are keyed by (id, chunk index); newest sequence wins.
+- DELETE kills older records for an id; tombstones are not preserved.
+- GC is FS-driven. A full implementation computes the live set, erases dead
+  blocks together, and copies surviving records only when reclaiming a
+  larger erase group. No liveness callback into FS from FTL is used.
+Future GC must also enforce a sequence relocation window (512 record
+writes on XS) so a cold live record cannot survive 12-bit sequence wrap.
+
+Power-loss model
+----------------
+Writes are best effort. A record is written body-first, header half-words
+last; the final header half-word carries the CRC byte and op fields so a
+partially written header normally fails header CRC validation. There is
+no journal, atomic multi-record update, or guaranteed rollback; torn/
+partial records may be skipped best-effort and multi-record operations can
+leave a prefix applied after power loss.
+
+Media and profile boundaries
+----------------------------
+rv32fs uses only rv32ftl read/program/erase callbacks; it contains no board
+register access. The XS geometry is selected now. The geometry table also
+describes S/M/L/XL/XXL profiles; larger profiles require their EXT-header
+paths, chunk index widths, offset widths, markers, and runtime indexing to
+be enabled. A profile mismatch is not auto-detected on XS (no marker);
+S+ profiles reserve a VOLUME record for format/profile validation.
+
+Limits and known runtime limits
+-------------------------------
+- Max file: 50 B currently (511 B XS design with chunks pending).
+- Max names: 7 chars; flat root + /dev; max 30 persistent files;
+  "."/".."/"dev" are rejected as persistent names.
+- Flat unlink/remove and rename/mv are implemented; no persistent
+  directories, mkdir or rmdir yet.
+- No GC compaction/sequence relocation yet; best-effort writes only.
+  Remove erases matching records immediately; kernel rejects removing an
+  ID that is open in any process fd slot (-EBUSY).
+- Open state: two fds per process (2 and 3); O_APPEND supported.
+- CH32 firmware is 14120 B after the RV32EC compressed build and flat
+  rm/mv additions (hard cap 14,336 B, 216 B margin; 10 KiB soft gate
+  reported by the tests and intentionally overrun). Linked SRAM is
+  unchanged at 768 B: the 104 B pipe ring buffer lives in the kctx tail.
+- Open files with new names remain valid because rename keeps the ID;
+  remove checks open slots and returns -EBUSY before erasing records.
+
+Errors use the kernel errno enum (negative values):
+ENOENT, EEXIST, EBUSY, ENODEV, ENOTDIR, EINVAL, ENOSPC, ENAMETOOLONG,
+EIO, EFAULT.
+Invalid pointers and path buffers are validated by the kernel before calls.
+
+Persistence
+-----------
+On QEMU the media backend fills its NOLOAD storage region with 0xFF at boot;
+on CH32 the reserved flash pages are used directly. A formatted empty
+volume is all 0xFF. Files persist across close/reopen and across operations
+within a boot; CH32 hardware persistence depends on the flash media driver.
