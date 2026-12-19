@@ -1,7 +1,7 @@
 #include "hal.h"
 #include "kctx.h"
 
-void hal_init(void)
+__attribute__((noinline)) void hal_init(void)
 {
     kctx.hal = &hal_ops;
     kctx.hal->console_init();

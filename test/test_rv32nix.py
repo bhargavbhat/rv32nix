@@ -51,7 +51,12 @@ def build_ch32_metrics():
         subprocess.run(
             ["make", "-s", "-C", ROOT, "BOARD=ch32v003", "BUILD_DIR=" + tmp, "all"],
             check=True, capture_output=True, text=True)
-        return elf_metrics(os.path.join(tmp, "rv32nix.elf"))
+        elf = os.path.join(tmp, "rv32nix.elf")
+        metrics = elf_metrics(elf)
+        stack = stack_estimate(elf)
+        metrics.update({"stack_est": stack[0], "stack_chain": stack[1],
+                        "trap_est": stack[2], "trap_chain": stack[3]})
+        return metrics
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -77,6 +82,8 @@ def stack_estimate(elf):
     dis = subprocess.check_output(["riscv64-unknown-elf-objdump", "-d", elf], text=True)
     frames = {}
     edges = {}
+    tail_edges = {}
+    save_targets = {}
     cur = None
     seen_insns = 0
     for line in dis.splitlines():
@@ -95,17 +102,33 @@ def stack_estimate(elf):
         seen_insns += 1
         mnemonic, rest = m.group(1), m.group(2)
         tm = re.search(r"<([^>+]+)>", rest)
-        if mnemonic in ("jal", "j") and tm and canon(tm.group(1)) is not None:
-            dst = canon(tm.group(1))
-            if dst != cur:
-                edges[cur].add(dst)
-        if mnemonic in ("addi", "add") and seen_insns <= 3 and frames[cur] == 0:
+        if mnemonic in ("jal", "j") and tm:
+            raw_dst = tm.group(1)
+            dst = canon(raw_dst)
+            if raw_dst.startswith("__riscv_save_"):
+                if mnemonic == "jal":
+                    save_targets[cur] = dst if dst is not None else raw_dst
+            elif raw_dst.startswith("__riscv_restore_"):
+                pass
+            elif dst is not None and dst != cur:
+                if mnemonic == "jal":
+                    edges[cur].add(dst)
+                else:
+                    tail_edges.setdefault(cur, set()).add(dst)
+        if mnemonic in ("addi", "add"):
             fm = re.match(r"sp,sp,-(\d+)", rest.strip())
             if fm:
-                frames[cur] = int(fm.group(1))
+                frames[cur] = max(frames[cur], int(fm.group(1)))
+    for src, dst in save_targets.items():
+        frames[src] = frames.get(src, 0) + frames.get(dst, 12)
+    applet_fns = [
+        "applet_ls", "applet_pwd", "applet_cd", "applet_echo", "applet_cat",
+        "applet_cp", "applet_wc", "applet_head", "applet_tail", "applet_stat",
+        "applet_ps", "applet_kill", "applet_rm", "applet_mv", "applet_touch",
+        "applet_clear", "applet_od", "applet_dd", "applet_grep", "applet_exit",
+    ]
     manual = {
-        "main": ["cmd_ls", "cmd_pwd", "cmd_cd", "cmd_echo", "cmd_cat"],
-        "run_command": ["cmd_ls", "cmd_pwd", "cmd_cd", "cmd_echo", "cmd_cat"],
+        "run_line": applet_fns,
         "hal_ticks": ["qemu_ticks", "ch32_ticks"],
         "hal_console_putc": ["qemu_console_putc", "ch32_console_putc"],
         "hal_console_getc": ["qemu_console_getc", "ch32_console_getc"],
@@ -130,11 +153,16 @@ def stack_estimate(elf):
         putc_sym = canon("hal_console_putc")
         if putc_sym is not None:
             edges["sys_write_stdout"].add(putc_sym)
-        for src_name in ("uputs", "uline", "cmd_ls", "cmd_cat", "main", "put_cwd", "print_prompt", "put_u16"):
+        for src_name in ("uraw_write", "uline", "uusage"):
             src_sym = canon(src_name)
-            if src_sym is not None and syswrite_sym in edges.get(src_sym, set()):
+            if src_sym is None:
+                continue
+            if syswrite_sym in edges.get(src_sym, set()):
                 edges[src_sym].discard(syswrite_sym)
                 edges[src_sym].add("sys_write_stdout")
+            if syswrite_sym in tail_edges.get(src_sym, set()):
+                tail_edges[src_sym].discard(syswrite_sym)
+                tail_edges[src_sym].add("sys_write_stdout")
     sys.setrecursionlimit(10000)
 
     def worst(root_name, collect=False):
@@ -148,13 +176,17 @@ def stack_estimate(elf):
             if total > best[0]:
                 best[0] = total
                 best[1] = list(path)
-            nxts = [n for n in edges.get(node, ()) if n not in onpath]
+            nxts = [("call", n) for n in edges.get(node, ()) if n not in onpath]
+            nxts += [("tail", n) for n in tail_edges.get(node, ()) if n not in onpath]
             if not nxts and collect:
                 leaves.append((total, list(path)))
-            for nxt in nxts:
+            for kind, nxt in nxts:
+                next_total = total + frames.get(nxt, 0)
+                if kind == "tail":
+                    next_total -= frames.get(node, 0)
                 onpath.add(nxt)
                 path.append(nxt)
-                dfs(nxt, total + frames.get(nxt, 0), path, onpath)
+                dfs(nxt, next_total, path, onpath)
                 path.pop()
                 onpath.remove(nxt)
 
@@ -246,12 +278,8 @@ def main():
         ser.sock.settimeout(0.5)
         ser.sock.connect(SOCK)
         t0 = time.time()
-        ok = ser.wait_for("Kernel initialized", 90)
-        ok = ser.wait_for("Filesystem mounted", 30) and ok
-        ok = ser.wait_for("Ready for commands", 30) and ok
-        check("boot printk messages", ok)
-        ok = ser.wait_for("rv32nix v1.0 (RV32E+Zicsr)", 30)
-        ok = ser.wait_for("Applets: ls pwd cd echo cat cp wc head tail stat ps kill rm mv rename exit", 30) and ok
+        ok = ser.wait_for("rv32nix v1.0 ---", 90)
+        ok = ser.wait_for("Applets: ls pwd cd echo cat cp wc head tail stat ps kill rm mv rename touch clear od hexdump dd grep exit", 30) and ok
         ok = ser.wait_for(PROMPT, 30) and ok
         print(f"-- banner after {time.time() - t0:.2f}s", flush=True)
         check("boot banner and prompt", ok)
@@ -275,30 +303,30 @@ def main():
         kernel_end = find_symbol_info(ELF, "_kernel_end")[0]
         istack_bottom = find_symbol_info(ELF, "_istack_bottom")[0]
         istack_top = find_symbol_info(ELF, "_istack_top")[0]
-        procs_addr = kctx_addr + 40
-        irq_count_addr = kctx_addr + 36
-        proc_stacks_size = 64
+        procs_addr = kctx_addr + 24
+        open_state_addr = kctx_addr + 38
+        irq_count_addr = kctx_addr + 20
         check("context struct sizes",
-              kctx_size == 256 and uctx_size == 384,
+              kctx_size == 96 and uctx_size == 320,
               f"kctx={kctx_size} uctx={uctx_size}")
         check("region layout boundaries",
               uctx_addr == proc_start == stack_bottom and
-              stack_top - stack_bottom == 128 and
-              proc_end - proc_start == 384 and
+              stack_top - stack_bottom == 112 and
+              proc_end - proc_start == 320 and
               kctx_addr == istack_top and
               kernel_start == istack_bottom and
               kctx_addr + kctx_size == kernel_end and
-              istack_top - istack_bottom == 128 and
-              kernel_end - kernel_start == 384,
+              istack_top - istack_bottom == 96 and
+              kernel_end - kernel_start == 192,
               f"U {proc_start:#x}..{proc_end:#x}, K {kernel_start:#x}..{kernel_end:#x}")
         gdb.pause()
         try:
-            slot_states = [gdb.read_bytes(procs_addr + pid * 8 + 4, 1)[0]
-                           for pid in range(4)]
+            slot_states = [gdb.read_bytes(procs_addr + pid * 7 + 4, 1)[0]
+                           for pid in range(2)]
         finally:
             gdb.resume()
-        check("four process slots initialized",
-              slot_states == [2, 0, 0, 0], f"states={slot_states}")
+        check("process slots initialized",
+              slot_states == [2, 0], f"states={slot_states}")
 
         def gdb_read(addr):
             gdb.pause()
@@ -400,10 +428,10 @@ def main():
         ser.command("cat copied file", "cat copy", "again\r\n")
         ser.command("cp missing source", "cp missing copy", "not found")
         ser.command("cp usage", "cp note", "usage: cp")
-        ser.command("wc counts file", "wc note", "0 1 5 note")
-        ser.command("wc line and word flags", "wc -lw note", "0 1 note")
+        ser.command("wc counts file", "wc note", "1 1 7 note")
+        ser.command("wc line and word flags", "wc -lw note", "1 1 note")
         ser.command("wc counts pipeline", "echo a b | wc", "1 2 5")
-        ser.command("stat file size", "stat note", "size=5 note")
+        ser.command("stat file size", "stat note", "size=7 note")
         ser.command("stat directory", "stat /dev", "dir /dev")
         ser.command("stat missing", "stat nope", "not found")
         ser.command("stat usage", "stat", "usage: stat")
@@ -411,7 +439,7 @@ def main():
                     "rawroot@rv32nix:/# ", prompt=None)
         ser.command("echo -n redirects without newline", "echo -n hi > nf", prompt=PROMPT)
         ser.command("stat echo -n file", "stat nf", "size=2 nf")
-        ser.command("ls -l shows sizes", "ls -l", "dir dev/", "5 note")
+        ser.command("ls -l shows sizes", "ls -l", "dir dev/", "7 note")
         ser.command("ls -l dev entries", "ls -l /dev", "0 gpio0", "0 ttyS0")
         ser.command("cat -n numbers file", "cat -n note", "1\tagain")
         ser.command("cat -n numbers pipeline", "echo hai | cat -n", "1\thai\r\n")
@@ -419,10 +447,10 @@ def main():
         ser.command("head pipeline bytes", "echo abcdef | head -c2", "ab")
         ser.command("head missing", "head nope", "not found")
         ser.command("head usage", "head -c", "usage: head")
-        ser.command("tail file bytes", "tail -c2 note", "in")
+        ser.command("tail file bytes", "tail -c4 note", "in\r\n")
         ser.command("tail pipeline last line", "echo b | tail -n1", "b\r\n")
         ser.command("tail missing", "tail nope", "not found")
-        ser.command("ps lists processes", "ps", "0 R / 0", "1 U / 0", "3 U / 0")
+        ser.command("ps lists processes", "ps", "0 R / 0", "1 U / 0")
         ser.command("ps through pipeline", "ps | cat", "0 R / 0")
         ser.command("kill usage", "kill", "usage: kill")
         ser.command("kill bad pid", "kill 9 4", "not found")
@@ -448,13 +476,13 @@ def main():
         ser.command("echo creates hold file", "echo hold > hold", prompt=PROMPT)
         gdb.pause()
         try:
-            gdb.write_bytes(kctx_addr + 72, b"\x00\x05\x81")
+            gdb.write_bytes(open_state_addr, b"\x05\x80")
         finally:
             gdb.resume()
         ser.command("rm open file reports busy", "rm hold", "busy")
         gdb.pause()
         try:
-            gdb.write_bytes(kctx_addr + 72, b"\x00\x00\x00")
+            gdb.write_bytes(open_state_addr, b"\x00\x00")
         finally:
             gdb.resume()
         ser.command("rm works after fd closes", "rm hold", prompt=PROMPT)
@@ -463,6 +491,39 @@ def main():
         ser.command("cat absolute source rename", "cat f", "alpha\r\n")
         ser.command("rm absolute path", "rm /f", prompt=PROMPT)
         ser.command("cat absolute removed file", "cat f", "not found")
+
+        ser.command("echo creates t1", "echo one > t1", prompt=PROMPT)
+        ser.command("append with echo >>", "echo two >> t1", prompt=PROMPT)
+        ser.command("cat appended file", "cat t1", "one\r\ntwo\r\n")
+        ser.command("stat appended size", "stat t1", "size=10 t1")
+        ser.command("redirection input and output", "cat < t1 > t2", prompt=PROMPT)
+        ser.command("cat redirected copy", "cat t2", "one\r\ntwo\r\n")
+        ser.command("ls to file", "ls > t3", prompt=PROMPT)
+        ser.command("cat ls output file", "cat t3", "t1", "t2")
+        ser.command("three stage pipeline", "cat t1 | tail -n1 | cat", "two\r\n")
+        ser.command("redirection overrides pipe input", "echo hi | cat < t2",
+                    "one\r\ntwo\r\n")
+        ser.command("semicolon sequencing", "echo a ; echo b", "a\r\n", "b\r\n")
+        ser.command("touch creates empty file", "touch nf2", prompt=PROMPT)
+        ser.command("stat touched file", "stat nf2", "size=0 nf2")
+        ser.command("touch preserves existing file", "touch t1", prompt=PROMPT)
+        ser.command("stat preserved file", "stat t1", "size=10 t1")
+        ser.command("clear emits escape", "clear", "\x1b[2J\x1b[H")
+        ser.command("od dumps hex bytes", "od t1", "6f 6e 65")
+        ser.command("hexdump alias works", "hexdump t2", "6f 6e 65")
+        ser.command("od works in pipeline", "echo ab | od", "61 62 0d 0a")
+        ser.command("dd copies with count", "dd if=t1 of=t4 count=3", prompt=PROMPT)
+        ser.command("stat dd output", "stat t4", "size=3 t4")
+        ser.command("od dd output", "od t4", "6f 6e 65")
+        ser.command("dd missing source", "dd if=missing of=t4", "not found")
+        ser.command("dd usage", "dd if=t1", "usage: dd")
+        ser.command("grep matches line", "grep one t1", "one\r\n")
+        ser.command("grep pipeline", "echo findme | grep find", "findme\r\n")
+        ser.command("grep missing file", "grep one missing", "not found")
+        ser.command("grep usage", "grep", "usage: grep")
+        ser.command("rm multiple operands", "rm t1 t2 t3 t4 nf2", prompt=PROMPT)
+        ser.command("rm multiple removed files", "cat t1", "not found")
+        ser.command("rm multiple removed second", "cat t2", "not found")
 
         ser.command("cd /dev absolute", "cd /dev", prompt="root@rv32nix:/dev/#")
         ser.command("cd /", "cd /", prompt="root@rv32nix:/#")
@@ -502,7 +563,7 @@ def main():
         try:
             pending = gdb.read_bytes(procs_addr + 2, 1)[0]
             state = gdb.read_bytes(procs_addr + 4, 1)[0]
-            status = gdb.read_bytes(procs_addr + 6, 1)[0]
+            status = gdb.read_bytes(procs_addr + 5, 1)[0]
         finally:
             gdb.resume()
         check("signal TERM kills shell process",
@@ -511,13 +572,25 @@ def main():
 
         qemu = elf_metrics(ELF)
         ch32 = build_ch32_metrics()
+        attrs = subprocess.check_output(["riscv64-unknown-elf-readelf", "-A", ELF], text=True)
+        dis = subprocess.check_output(["riscv64-unknown-elf-objdump", "-d", ELF], text=True)
+        compressed = len(re.findall(r"^\s*[0-9a-f]+:\s+[0-9a-f]{4}\s", dis, re.M))
+        check("RV32EC compressed code enabled",
+              "c2p0" in attrs and compressed > 100,
+              f"attrs={attrs.strip()} compressed={compressed}")
+        check("CH32 flash within 15360 B firmware region",
+              ch32["flash"] <= 15360, f"flash={ch32['flash']}")
         stack_est, stack_chain, trap_est, trap_chain, top_chains = stack_estimate(ELF)
-        check("main stack estimate within 128 B",
-              stack_est <= 128 and trap_est <= 128,
+        check("main and trap stack estimates within budget",
+              stack_est <= 112 and trap_est <= 96,
               f"main={stack_est} chain={stack_chain} trap={trap_est} chain={trap_chain}")
-        check("regions within 384 B on both targets",
-              qemu["kernel_used"] <= 384 and qemu["proc_used"] <= 384 and
-              ch32["kernel_used"] <= 384 and ch32["proc_used"] <= 384,
+        check("CH32 stack estimate within budget",
+              ch32["stack_est"] <= 112 and ch32["trap_est"] <= 96,
+              f"main={ch32['stack_est']} chain={ch32['stack_chain']} "
+              f"trap={ch32['trap_est']} chain={ch32['trap_chain']}")
+        check("regions within K 192 / U 320 B on both targets",
+              qemu["kernel_used"] <= 192 and qemu["proc_used"] <= 320 and
+              ch32["kernel_used"] <= 192 and ch32["proc_used"] <= 320,
               f"QEMU K={qemu['kernel_used']} U={qemu['proc_used']} "
               f"CH32 K={ch32['kernel_used']} U={ch32['proc_used']}")
         flash_gate = max(qemu["flash"], ch32["flash"])
@@ -526,12 +599,13 @@ def main():
         print("Memory report:")
         print(f"  QEMU ELF: flash {qemu['flash']} B (text {qemu['text']}, data {qemu['data']}), static SRAM {qemu['static_sram']} B (data {qemu['data']}, bss {qemu['bss']})")
         print(f"  CH32 ELF: flash {ch32['flash']} B (text {ch32['text']}, data {ch32['data']}), static SRAM {ch32['static_sram']} B (data {ch32['data']}, bss {ch32['bss']})")
-        print(f"  Gates (higher of QEMU/CH32): flash {flash_gate} B / 16384 B ({100.0 * flash_gate / 16384:.1f}%; 10 KiB soft gate {flash_gate} / 10240)")
-        print(f"  Gates (higher of QEMU/CH32): static SRAM {sram_gate} B / 2048 B")
-        print(f"  Stack estimate main (static, QEMU ELF): {stack_est} B; chain: {stack_chain}")
+        print(f"  Gates (higher of QEMU/CH32): flash {flash_gate} B; CH32 cap 15360 B (1 KiB storage reserve); 10 KiB soft gate {flash_gate} / 10240")
+        print(f"  Gates (higher of QEMU/CH32): static SRAM {sram_gate} B; linked RAM {sram_gate + 96} B / 512 B")
+        print(f"  Stack estimate main (static, QEMU ELF): {stack_est} / 112 B; chain: {stack_chain}")
         print("  Top main chains: " + " | ".join(top_chains))
-        print(f"  Stack estimate istack: {trap_est} B; chain: {trap_chain}")
-        print(f"  Regions QEMU: K {qemu['kernel_used']} / 384 B, U {qemu['proc_used']} / 384 B; CH32: K {ch32['kernel_used']} / 384 B, U {ch32['proc_used']} / 384 B")
+        print(f"  Stack estimate istack: {trap_est} / 96 B; chain: {trap_chain}")
+        print(f"  CH32 stack estimate main: {ch32['stack_est']} / 112 B; trap: {ch32['trap_est']} / 96 B")
+        print(f"  Regions QEMU: K {qemu['kernel_used']} / 192 B, U {qemu['proc_used']} / 320 B; CH32: K {ch32['kernel_used']} / 192 B, U {ch32['proc_used']} / 320 B")
     finally:
         if gdb is not None:
             gdb.close()

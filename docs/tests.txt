@@ -4,221 +4,109 @@ TEST SUITE AND VALIDATION
 Overview
 --------
 test/test_rv32nix.py launches qemu-system-riscv32 (virt machine, RV32EC +
-Zicsr with C, no A/M/F/D/V, NS16550 UART on a unix socket /tmp/rv32nixtest
-and a TCP gdbstub on an ephemeral localhost port), drives the shell,
-inspects memory via gdb, and reports pass/fail per check.
+Zicsr with C, no A/M/F/D/V, NS16550 UART on unix socket /tmp/rv32nixtest, TCP
+gdbstub on ephemeral localhost port), drives the shell, inspects memory via
+gdb, and reports pass/fail per check.
 test/qemu_gdb.py provides GdbClient, GpioProbe, find_symbol/find_symbol_info
 (riscv64-unknown-elf-nm lookups), and gdbstub packet helpers.
 
 Files
 -----
-test/test_rv32nix.py   main test runner (117 checks, exits 0 only if all pass)
-test/qemu_gdb.py       gdbstub client, GpioProbe, ELF symbol helpers
+test/test_rv32nix.py   main test runner (150 checks, exits 0 only if all pass)
+test/qemu_gdb.py       gdbstub client, nibble-packed GpioProbe, ELF helpers
 test/__pycache__/      ignored Python cache
 
 Running
 -------
-  make test                 builds then runs python3 test/test_rv32nix.py
+  make test
   make qemu-gdb             interactive QEMU + gdbstub helper (if present)
   python3 test/test_rv32nix.py
 
-Boot and structure checks
--------------------------
- 1. boot printk messages: "[0] Kernel initialized", "[0] Filesystem mounted",
-    "[0] Ready for commands"
- 2. boot banner and prompt: "rv32nix v1.0 (RV32E+Zicsr)",
-    "Applets: ls pwd cd echo cat cp wc head tail stat ps kill rm mv rename exit",
-    prompt "root@rv32nix:"
- 3. context struct sizes: kctx symbol size 256 B, uctx size 384 B
- 4. region layout boundaries: U base == stack bottom == uctx; shell stack
-    128 B; U/K 384 B each; istack 128 B between U and kctx; kctx ends at
-    SRAM window top
- 5. four process slots initialized: procs[0] RUNNING, procs[1..3] UNUSED
+Coverage (150 checks)
+---------------------
+ 1-5. Boot/banner/structure:
+  banner version + dynamic applet list (all 22 names in order incl.
+  rm/mv/rename/touch/clear/od/hexdump/dd/grep/exit), prompt, kctx 96 B /
+  uctx 320 B, U/K exact boundaries (U 320, K 192, stacks 112/96), process
+  slots initialized (2 slots: pid0 RUNNING, pid1 UNUSED).
+ 6-12. Filesystem/dev basics:
+  ls root, pwd /, ls /dev gpio0/gpio9/gpio15, cd dev, pwd /dev/, ls dev
+  gpio nodes, ls /dev ttyS0/ttyS1/stdin/stdout/stderr aliases.
+ 13-34. GPIO/QEMU storage/GDB probes:
+  GpioProbe reset state; echo/cat gpio2 high/low registers; gpio15
+  isolation; relative/absolute forms; gpio13/2 register checks; gpio7
+  external input high/low via gdb writes; input cleanup registers.
+ 35-44. Echo/file/tty/pipeline basics:
+  echo plain, echo redirect creates file (CRLF), cat file, cat < file,
+  ls shows note, overwrite, cat overwritten, echo to /dev/ttyS0 console,
+  ttyS1 not available, pipeline echo | cat.
+ 45-74. Tool checks:
+  cp copy/missing/usage; cat copy; wc counts/flags/pipeline; stat size/dir/
+  missing/usage; echo -n no newline + redirect size; ls -l root/dev; cat -n
+  file/pipeline; head file/pipeline/missing/usage; tail file/pipeline/missing;
+  ps listings (2 slots) and pipeline; kill usage/bad pid/SIGCHLD delivery.
+ 75-100. Flat rm/mv/rename/orphans:
+  echo/create a, mv a b, content preserved, old gone; rename alias b c;
+  destination conflict rejected + source preserved; mv missing/usage; mv
+  absolute destination; rm deletes; missing; usage; device rejection; gdb
+  writes 2-byte open state for id5 -> rm busy, clears -> succeeds; absolute
+  mv/rm; removed file not found.
+ 101-131. Generic redirection/pipeline and new tools:
+  echo > t1, echo >> t1 append, cat/size checks; cat < t1 > t2; ls > t3 and
+  read back; three-stage pipeline `cat t1 | tail -n1 | cat` (alternating
+  32 B rings); redirection overrides pipe input (`echo hi | cat < t2`);
+  semicolon sequencing; touch create/stat/preserve; clear escape sequence;
+  od/hexdump and od pipeline; dd if/of/count, output size/hex, missing/usage;
+  grep file/pipeline/missing/usage; multi-operand rm and verification.
+ 132-142. Shell errors:
+  cd /dev, cd /, cd missing, ls missing, cat missing, cat < missing,
+  cat usage, cat < usage, echo > usage, unknown command, empty line prompt.
+ 143-146. Signals/timer:
+  timer IRQ flag fires; shell runs while TERM blocked; blocked TERM deferred
+  pending/state via gdb; TERM kills shell ZOMBIE status 132.
+ 147-150. Toolchain/metrics gates:
+  RV32EC compressed code enabled (Tag_RISCV_arch c2p0 + compressed
+  instruction count >100 from objdump); CH32 flash within 15360 B region;
+  QEMU main/trap stack estimates within 112/96 B; CH32 main/trap stack
+  estimates within 112/96 B.
 
-Gdbstub attach and probes:
-  GdbProbe uses kctx+4 for packed GPIO hal_state, kctx+36 for irq_count and
-  kctx+40 for procs[4] (8-byte PCBs). gdb_read/gdb_read16/gdb_read8_signed
-  pause/read/resume; gpio_check reads pin registers while paused. The rm
-  busy check writes a temporary open slot at kctx+72 (open_state[0][0]).
-
-Filesystem, GPIO and shell checks (serial)
-------------------------------------------
- 6. ls root -> "dev/"
- 7. pwd root -> "/"
- 8. ls absolute /dev -> "gpio0", "gpio9", "gpio15"
- 9. cd dev -> prompt root@rv32nix:/dev/#
-10. pwd in dev -> "/dev/"
-11. ls dev gpio nodes -> gpio0/gpio9/gpio15 present
-12. ls dev tty aliases -> ttyS0/ttyS1/stdin/stdout/stderr present
-13. qemu gpio store reset state: pin2 MODE/OUT/IN = 0, pin13 MODE/OUT = 0
-14. echo 1 > gpio2 (no output, prompt returns)
-15. cat gpio2 reads 1
-16. qemu gpio2 registers after echo 1: pin2 MODE=1, OUT=1, IN=0; pin3 0/0
-17. echo 0 > gpio2
-18. cat gpio2 reads 0
-19. cat < gpio2 reads 0 (input redirection)
-20. qemu gpio2 registers after echo 0: MODE=1, OUT=0
-21. echo 1 > gpio15
-22. cat gpio15 reads 1
-23. qemu gpio15 registers and isolation: pin15 MODE=1/OUT=1; pin2 OUT=0
-24. cd .. returns root prompt
-25. pwd root again -> "/"
-26. echo 1 > /dev/gpio13 (absolute path)
-27. cat /dev/gpio13 reads 1
-28. cat < /dev/gpio13 reads 1
-29. echo 0 > /dev/gpio2
-30. cat /dev/gpio2 reads 0
-31. qemu gpio13/2 registers via absolute paths: pin13 MODE=1 OUT=1,
-    pin15 OUT=1, pin2 OUT=0
-32. qemu gpio7 external input high: gdb writes pin7 MODE=0, IN=1; command
-    cat /dev/gpio7 -> "1"
-33. qemu gpio7 external input low: gdb writes pin7 IN=0; cat < /dev/gpio7 ->
-    "0"
-34. qemu gpio7 input registers: MODE=0, OUT=0, IN=0
-35. echo plain: "echo hello world" -> "hello world"
-36. echo creates file: "echo hello > note" no output, prompt
-37. cat note -> "hello"
-38. cat < note -> "hello"
-39. ls root shows note: "ls" -> "dev/", "note"
-40. echo overwrites file: "echo again > note"
-41. cat note overwritten -> "again"
-42. echo to ttyS0 writes console: "echo viaTTY > /dev/ttyS0" -> "viaTTY"
-43. echo to ttyS1 not available -> "not available"
-44. pipeline echo to cat: "echo piped | cat" -> "piped\r\n"
-
-Userland tool checks
---------------------
-45. cp copies file: "cp note copy", prompt returns
-46. cat copied file -> "again\r\n"
-47. cp missing source -> "not found"
-48. cp usage -> "usage: cp"
-49. wc counts file: "wc note" -> "0 1 5 note"
-50. wc line and word flags: "wc -lw note" -> "0 1 note"
-51. wc counts pipeline: "echo a b | wc" -> "1 2 5"
-52. stat file size: "stat note" -> "size=5 note"
-53. stat directory: "stat /dev" -> "dir /dev"
-54. stat missing -> "not found"
-55. stat usage -> "usage: stat"
-56. echo -n suppresses newline: output "raw" immediately followed by prompt
-57. echo -n redirects without newline: "echo -n hi > nf"
-58. stat echo -n file -> "size=2 nf"
-59. ls -l shows sizes -> "dir dev/", "5 note"
-60. ls -l dev entries -> "0 gpio0", "0 ttyS0"
-61. cat -n numbers file -> "1\tagain"
-62. cat -n numbers pipeline: "echo hai | cat -n" -> "1\thai\r\n"
-63. head file bytes: "head -c2 note" -> "ag"
-64. head pipeline bytes: "echo abcdef | head -c2" -> "ab"
-65. head missing -> "not found"
-66. head usage: "head -c" -> "usage: head"
-67. tail file bytes: "tail -c2 note" -> "in"
-68. tail pipeline last line: "echo b | tail -n1" -> "b\r\n"
-69. tail missing -> "not found"
-70. ps lists processes -> "0 R / 0", "1 U / 0", "3 U / 0"
-71. ps through pipeline: "ps | cat" -> "0 R / 0"
-72. kill usage -> "usage: kill"
-73. kill bad pid: "kill 9 4" -> "not found"
-74. kill delivers signal: "kill 0 7" (SIGCHLD delivered/cleared), prompt
-75. echo creates file a: "echo alpha > a"
-76. mv renames file: "mv a b"
-77. cat renamed file -> "alpha\r\n"
-78. old name gone after mv: "cat a" -> "not found"
-79. rename alias works: "rename b c"
-80. cat rename alias result -> "alpha\r\n"
-81. create mv conflict target: "echo beta > d"
-82. mv rejects existing destination: "mv c d" -> "exists"
-83. mv conflict preserves source: "cat c" -> "alpha\r\n"
-84. mv missing source: "mv missing x" -> "not found"
-85. mv usage: "mv c" -> "usage: mv"
-86. mv absolute destination: "mv c /e"
-87. cat mv absolute result: "cat e" -> "alpha\r\n"
-88. rm deletes file: "rm d"
-89. cat removed file -> "not found"
-90. rm missing file: "rm d" -> "not found"
-91. rm usage -> "usage: rm"
-92. rm rejects device: "rm /dev/gpio2" -> "not found"
-93. echo creates hold file: "echo hold > hold"
-94. rm open file reports busy: gdb marks pid0 slot0 open_state (kctx+72)
-    with id5 flags 0x81; "rm hold" -> "busy" (also verifies ID 5 reuse)
-95. rm works after fd closes: gdb clears open_state, "rm hold" succeeds
-96. cat removed open file -> "not found"
-97. mv absolute source to new name: "mv /e f"
-98. cat absolute source rename -> "alpha\r\n"
-99. rm absolute path: "rm /f"
-100. cat absolute removed file -> "not found"
-101. cd /dev absolute prompt
-102. cd / prompt
-103. cd missing -> "not found"
-104. ls missing path -> "not found"
-105. cat missing -> "not found"
-106. cat < missing -> "not found"
-107. cat usage -> "usage: cat"
-108. cat < usage -> "usage: cat"
-109. echo redirect usage -> "usage: echo"
-110. unknown command -> "invalid op"
-111. empty line prompt
-
-Signals, timer and gates
-------------------------
-112. timer IRQ flag fires: irq_count (CLINT MTIP) is nonzero after the
-    command sequence (checked via gdb read at kctx+36)
-113. shell runs while TERM blocked: shell executes echo normally with
-    SIGTERM pending but blocked
-114. signal blocked TERM deferred: pending bit4 retained (kctx procs field
-    offset +2), state RUNNING
-115. signal TERM kills shell process: gdb clears blocked, shell dies on
-    its next sched(); pending cleared, state ZOMBIE, status 128+4=132
-    (checked via gdb reads of the 8-byte PCB)
-116. main stack estimate within 128 B (static objdump estimate, main+trap
-    roots; gates both <= 128 B)
-117. regions within 384 B on both targets (QEMU + generated CH32 ELF)
-
-Interpreting GPIO test semantics:
-- kctx.hal_state (kctx offset 4, 16 bytes) is the QEMU packed GPIO store:
-  one byte per pin, bits 0-1 MODE, bit 2 OUT latch, bit 3 IN level.
-  GpioProbe reads/writes those bytes over gdbstub.
-- External input injection writes MODE=GPIO_INPUT(0) and IN=0/1, proving
-  sys_read on /dev/gpioN returns IN for input pins and OUT for output pins
-  (qemu_gpio_read selects based on MODE).
-- Writing via echo sets MODE=GPIO_OUTPUT(1) and OUT latch; tests verify the
-  shell readback (cat) and the register state.
+Signal test details:
+- kctx layout: hal ptr@0, hal_state[2]@4 (8 B; QEMU GPIO nibbles 2 pins/byte),
+  sched fields, irq_count@20, procs@24 (7-byte PCB stride), open_state@38
+  (2 bytes/fd), fs_work@56. GpioProbe base = kctx+4, pin access reads/writes
+  the low/high nibble at store + pin/2. Open-state busy test writes id5+
+  VALID (0x05 0x80). TERM blocked bit0x10 is set via gdb in PCB blocked
+  offset3; shell continues; clearing blocked causes zombie state4/status132
+  (status offset5).
 
 Memory report (printed at end of test run)
 ------------------------------------------
-- Stack usage is estimated statically only (no on-target sampling,
-  painting, or arena check): stack_estimate(elf) parses objdump prologue
-  frames (add/addi sp,sp,-N) and direct jal/j call edges, adds manual
-  indirect edges (applet dispatch, HAL wrappers, stdout-only sys_write
-  shortcut including put_u16), and takes cycle-safe longest paths from
-  main and trap_entry roots. Hard gate: both <= 128 B. The report also
-  prints the top three main-rooted chains for diet targeting. Caveats:
-  the background trampoline is not rooted, indirect edges are manual, and
-  sched's terminate path no longer recurses so its frame is counted once.
-- elf_metrics(elf) parses `readelf -S -W` for .text/.data/.bss/.ubss:
-  flash = text+data; static SRAM = data + bss + ubss (uctx+kctx, 640 B;
-  istack NOLOAD is additional 128 B).
-- build_ch32_metrics() runs `make -C ROOT BOARD=ch32v003 BUILD_DIR=<tmp>
-  all` (Makefile selects ISA/board sources, linker script and flags), then
-  parses the resulting ELF metrics and removes the temp dir.
-- Report prints QEMU and CH32 flash/static SRAM, the static stack
-  estimate + worst chain, gates (flash higher of QEMU/CH32 vs 16 KiB hard
-  cap and 10 KiB soft gate; static SRAM vs 2 KiB), and region usage (K/U
-  384).
-- Latest: QEMU flash 13964 B, static SRAM 640 B, stack estimates
-  main 124/128 B, istack 92/128 B; CH32 flash 14120 B, static 640 B;
-  regions K 384/384, U 384/384 on both; 117/117 checks pass. QEMU is
-  modelled as RV32EC (c=true) to match the CH32V003 compressed build.
-  The 10 KiB soft gate is reported but intentionally overrun under the
-  14,336 B hard cap (216 B remaining after flat rm/mv).
+- stack_estimate(elf) parses objdump prologue frames (including detection of
+  __riscv_save_N/__riscv_restore_N prologues, folding helper frame sizes into
+  caller frames and ignoring helper call/tail edges), treats jal as calls and
+  j between functions as tail-call edges (subtracting caller frame), adds
+  manual indirect edges (all applet functions from run_line, HAL wrappers,
+  raw stdout shortcut for uline/uusage/uraw_write), and takes cycle-safe
+  longest paths from main and trap_entry roots. Gate main <=112 B, trap <=96
+  B for both QEMU and CH32 ELFs; top three main chains printed.
+- elf_metrics(elf) parses readelf sections: flash=text+data; static SRAM =
+  data+bss+ubss/proc_bss (uctx320+kctx96 = 416 B; istack NOLOAD extra96 B,
+  total linked 512 B).
+- build_ch32_metrics() runs `make -C ROOT BOARD=ch32v003 BUILD_DIR=<tmp> all`
+  (CH32 OPTFLAGS -Oz -fconserve-stack; -msave-restore disabled for stack budget)
+  and parses ELF metrics + CH32 stack estimates before temp cleanup.
+- Latest: QEMU flash 13952 B, static SRAM 416 B; CH32 flash 14060 B, static
+  416 B; linked RAM 512 B; stack main 108/112 B, trap 92/96 B both targets;
+  regions K/U 192/192 and 320/320 on both; 150/150 checks pass. 10 KiB soft
+  gate (10240 B) is intentionally overrun by 3820 B pending further compaction
+  or deferred applet profiles.
 
 Known test constraints and debugging tips
 -----------------------------------------
 - Tests require /tmp writable; socket path is /tmp/rv32nixtest.
-- QEMU gdbstub pauses vCPU on connect; always connect after boot banner and
-  send continue in GdbClient.__init__.
-- Repeated rapid pause/resume (<~20 ms) can stall TCG vCPU; avoid tight
-  gdb read loops while the guest is expected to run.
-- Cleanup terminates QEMU; leftover QEMU processes can hold the socket,
-  check `pgrep -af qemu-system-riscv32` if a run hangs.
-- Output prints PASS/FAIL per check and final "N/117 checks passed".
+- QEMU gdbstub pauses vCPU on connect; connect after boot banner and continue.
+- Rapid pause/resume (<~20 ms) can stall TCG vCPU; avoid tight gdb loops.
+- Cleanup terminates QEMU; check pgrep -af qemu-system-riscv32 if hung.
+- Output prints PASS/FAIL per check and final "N/150 checks passed".
 - Python 3 standard library only; no root/network needed.
 - CH32 backend is compile/link-verified only, not run on hardware.

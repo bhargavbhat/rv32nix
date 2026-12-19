@@ -60,13 +60,14 @@ static volatile uint16_t *ch32_reg16(uint32_t base, uint32_t word_index)
 static void ch32_console_init(void)
 {
     volatile uint32_t *pd_cfglr;
-    *ch32_reg32(CH32_RCC_BASE, CH32_RCC_APB2PCENR) |= CH32_RCC_IOPDEN | CH32_RCC_USART1EN;
+    *ch32_reg32(CH32_RCC_BASE, CH32_RCC_APB2PCENR) |=
+        CH32_RCC_IOPAEN | CH32_RCC_IOPCEN | CH32_RCC_IOPDEN | CH32_RCC_USART1EN;
     pd_cfglr = ch32_reg32(CH32_GPIOD_BASE, CH32_GPIO_CFGLR);
     *pd_cfglr = (*pd_cfglr &
-                 ~((CH32_GPIO_MODE_MASK << (CH32_USART1_TX_PIN * CH32_GPIO_PIN_BITS)) |
-                   (CH32_GPIO_MODE_MASK << (CH32_USART1_RX_PIN * CH32_GPIO_PIN_BITS)))) |
-                (CH32_GPIO_MODE_AF_PP_50MHZ << (CH32_USART1_TX_PIN * CH32_GPIO_PIN_BITS)) |
-                (CH32_GPIO_MODE_IN_FLOATING << (CH32_USART1_RX_PIN * CH32_GPIO_PIN_BITS));
+                 ~(((uint32_t)CH32_GPIO_MODE_MASK << (CH32_USART1_TX_PIN * CH32_GPIO_PIN_BITS)) |
+                   ((uint32_t)CH32_GPIO_MODE_MASK << (CH32_USART1_RX_PIN * CH32_GPIO_PIN_BITS)))) |
+                ((uint32_t)CH32_GPIO_MODE_AF_PP_50MHZ << (CH32_USART1_TX_PIN * CH32_GPIO_PIN_BITS)) |
+                ((uint32_t)CH32_GPIO_MODE_IN_FLOATING << (CH32_USART1_RX_PIN * CH32_GPIO_PIN_BITS));
     *ch32_reg16(CH32_USART1_BASE, CH32_USART_BRR) =
         (uint16_t)((CH32_SYSCLK_HZ + CH32_UART_BAUD / 2u) / CH32_UART_BAUD);
     *ch32_reg16(CH32_USART1_BASE, CH32_USART_CTLR1) =
@@ -185,8 +186,6 @@ static void ch32_gpio_configure(int pin, int mode)
         return;
     bit = loc & 0xFFu;
     shift = (bit & CH32_GPIO_PIN_MASK) * CH32_GPIO_PIN_BITS;
-    *ch32_reg32(CH32_RCC_BASE, CH32_RCC_APB2PCENR) |=
-        CH32_RCC_IOPAEN | CH32_RCC_IOPCEN | CH32_RCC_IOPDEN;
     cfg = ch32_reg32(loc & ~0xFFu, bit < CH32_GPIO_PINS_PER_CFG
                      ? CH32_GPIO_CFGLR : CH32_GPIO_CFGHR);
     if (mode == GPIO_OUTPUT)
@@ -202,7 +201,7 @@ static void ch32_gpio_configure(int pin, int mode)
     {
         nibble = CH32_GPIO_MODE_IN_FLOATING;
     }
-    *cfg = (*cfg & ~(CH32_GPIO_MODE_MASK << shift)) | (nibble << shift);
+    *cfg = (*cfg & ~((uint32_t)CH32_GPIO_MODE_MASK << shift)) | (nibble << shift);
 }
 static void ch32_gpio_write(int pin, int value)
 {
@@ -250,7 +249,7 @@ enum
     CH32_FLASH_PG = 1u,
     CH32_FLASH_STRT = (1u << 6),
     CH32_FLASH_BSY = 1u,
-    CH32_FLASH_STORAGE_BASE = 0x00003800
+    CH32_FLASH_STORAGE_BASE = 0x00003c00
 };
 
 static const uint32_t CH32_FLASH_KEY1 = 0x45670123u;
@@ -263,14 +262,14 @@ static volatile uint32_t *ch32_flash_word(uint32_t index)
     return (volatile uint32_t *)(uintptr_t)(CH32_FLASH_BASE + index * 4u);
 }
 
-__attribute__((noinline)) static void ch32_flash_wait(void)
+static __attribute__((always_inline)) inline void ch32_flash_wait(void)
 {
     while ((*ch32_flash_word(CH32_FLASH_STATR) & CH32_FLASH_BSY) != 0)
     {
     }
 }
 
-__attribute__((noinline)) static void ch32_flash_unlock(void)
+static __attribute__((always_inline)) inline void ch32_flash_unlock(void)
 {
     *ch32_flash_word(CH32_FLASH_KEYR) = CH32_FLASH_KEY1;
     *ch32_flash_word(CH32_FLASH_KEYR) = CH32_FLASH_KEY2;
@@ -278,7 +277,7 @@ __attribute__((noinline)) static void ch32_flash_unlock(void)
     *ch32_flash_word(CH32_FLASH_MODEKEYR) = CH32_FLASH_KEY2;
 }
 
-__attribute__((noinline)) static void ch32_flash_lock(void)
+static __attribute__((always_inline)) inline void ch32_flash_lock(void)
 {
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_LOCK_BITS;
 }
@@ -304,7 +303,7 @@ static int ch32_storage_program16(const void *context, uint32_t offset, uint16_t
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_PG;
     *(volatile uint16_t *)(uintptr_t)addr = value;
     ch32_flash_wait();
-    *ch32_flash_word(CH32_FLASH_CTLR) &= ~CH32_FLASH_PG;
+    *ch32_flash_word(CH32_FLASH_CTLR) &= ~((uint32_t)CH32_FLASH_PG);
     ch32_flash_lock();
     return RV32FTL_OK;
 }
@@ -319,14 +318,14 @@ static int ch32_storage_erase(const void *context, uint32_t erase_index)
     *ch32_flash_word(CH32_FLASH_ADDR) = addr;
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_STRT;
     ch32_flash_wait();
-    *ch32_flash_word(CH32_FLASH_CTLR) &= ~CH32_FLASH_PAGE_ER;
+    *ch32_flash_word(CH32_FLASH_CTLR) &= ~((uint32_t)CH32_FLASH_PAGE_ER);
     ch32_flash_lock();
     return RV32FTL_OK;
 }
 
 const struct rv32ftl_media rv32fs_media =
 {
-    .volume_bytes = 2048u,
+    .volume_bytes = 1024u,
     .record_size = 64u,
     .erase_size = 64u,
     .program_unit = 2u,

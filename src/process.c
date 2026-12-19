@@ -15,29 +15,19 @@ static uintptr_t proc_stack_size(int pid)
     return pid == 0 ? SHELL_STACK_SIZE : PROC_STACK_SIZE;
 }
 
-void proc_init(int root_cwd)
+__attribute__((noinline)) void proc_init(int root_cwd)
 {
     int i;
-    int j;
     for (i = 0; i < MAX_PROCS; i++)
     {
         kctx.procs[i].sp4 = (uint8_t)(proc_stack_size(i) >> 2);
         kctx.procs[i].cwd = (uint8_t)root_cwd;
-        kctx.procs[i].pending = 0;
-        kctx.procs[i].blocked = 0;
-        kctx.procs[i].state = PROC_UNUSED;
-        kctx.procs[i].redirect = 0;
-        kctx.procs[i].status = 0;
         kctx.procs[i].parent = 0xFF;
-        for (j = 0; j < PROC_MAX_FDS; j++)
-            rv32fs_open_clear(&kctx.open_state[i][j][0]);
     }
     kctx.procs[0].state = PROC_RUNNING;
-    kctx.procs[0].parent = 0xFF;
     kctx.current_pid = 0;
     kctx.sched_last_cycle = hal_ticks();
     kctx.sched_quantum = kctx.hal->timer_enable ? 0 : kctx.hal->quantum_ticks;
-    kctx.proc_switch_count = 0;
     kctx.need_sched = 0;
 }
 
@@ -83,11 +73,13 @@ int proc_spawn(void (*entry)(void))
             p->pending = 0;
             p->blocked = 0;
             p->state = PROC_READY;
-            p->redirect = 0;
             p->status = 0;
             p->parent = kctx.current_pid;
-            rv32fs_open_clear(&kctx.open_state[i][0][0]);
-            rv32fs_open_clear(&kctx.open_state[i][1][0]);
+            {
+                int j;
+                for (j = 0; j < PROC_MAX_FDS; j++)
+                    rv32fs_open_clear(&kctx.open_state[i][j][0]);
+            }
             return i;
         }
     }
@@ -142,23 +134,18 @@ void sched(int force)
 {
     uint8_t prev_pid = kctx.current_pid;
     struct proc *cur = &kctx.procs[prev_pid];
-    uint8_t pend, eff;
+    uint8_t eff = (uint8_t)((cur->pending & ~cur->blocked) |
+                            (cur->pending & ((1u << SIGKILL) | (1u << SIGCONT))));
     int i;
-    pend = cur->pending;
-    eff = (uint8_t)(pend & ~cur->blocked);
-    eff |= (uint8_t)(pend & ((1u << SIGKILL) | (1u << SIGCONT)));
     if (eff != 0)
     {
-        static const uint8_t term_mask = (uint8_t)((1u << SIGHUP) | (1u << SIGINT) |
-                                         (1u << SIGQUIT) | (1u << SIGKILL) |
-                                         (1u << SIGTERM));
-        cur->pending = (uint8_t)(pend & ~eff);
-        if ((eff & term_mask) != 0)
+        cur->pending = (uint8_t)(cur->pending & ~eff);
+        if ((eff & 0x1Fu) != 0)
         {
-            int sig = 0;
-            while (sig < 8 && (eff & (1u << sig)) == 0)
-                sig++;
-            proc_set_state(cur, PROC_ZOMBIE, (uint8_t)(128 + sig));
+            i = 0;
+            while ((eff & (1u << i)) == 0)
+                i++;
+            proc_set_state(cur, PROC_ZOMBIE, (uint8_t)(128 + i));
             force = 1;
         }
         if ((eff & (1u << SIGTSTP)) != 0)
@@ -169,20 +156,20 @@ void sched(int force)
     }
     for (;;)
     {
+        int other_ready = 0;
+        for (i = 0; i < MAX_PROCS; i++)
+        {
+            struct proc *p = &kctx.procs[i];
+            if (p->state == PROC_STOPPED && (p->pending & (1u << SIGCONT)) != 0)
+            {
+                p->pending &= (uint8_t)~((1u << SIGCONT) | (1u << SIGTSTP));
+                p->state = PROC_READY;
+            }
+            if (i != prev_pid && p->state == PROC_READY)
+                other_ready = 1;
+        }
         if (!force && !kctx.need_sched)
         {
-            int other_ready = 0;
-            for (i = 0; i < MAX_PROCS; i++)
-            {
-                if (kctx.procs[i].state == PROC_STOPPED &&
-                        (kctx.procs[i].pending & (1u << SIGCONT)) != 0)
-                {
-                    kctx.procs[i].pending &= (uint8_t)~((1u << SIGCONT) | (1u << SIGTSTP));
-                    kctx.procs[i].state = PROC_READY;
-                }
-                if (i != kctx.current_pid && kctx.procs[i].state == PROC_READY)
-                    other_ready = 1;
-            }
             if (!other_ready)
                 return;
             if (kctx.sched_quantum != 0 &&
@@ -191,30 +178,26 @@ void sched(int force)
         }
         for (i = 1; i <= MAX_PROCS; i++)
         {
-            uint8_t next_pid = (uint8_t)((prev_pid + i) & (MAX_PROCS - 1));
+            uint8_t next_pid = (uint8_t)((prev_pid + (uint8_t)i) & (MAX_PROCS - 1));
             struct proc *next = &kctx.procs[next_pid];
-            if (next->state == PROC_STOPPED &&
-                    (next->pending & (1u << SIGCONT)) != 0)
+            if (next->state != PROC_READY)
+                continue;
+            if (cur->sp4 > (uint8_t)(prev_pid == 0 ? SHELL_STACK_SIZE / 4 :
+                                     PROC_STACK_SIZE / 4) ||
+                    next->sp4 > (uint8_t)(next_pid == 0 ? SHELL_STACK_SIZE / 4 :
+                                          PROC_STACK_SIZE / 4))
+                panic("bad sp");
             {
-                next->pending &= (uint8_t)~((1u << SIGCONT) | (1u << SIGTSTP));
-                next->state = PROC_READY;
-            }
-            if (next->state == PROC_READY)
-            {
-                if ((uintptr_t)kctx.procs[prev_pid].sp4 > proc_stack_size(prev_pid) >> 2 ||
-                        (uintptr_t)next->sp4 > proc_stack_size(next_pid) >> 2)
-                    panic("bad sp");
-                kctx.sched_prev_base = proc_stack_base(prev_pid);
-                kctx.sched_new_sp = proc_stack_base(next_pid) + ((uintptr_t)next->sp4 << 2);
-                if (kctx.procs[prev_pid].state == PROC_RUNNING)
-                    kctx.procs[prev_pid].state = PROC_READY;
+                uintptr_t prev_base = proc_stack_base(prev_pid);
+                uintptr_t new_sp = proc_stack_base(next_pid) + ((uintptr_t)next->sp4 << 2);
+                if (cur->state == PROC_RUNNING)
+                    cur->state = PROC_READY;
                 next->state = PROC_RUNNING;
                 kctx.current_pid = next_pid;
                 kctx.need_sched = 0;
                 if (kctx.sched_quantum != 0)
                     kctx.sched_last_cycle = hal_ticks();
-                kctx.proc_switch_count++;
-                isa_ctx_switch(&kctx.procs[prev_pid].sp4, kctx.sched_prev_base, kctx.sched_new_sp);
+                isa_ctx_switch(&cur->sp4, prev_base, new_sp);
                 return;
             }
         }

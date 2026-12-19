@@ -1,0 +1,16 @@
+#pragma once
+
+enum
+{
+    CFG_PIPE_BYTES = 32,
+    CFG_TOOL_BYTES = 32,
+    CFG_MAX_PROCS = 2,
+    CFG_MAX_FDS = 4,
+    CFG_SHELL_ARGS = 5,
+    CFG_INPUT_LEN = 26,
+    CFG_NAME_LEN = 8,
+    CFG_PATH_LEN = 12,
+    CFG_SHELL_STACK_SIZE = 112,
+    CFG_PROC_STACK_SIZE = 64,
+    CFG_BG_STACK_COUNT = 1
+};

@@ -28,8 +28,9 @@ COMMON:
 
 WCH CH32V003 backend pin map
 -----------------------------
-src/board/ch32v003/hal_ch32v003.c defines static const struct ch32_pin
-ch32_pin_map[MAX_PINS] as {port_base, bit} pairs. The abstract pin numbers map
+src/board/ch32v003/hal_ch32v003.c maps abstract pins in ch32_pin_loc():
+pins 0..1 -> GPIOA bits 1..2, pins 2..9 -> GPIOC bits 0..7, pins 10..14 ->
+GPIOD bits 0..4, pin 15 returns 0 (no-op). The abstract pin numbers map
 to physical port bits as follows:
 
   abstract pin   CH32V003 port/bit   notes
@@ -52,14 +53,15 @@ to physical port bits as follows:
      15          none ({0,0})        unmapped: configure/write/read no-ops
   (PD5 and PD6 are reserved for USART1 console TX/RX; do not use for GPIO.)
   Pin numbers are abstract HAL numbering, not physical IC package pin numbers;
-  adjust ch32_pin_map for the carrier board in use.
+  adjust ch32_pin_loc for the carrier board in use.
 
 CH32V003 port bases and register behavior:
   GPIOA_BASE = 0x40010800
   GPIOC_BASE = 0x40011000
   GPIOD_BASE = 0x40011400
   RCC_BASE   = 0x40021000, APB2PCENR word index 6
-  RCC clock enables used on configure: IOPAEN=1<<2, IOPCEN=1<<4, IOPDEN=1<<5
+  RCC clock enables for GPIOA/C/D + USART1 are set once in ch32_console_init:
+  IOPAEN=1<<2, IOPCEN=1<<4, IOPDEN=1<<5, USART1EN=1<<14
   GPIO registers (word indexes):
     CFGLR=0, CFGHR=1 (4-bit mode nibbles for pins 0-7 / 8-15)
     INDR=2 (input levels), OUTDR=3, BSHR=4 (set/reset)
@@ -81,8 +83,9 @@ CH32V003 port bases and register behavior:
 QEMU virt backend GPIO stub
 ---------------------------
 src/board/qemu-riscv32/hal_qemu.c keeps GPIO state directly in RAM:
-  kctx.hal_state (kctx offset 4, 16 bytes, 1 byte per pin)
-  byte layout: bits0-1 MODE, bit2 OUT latch, bit3 IN level
+  kctx.hal_state (kctx offset 4, 8 bytes, packed 2 nibbles per byte: pin p
+  lives in byte p/2, low nibble if p even else high nibble)
+  nibble layout: bits0-1 MODE, bit2 OUT latch, bit3 IN level
 HAL configure/write/read update these packed bytes directly; no MMIO trap
 is involved in normal GPIO operation (trap_handler halts on faults and
 merely flags timer interrupts for the scheduler; see process.txt).
@@ -103,7 +106,7 @@ for UART; its console is a separate NS16550A device.
 
 Testing GPIO in QEMU
 --------------------
-make test runs test/test_rv32nix.py (117 checks total). GPIO checks combine
+make test runs test/test_rv32nix.py (150 checks total). GPIO checks combine
 shell redirection tests with external register verification through the
 QEMU gdbstub probe (test/qemu_gdb.py).
 
@@ -142,8 +145,9 @@ gdbstub register checks (GpioProbe, MODE=0 OUT=1 IN=2):
     pin7 MODE=0, OUT=0, IN=0 confirms injected input cleanup
 
 GpioProbe address calculation:
-  address = kctx + 4 + pin (packed byte in hal_state); fields extracted
-  in Python. kctx symbol address is looked up from build/rv32nix.elf with
+  address = kctx + 4 + pin/2 (packed nibble in hal_state, shifted by 4 for
+  odd pins); fields extracted in Python. kctx symbol address is looked up
+  from build/rv32nix.elf with
   riscv64-unknown-elf-nm. The gdbstub client consumes QEMU's initial stop
 reply on connect, sends `c` to resume, pauses with Ctrl-C (0x03), uses
 `m<addr>,4`/`M<addr>,4:<hex>` packets for memory access, and resumes with `c`.

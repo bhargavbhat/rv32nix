@@ -3,10 +3,10 @@ ENTRY(_start)
 MEMORY
 {
     rom (rx) : ORIGIN = 0x80000000, LENGTH = 64K
-    storage (rw) : ORIGIN = 0x80010000, LENGTH = 2048
-    proc_ram (rwx) : ORIGIN = 0x80004000, LENGTH = 384
+    storage (rw) : ORIGIN = 0x80010000, LENGTH = 1024
+    proc_ram (rwx) : ORIGIN = 0x80004000, LENGTH = 320
     free_ram (rwx) : ORIGIN = 0x80004180, LENGTH = 1280
-    kernel_ram (rwx) : ORIGIN = 0x80004680, LENGTH = 384
+    kernel_ram (rwx) : ORIGIN = 0x80004680, LENGTH = 192
 }
 
 SECTIONS
@@ -22,7 +22,7 @@ SECTIONS
 
     .storage (NOLOAD) : {
         _storage_start = .;
-        . = . + 2048;
+        . = . + 1024;
         _storage_end = .;
     } >storage
 
@@ -35,13 +35,13 @@ SECTIONS
         . = ALIGN(4);
         _proc_bss_end = .;
         _proc_end = .;
-        _stack_top = _stack_bottom + 128;
+        _stack_top = _stack_bottom + 112;
     } >proc_ram
 
     .istack (NOLOAD) : {
         . = ALIGN(4);
         _istack_bottom = .;
-        . = . + 128;
+        . = . + 96;
         _istack_top = .;
     } >kernel_ram
 
@@ -73,8 +73,8 @@ SECTIONS
 
 ASSERT(_start == 0x80000000, "_start must be at DRAM base 0x80000000")
 ASSERT(_storage_start == 0x80010000, "storage base")
-ASSERT(_storage_end == 0x80010800, "storage end")
-ASSERT(_kernel_end - _kernel_start <= 384, "kernel_ram overflow")
-ASSERT(_proc_end - _proc_start <= 384, "proc_ram overflow")
+ASSERT(_storage_end == 0x80010400, "storage end")
+ASSERT(_kernel_end - _kernel_start <= 192, "kernel_ram overflow")
+ASSERT(_proc_end - _proc_start <= 320, "proc_ram overflow")
 ASSERT(_stack_bottom == ORIGIN(proc_ram), "stack region base")
 ASSERT(_bss_start == _istack_top, "kctx placement")

@@ -59,7 +59,8 @@ Supported V6-inspired operations
 - Device helpers: rv32fs_is_dev, rv32fs_dev_pin, rv32fs_dev_name
 
 Current milestone is intentionally flat: root files plus synthetic /dev;
-persistent subdirectories/mkdir/rename/unlink are deferred for code budget.
+persistent subdirectories/mkdir are deferred for code budget; flat
+rm/unlink and mv/rename are implemented.
 Names are limited to 7 characters in the XS profile (8-byte fixed field
 including NUL). Paths resolve without recursion or local path buffers.
 Relative paths resolve from the process cwd byte; absolute paths start at
@@ -68,27 +69,29 @@ yet active in this XS runtime.
 
 Open-file state
 ---------------
-rv32fs itself keeps no open-file table. The kernel stores two 3-byte open
-states per process in kctx.open_state[4][PROC_MAX_FDS][3] (24 B, fds 2 and
-3, within the fixed 256 B kctx):
-  byte 0      current byte offset bits 0..7
-  byte 1      file id or device pin
-  byte 2      bit0 READ, bit1 WRITE, bit2 APPEND, bit3 DEVICE,
-              bit4 offset bit 8, bit5 TTY, bit6 reserved, bit7 VALID
-
-rv32fs_open_* inline helpers read/write this state. O_APPEND is persistent:
-a write on an append-open descriptor calls write_at with pos=-1, which
-resolves current file size and writes at EOF. Two open objects per process
-are supported (cp is the first userland two-fd client). Access-mode flags
-are recorded; current runtime does not enforce read/write permission bits.
+rv32fs itself keeps no open-file table. The kernel stores four 2-byte open
+states per process in kctx.open_state[2][PROC_MAX_FDS][2] (16 B, fds 2..5,
+within the fixed 96 B kctx), as a little-endian 16-bit word:
+  bits 0..4   file id (1..30) or device pin (0..17)
+  bits 5..11  current byte offset 0..127 (max inline file is 50 B)
+  bit 12      APPEND (persistent O_APPEND)
+  bit 13      DEVICE
+  bit 14      TTY
+  bit 15      VALID
+READ/WRITE permission bits were dropped (the runtime never enforced them).
+Forced-inline rv32fs_open_* helpers read/write this state. O_APPEND is
+persistent: a write on an append-open descriptor calls write_at with pos=-1,
+which resolves current file size and writes at EOF. Four open objects per
+process are supported (fds 2..5; shell redirection and cp/dd share them).
 
 Current XS implementation status
 --------------------------------
 The current firmware implementation is an inline-record milestone:
-- One record per 64 B block; 32 blocks total.
+- One record per 64 B block; 16 blocks total (1 KiB storage).
 - Body contains 7-char name and up to 50 bytes of inline file data;
   parent/dir byte is reserved/zero in the flat runtime.
-- Max file size is 50 B in the current build; max 30 live file ids.
+- Max file size is 50 B in the current build; ID namespace 1..30, live
+  objects bounded by the 16 blocks (overwrite needs a free erased block).
 - Truncate and overwrite write a replacement record and erase the previous
   record block; a free erased block is required before each emit. Records
   are emitted streaming (bytes selected from source record/patch/name per
@@ -99,7 +102,7 @@ The current firmware implementation is an inline-record milestone:
   sequence relocation/wear rotation, profile markers and EXT runtime are
   reserved by the design/geometry but not yet wired into this milestone.
 - The 50 B limit and header-only CRC are temporary code-budget tradeoffs
-  to keep CH32 firmware within the 14 KiB hard cap.
+  to keep CH32 firmware within the 15,360 B firmware hard cap (1 KiB storage).
 
 Record liveness and GC policy
 -----------------------------
@@ -136,18 +139,18 @@ S+ profiles reserve a VOLUME record for format/profile validation.
 Limits and known runtime limits
 -------------------------------
 - Max file: 50 B currently (511 B XS design with chunks pending).
-- Max names: 7 chars; flat root + /dev; max 30 persistent files;
+- Max names: 7 chars; flat root + /dev; ID namespace 1..30, storage 16 records;
   "."/".."/"dev" are rejected as persistent names.
 - Flat unlink/remove and rename/mv are implemented; no persistent
   directories, mkdir or rmdir yet.
 - No GC compaction/sequence relocation yet; best-effort writes only.
   Remove erases matching records immediately; kernel rejects removing an
   ID that is open in any process fd slot (-EBUSY).
-- Open state: two fds per process (2 and 3); O_APPEND supported.
-- CH32 firmware is 14120 B after the RV32EC compressed build and flat
-  rm/mv additions (hard cap 14,336 B, 216 B margin; 10 KiB soft gate
-  reported by the tests and intentionally overrun). Linked SRAM is
-  unchanged at 768 B: the 104 B pipe ring buffer lives in the kctx tail.
+- Open state: four 2-byte fds per process (2..5); O_APPEND supported.
+- CH32 firmware is 14060 B after the RV32EC compressed build (hard cap
+  15,360 B, 1300 B margin; 1 KiB storage reserve; 10 KiB soft gate 10240 B
+  still overrun by 3820 B). Linked SRAM is 512 B total: static 416 B
+  (uctx 320 + kctx 96) + 96 B istack; fs_work is 40 B inside kctx.
 - Open files with new names remain valid because rename keeps the ID;
   remove checks open slots and returns -EBUSY before erasing records.
 

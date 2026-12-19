@@ -1,17 +1,13 @@
 #pragma once
 #include <stdint.h>
+#include "config.h"
 #include "syscall.h"
 #include "userland.h"
 
 enum
 {
-    MAX_PROCS = 4,
-    PROC_MAX_FDS = 2
-};
-enum
-{
-    PROC_STDIN_PIPE = 1,
-    PROC_STDOUT_PIPE = 2
+    MAX_PROCS = CFG_MAX_PROCS,
+    PROC_MAX_FDS = CFG_MAX_FDS
 };
 enum
 {
@@ -34,7 +30,6 @@ struct proc
     uint8_t pending;
     uint8_t blocked;
     uint8_t state;
-    uint8_t redirect;
     uint8_t status;
     uint8_t parent;
 };

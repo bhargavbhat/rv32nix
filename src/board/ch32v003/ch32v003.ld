@@ -2,11 +2,11 @@ ENTRY(_start)
 
 MEMORY
 {
-    flash (rx) : ORIGIN = 0x00000000, LENGTH = 14336
-    storage (rw) : ORIGIN = 0x00003800, LENGTH = 2048
-    proc_ram (rwx) : ORIGIN = 0x20000000, LENGTH = 384
+    flash (rx) : ORIGIN = 0x00000000, LENGTH = 15360
+    storage (rw) : ORIGIN = 0x00003c00, LENGTH = 1024
+    proc_ram (rwx) : ORIGIN = 0x20000000, LENGTH = 320
     free_ram (rwx) : ORIGIN = 0x20000180, LENGTH = 1280
-    kernel_ram (rwx) : ORIGIN = 0x20000680, LENGTH = 384
+    kernel_ram (rwx) : ORIGIN = 0x20000680, LENGTH = 192
 }
 
 SECTIONS
@@ -22,7 +22,7 @@ SECTIONS
 
     .storage (NOLOAD) : {
         _storage_start = .;
-        . = . + 2048;
+        . = . + 1024;
         _storage_end = .;
     } >storage
 
@@ -35,13 +35,13 @@ SECTIONS
         . = ALIGN(4);
         _proc_bss_end = .;
         _proc_end = .;
-        _stack_top = _stack_bottom + 128;
+        _stack_top = _stack_bottom + 112;
     } >proc_ram
 
     .istack (NOLOAD) : {
         . = ALIGN(4);
         _istack_bottom = .;
-        . = . + 128;
+        . = . + 96;
         _istack_top = .;
     } >kernel_ram
 
@@ -72,10 +72,10 @@ SECTIONS
 }
 
 ASSERT(_start == 0x00000000, "_start must be at flash base 0x00000000")
-ASSERT(_storage_start == 0x00003800, "storage base")
+ASSERT(_storage_start == 0x00003c00, "storage base")
 ASSERT(_storage_end == 0x00004000, "storage end")
-ASSERT(_etext <= 0x00003800, "firmware overlaps storage")
-ASSERT(_kernel_end - _kernel_start <= 384, "kernel_ram overflow")
-ASSERT(_proc_end - _proc_start <= 384, "proc_ram overflow")
+ASSERT(_etext <= 0x00003c00, "firmware overlaps storage")
+ASSERT(_kernel_end - _kernel_start <= 192, "kernel_ram overflow")
+ASSERT(_proc_end - _proc_start <= 320, "proc_ram overflow")
 ASSERT(_stack_bottom == ORIGIN(proc_ram), "stack region base")
 ASSERT(_bss_start == _istack_top, "kctx placement")

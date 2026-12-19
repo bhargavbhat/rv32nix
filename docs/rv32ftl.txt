@@ -111,14 +111,14 @@ RV32FTL_ERR_FULL    -5
 Media backends
 --------------
 CH32V003 (src/board/ch32v003/hal_ch32v003.c):
-- storage reserved at 0x00003800..0x00004000 (2,048 B, 32 x 64 B pages)
+- storage reserved at 0x00003c00..0x00004000 (1,024 B, 16 x 64 B pages)
 - flash flash-locked/unlocked through raw CTLR/KEYR/MODEKEYR registers
 - read16 reads memory-mapped flash; program16 uses half-word PG programming;
   erase uses fast 64-byte PAGE_ER; wait on BSY between operations
-- linker flash region is capped at 14,336 B and asserts storage placement
+- linker flash region is capped at 15,360 B and asserts storage placement
 
 QEMU (src/board/qemu-riscv32/hal_qemu.c):
-- NOLOAD storage region at 0x80010000, size 2,048 B
+- NOLOAD storage region at 0x80010000, size 1,024 B
 - init fills all bytes with 0xFF on boot
 - read/program/erase directly manipulate the storage region
 

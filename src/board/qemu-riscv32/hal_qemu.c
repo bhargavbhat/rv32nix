@@ -76,24 +76,39 @@ static uint8_t *qemu_gpio_store(void)
     return (uint8_t *)kctx.hal_state;
 }
 
-static void qemu_gpio_configure(int pin, int mode)
+static uint8_t qemu_gpio_get(int pin)
+{
+    uint8_t byte = qemu_gpio_store()[pin >> 1];
+    return (uint8_t)((pin & 1) != 0 ? (byte >> 4) : (byte & 0x0Fu));
+}
+
+static void qemu_gpio_put(int pin, uint8_t flags)
 {
     uint8_t *store = qemu_gpio_store();
-    uint8_t flags = (uint8_t)(store[pin] & 0x0Cu);
+    int index = pin >> 1;
+    uint8_t byte = store[index];
+    if ((pin & 1) != 0)
+        byte = (uint8_t)((byte & 0x0Fu) | (flags << 4));
+    else
+        byte = (uint8_t)((byte & 0xF0u) | (flags & 0x0Fu));
+    store[index] = byte;
+}
+
+static void qemu_gpio_configure(int pin, int mode)
+{
+    uint8_t flags = (uint8_t)(qemu_gpio_get(pin) & 0x0Cu);
     if (mode == GPIO_INPUT_PULLUP)
         flags = (uint8_t)(flags | 0x08u);
-    store[pin] = (uint8_t)(flags | (uint8_t)mode);
+    qemu_gpio_put(pin, (uint8_t)(flags | (uint8_t)mode));
 }
 static void qemu_gpio_write(int pin, int value)
 {
-    uint8_t *store = qemu_gpio_store();
-    store[pin] = (uint8_t)((store[pin] & ~0x04u) |
-                           (value ? 0x04u : 0u));
+    uint8_t flags = qemu_gpio_get(pin);
+    qemu_gpio_put(pin, (uint8_t)((flags & ~0x04u) | (value ? 0x04u : 0u)));
 }
 static int qemu_gpio_read(int pin)
 {
-    uint8_t *store = qemu_gpio_store();
-    uint8_t flags = store[pin];
+    uint8_t flags = qemu_gpio_get(pin);
     return (int)((flags >> ((flags & 0x03u) == (uint8_t)GPIO_OUTPUT ? 2 : 3)) & 1u);
 }
 static int qemu_gpio_valid(int pin)
@@ -128,7 +143,7 @@ static int qemu_storage_init(const void *context)
     uint32_t i;
     uint8_t *p = qemu_storage_bytes();
     (void)context;
-    for (i = 0; i < 2048u; i++)
+    for (i = 0; i < 1024u; i++)
         p[i] = 0xFFu;
     return RV32FTL_OK;
 }
@@ -163,7 +178,7 @@ static int qemu_storage_erase(const void *context, uint32_t erase_index)
 
 const struct rv32ftl_media rv32fs_media =
 {
-    .volume_bytes = 2048u,
+    .volume_bytes = 1024u,
     .record_size = 64u,
     .erase_size = 64u,
     .program_unit = 2u,

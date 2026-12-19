@@ -53,8 +53,9 @@ linker symbol contract below.
 
 Stack contract
 --------------
-- Stack sizes and layout are in struct uctx (src/userland.h): shell stack,
-  three background stacks, input_buffer, shell_argv, scratch_name.
+- Stack sizes and layout are in struct uctx (src/userland.h): shell stack
+  112 B, one background stack 64 B, input_buffer, arg_off, tool union and
+  two 32 B pipeline rings (320 B total).
 - `sp4` in struct proc is an offset from the owning stack base in 4-byte
   words. Stack usage is not measured on target at all (no painting, no
   watermark, no sched-entry check): QEMU tests estimate worst-case stack
@@ -72,8 +73,8 @@ Stack contract
   check in trap entry; core never runs on a process stack during a trap.
 - Userland pointers are validated by pointer checks, not hardware MMU:
   read-only arguments = text/rodata or uctx; writable arguments = caller's
-  own stack slot (proc_stack_ok) or the uctx global tail; K/kctx is never
-  valid. Keep this rule when adding syscalls.
+  own stack slot (proc_stack_ok) or uctx globals starting at input_buffer;
+  K/kctx is never valid. Keep this rule when adding syscalls.
 
 HAL / board seam (src/hal.h, src/hal_core.h, src/board/<board>/)
 ----------------------------------------------------------------
@@ -89,9 +90,9 @@ designated initializers and exports only that symbol. hal.c sets
 HAL_PLATFORM switch in core and both boards are never linked together.
 src/hal_core.h holds kctx-aware inline wrappers used by core code
 (hal_console_putc/getc, hal_ticks, GPIO wrappers, hal_gpio_valid).
-Board scratch state (QEMU packed GPIO, CH32 tick state) lives in
-`kctx.hal_state[4]` (16 B, board-defined layout); boards include kctx.h only
-for that state and the board address helpers in hal.h.
+Board scratch state (QEMU packed nibble GPIO, CH32 tick/flag state) lives in
+`kctx.hal_state[2]` (8 B, board-defined layout); boards include kctx.h only
+for that state and board address helpers in hal.h.
 
 Ticks and timer interrupts
 --------------------------
@@ -116,12 +117,13 @@ Each board linker script must define and start.s must honor:
   _stack_bottom/_stack_top   shell stack base and top; start.s loads sp
   _istack_bottom/_istack_top interrupt stack base/top; trap entry uses top
   _gp                        RISC-V small-data base (within +/-2 KB of data)
-Current layout (both CH32 and QEMU's 2 KB window): U region 384 B at bottom
-(uctx), 1280 B unlinked gap, K region 384 B at top (istack 128 B + kctx
-256 B). start.s clears .bss and .proc_bss, loads sp/gp and trap state, sets
-ISA trap vector, then calls main(). The linker script must assert region and
-placement bounds; core static asserts check struct sizes/offsets and pointer
-size == 4.
+Current layout (both CH32 and QEMU's 2 KB window): U region 320 B at bottom
+(uctx), unlinked gap, K region 192 B at top (istack 96 B + kctx 96 B). start.s
+clears .bss and .proc_bss, loads sp/gp and trap state, sets ISA trap vector,
+then calls main(). The linker script asserts exact region/placement bounds;
+core static asserts check struct sizes/offsets and pointer size == 4. GP
+small-data relaxation is intentionally not enabled (gp is in RAM while
+rodata/text are in flash, causing out-of-range GPREL relocations).
 
 Build/board selection
 ---------------------
@@ -129,8 +131,9 @@ Makefile variables select architecture and board:
   make                       default: ISA=riscv BOARD=qemu-riscv32
   make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
   make ch32                  convenience CH32 build target
-  make test                  QEMU suite (117 checks); build_ch32_metrics uses
-                             the Makefile ch32 path in a temp BUILD_DIR
+  make test                  QEMU+CH32 stack/metrics suite (150 checks);
+                             build_ch32_metrics uses Makefile ch32 path in a
+                             temp BUILD_DIR
 FORMAT_SRCS uses wildcards over core, ISA and board C/H files. ISA flags,
 linker script and board HAL C file are selected per ISA/BOARD; adding ARM
 or MIPS means adding isa/<isa>/ and board/<board>/ plus a Makefile branch.
@@ -146,21 +149,24 @@ Porting checklist (ARM, MIPS, new board)
    that ISA's IRQ codes). Board memory map must keep K and U sized/aligned and
    separate the process stack region from kctx; update reserved offsets only
    via static asserts and docs/build.
-3. Teach the Makefile one ISA/BOARD branch: compiler/arch flags, libgcc (or
-   freestanding library), linker script, board/ISA source lists. Do not add
-   #define/#ifdef in C/H; use include-path-selected headers.
+3. Teach the Makefile one ISA/BOARD branch: compiler/arch flags, linker
+   script, board/ISA source lists, and any explicit freestanding runtime
+   (the RISC-V build currently links none). Do not add #define/#ifdef in
+   C/H; use include-path-selected headers.
 4. Verify: format/check-format; warning-free build; struct size/offset
    asserts; region asserts; no inline asm outside src/isa and src/board; no
-   libgcc mul/div/mod/rem symbols; run the QEMU suite (and a target test
-   harness if hardware/emulator available).
+   mul/div/rem instructions or libgcc/arithmetic symbols; no 64-bit or
+   floating-point types; run the QEMU suite (and a target test harness if
+   hardware/emulator available).
 5. Update docs/build.txt and docs/tests.txt if measured sizes or harness
    details change; keep docs <=300-400 lines and avoid duplicated maps.
 
 Test/tooling notes
 ------------------
-test/qemu_gdb.py is QEMU-specific and uses hardcoded kctx field offsets; keep
-the C offset asserts in kctx.h synchronized. CH32 build is compile/link-only
-today (no hardware run). QEMU's 2 KB window is a layout convention, not a
-hardware fault boundary; CH32 SRAM edges are physical. Soft flash gate is
-10 KiB; the current CH32 build (14120 B) overruns it intentionally under the
-14,336 B firmware hard cap (216 B margin) after flat rm/mv additions.
+test/qemu_gdb.py is QEMU-specific and uses hardcoded kctx field offsets
+(procs@24 stride7, irq_count@20, open_state@38, GpioProbe nibble-packed
+hal_state@4); keep C offset asserts in kctx.h synchronized. CH32 build is
+compile/link-only today (no hardware run). QEMU's 2 KB window is a layout
+convention, not a hardware fault boundary; CH32 SRAM edges are physical.
+Soft flash gate is 10 KiB; current CH32 build (14060 B) overruns it by 3820 B
+under the 15,360 B hard cap (1300 B margin, 1 KiB storage reserve).

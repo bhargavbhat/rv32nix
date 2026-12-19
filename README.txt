@@ -11,9 +11,13 @@ Project goals are:
 
 Current State:
 - applets supported: ls, pwd, cd, echo, cat, cp, wc, head, tail, stat,
-  ps, kill, rm, mv/rename and exit
-- basic redirection with '<' and '>' plus sequential '|' pipelines are
-  supported; background jobs and fork/exec are deferred
+  ps, kill, rm, mv/rename, touch, clear, od/hexdump, dd, grep and exit
+- generic '<', '>', '>>' redirection, sequential '|' pipelines and ';'
+  command sequencing are supported; diagnostics use a small shared table;
+  background jobs/fork/exec are deferred
+- current sizing: QEMU flash 13952 B / CH32 flash 14060 B (1 KiB storage
+  reserve), static SRAM 416 B, linked RAM 512 B (112 B shell + 64 B bg +
+  96 B istack); 2 process slots, fds 2..5, 32 B alternating pipeline rings
 - persistent XS flash-log filesystem (flat root + synthetic /dev, 50 B
   inline files, 7-char names, flat rm and mv/rename); directories,
   chunked 511 B files and GC are deferred

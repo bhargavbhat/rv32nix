@@ -120,11 +120,21 @@ class GpioProbe:
         self.gdb = gdb
         self.store = store_addr
 
-    def _byte(self, pin: int) -> int:
-        return self.gdb.read_bytes(self.store + pin, 1)[0]
+    def _get(self, pin: int) -> int:
+        byte = self.gdb.read_bytes(self.store + (pin >> 1), 1)[0]
+        return (byte >> 4) & 0x0F if (pin & 1) != 0 else byte & 0x0F
+
+    def _set(self, pin: int, flags: int):
+        addr = self.store + (pin >> 1)
+        byte = self.gdb.read_bytes(addr, 1)[0]
+        if (pin & 1) != 0:
+            byte = (byte & 0x0F) | ((flags & 0x0F) << 4)
+        else:
+            byte = (byte & 0xF0) | (flags & 0x0F)
+        self.gdb.write_bytes(addr, bytes([byte]))
 
     def read(self, pin: int, reg: int) -> int:
-        flags = self._byte(pin)
+        flags = self._get(pin)
         if reg == self.MODE:
             return flags & 0x03
         if reg == self.OUT:
@@ -132,11 +142,11 @@ class GpioProbe:
         return (flags >> 3) & 1
 
     def write(self, pin: int, reg: int, value: int):
-        flags = self._byte(pin)
+        flags = self._get(pin)
         if reg == self.MODE:
             flags = (flags & ~0x03) | (value & 0x03)
         elif reg == self.OUT:
             flags = (flags & ~0x04) | ((value & 1) << 2)
         else:
             flags = (flags & ~0x08) | ((value & 1) << 3)
-        self.gdb.write_bytes(self.store + pin, bytes([flags]))
+        self._set(pin, flags)

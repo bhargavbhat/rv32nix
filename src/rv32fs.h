@@ -17,32 +17,32 @@ enum
     RV32FS_DEV_DIR = 31,
     RV32FS_DEV_BASE = 100,
     RV32FS_DEV_COUNT = 16,
-    RV32FS_OPEN_BYTES = 3,
-    RV32FS_OPEN_READ = 1,
-    RV32FS_OPEN_WRITE = 2,
-    RV32FS_OPEN_APPEND = 4,
-    RV32FS_OPEN_DEVICE = 8,
-    RV32FS_OPEN_TTY = 0x20,
-    RV32FS_OPEN_VALID = 0x80,
+    RV32FS_OPEN_BYTES = 2,
+    RV32FS_OPEN_APPEND = 0x1000,
+    RV32FS_OPEN_DEVICE = 0x2000,
+    RV32FS_OPEN_TTY = 0x4000,
+    RV32FS_OPEN_VALID = 0x8000,
+    RV32FS_OPEN_ID_MASK = 0x1F,
+    RV32FS_OPEN_OFFSET_MAX = 127,
     RV32FS_DEV_TTYS0 = 116,
     RV32FS_DEV_TTYS1 = 117
 };
 
 struct rv32fs_work
 {
-    uint32_t tag;
-    uint32_t id_mask;
-    uint32_t src_block;
-    uint32_t dst_block;
     const char *name;
     const char *patch;
+    uint32_t tag;
+    uint32_t id_mask;
     uint16_t seq;
-    uint16_t patch_off;
-    uint16_t patch_len;
-    volatile uint16_t i;
-    uint16_t hw;
     uint16_t found_seq;
+    uint16_t hw;
     uint16_t hw2;
+    uint16_t src_block;
+    uint16_t dst_block;
+    uint8_t patch_off;
+    uint8_t patch_len;
+    uint16_t i;
     uint8_t id;
     uint8_t inline_len;
     uint8_t old_inline_len;
@@ -52,6 +52,7 @@ struct rv32fs_work
     uint8_t b1;
     uint8_t status;
 };
+
 
 int rv32fs_init(void);
 int rv32fs_is_dev(int id);
@@ -67,43 +68,56 @@ int rv32fs_size(int id);
 int rv32fs_lseek(int id, uint16_t offset);
 int rv32fs_remove(int id);
 int rv32fs_rename(int id, const char *name);
+int rv32fs_rename_path(int cwd_inum, int id, const char *newpath);
+int rv32fs_stat_path(int cwd_inum, const char *path, struct sys_stat *st);
+int rv32fs_truncate(int id);
 
-static inline void rv32fs_open_clear(uint8_t *open)
+static __attribute__((always_inline)) inline uint16_t rv32fs_open_word(const uint8_t *open)
 {
-    open[0] = 0;
-    open[1] = 0;
-    open[2] = 0;
+    return (uint16_t)open[0] | (uint16_t)((uint16_t)open[1] << 8);
 }
 
-static inline void rv32fs_open_set(uint8_t *open, uint8_t id, uint8_t flags)
+static __attribute__((always_inline)) inline void rv32fs_open_set_word(uint8_t *open, uint16_t value)
 {
-    open[0] = 0;
-    open[1] = id;
-    open[2] = (uint8_t)(flags & 0xEFu);
+    open[0] = (uint8_t)(value & 0xFFu);
+    open[1] = (uint8_t)((value >> 8) & 0xFFu);
 }
 
-static inline int rv32fs_open_valid(const uint8_t *open)
+static __attribute__((always_inline)) inline void rv32fs_open_clear(uint8_t *open)
 {
-    return (open[2] & RV32FS_OPEN_VALID) != 0;
+    rv32fs_open_set_word(open, 0);
 }
 
-static inline uint8_t rv32fs_open_id(const uint8_t *open)
+static __attribute__((always_inline)) inline void rv32fs_open_set(uint8_t *open, uint8_t id, uint16_t flags)
 {
-    return open[1];
+    uint16_t value = (uint16_t)(((uint16_t)id & 0x1Fu) |
+                                (flags & 0xF000u));
+    rv32fs_open_set_word(open, value);
 }
 
-static inline uint8_t rv32fs_open_flags(const uint8_t *open)
+static __attribute__((always_inline)) inline int rv32fs_open_valid(const uint8_t *open)
 {
-    return (uint8_t)(open[2] & 0xEFu);
+    return (rv32fs_open_word(open) & RV32FS_OPEN_VALID) != 0;
 }
 
-static inline uint16_t rv32fs_open_offset(const uint8_t *open)
+static __attribute__((always_inline)) inline uint8_t rv32fs_open_id(const uint8_t *open)
 {
-    return (uint16_t)open[0] | (uint16_t)((open[2] & 0x10u) << 4);
+    return (uint8_t)(rv32fs_open_word(open) & RV32FS_OPEN_ID_MASK);
 }
 
-static inline void rv32fs_open_set_offset(uint8_t *open, uint16_t offset)
+static __attribute__((always_inline)) inline uint16_t rv32fs_open_flags(const uint8_t *open)
 {
-    open[0] = (uint8_t)(offset & 0xFFu);
-    open[2] = (uint8_t)((open[2] & ~0x10u) | ((offset >> 4) & 0x10u));
+    return (uint16_t)(rv32fs_open_word(open) & 0xF000u);
+}
+
+static __attribute__((always_inline)) inline uint8_t rv32fs_open_offset(const uint8_t *open)
+{
+    return (uint8_t)((rv32fs_open_word(open) >> 5) & 0x7Fu);
+}
+
+static __attribute__((always_inline)) inline void rv32fs_open_set_offset(uint8_t *open, uint16_t offset)
+{
+    uint16_t value = (uint16_t)(rv32fs_open_word(open) & 0xF01Fu);
+    value = (uint16_t)(value | (uint16_t)(offset << 5));
+    rv32fs_open_set_word(open, value);
 }
