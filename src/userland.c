@@ -5,24 +5,24 @@
 
 struct uctx uctx __attribute__((section(".ubss")));
 
-static const char applet_names[] =
-    "ls\0pwd\0cd\0echo\0cat\0cp\0wc\0head\0tail\0stat\0ps\0kill\0rm\0mv\0rename\0touch\0clear\0od\0hexdump\0dd\0grep\0exit\0";
+static int echo_main(int argc);
+static int builtin_cd(int argc);
+static int builtin_pwd(int argc);
 
-static const uint8_t applet_off[] =
-{
-    0, 3, 7, 10, 15, 19, 22, 25, 30, 35, 40, 43, 48, 51, 54, 61, 67, 73, 76, 84, 87, 92
-};
+static const char applet_names[] =
+    "echo\0cd\0pwd\0ls\0cat\0cp\0rm\0mv\0rename\0mkdir\0rmdir\0mount\0umount\0ps\0kill\0";
 
 static const applet_fn applet_mains[] =
 {
-    applet_ls, applet_pwd, applet_cd, applet_echo, applet_cat, applet_cp, applet_wc, applet_head, applet_tail, applet_stat, applet_ps, applet_kill, applet_rm, applet_mv, applet_mv, applet_touch, applet_clear, applet_od, applet_od, applet_dd, applet_grep, applet_exit
+    echo_main, builtin_cd, builtin_pwd, applet_ls, applet_cat, applet_cp,
+    applet_rm, applet_mv, applet_mv, applet_mkdir, applet_rmdir,
+    applet_mount, applet_umount, applet_ps, applet_kill
 };
 
 enum
 {
     APPLET_COUNT = (int)(sizeof(applet_mains) / sizeof(applet_mains[0]))
 };
-
 
 static const char *const u_diag_text[] =
 {
@@ -43,14 +43,12 @@ int scmp(const char *a, const char *b)
     return (unsigned char) * a - (unsigned char) * b;
 }
 
-
 char *u_arg(int index)
 {
     if (index < 0 || index >= (int)uctx.cmd_argc)
         return 0;
     return &uctx.input_buffer[uctx.arg_off[index]];
 }
-
 
 static void uraw_write(const char *s, int len)
 {
@@ -73,9 +71,10 @@ void u_error(enum u_diag diag)
     uraw_line(u_diag_text[diag]);
 }
 
-static void uline(const char *s)
+void u_error_path(int rc)
 {
-    uraw_line(s);
+    u_error(rc == -EEXIST ? U_DIAG_EXISTS :
+            (rc == -EROFS ? U_DIAG_NOT_AVAILABLE : U_DIAG_NOT_FOUND));
 }
 
 void uusage(const char *cmd)
@@ -134,61 +133,80 @@ void uspace(void)
     uout_write(" ", 1);
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 __attribute__((noinline)) static void print_prompt(void)
 {
     uputs("root@rv32nix:");
-    sys_getcwd((char *)uctx.tool.buf, NAME_LEN);
+    sys_getcwd((char *)uctx.tool.buf, TOOL_BYTES);
     uputs((char *)uctx.tool.buf);
     uputs("# ");
 }
 
-__attribute__((noinline)) static void print_banner(void)
+static int echo_main(int argc)
 {
+    static const char hex[] = "0123456789abcdef";
     int i;
-    uline("--- rv32nix v1.0 ---");
-    uraw_write("Applets:", 8);
-    for (i = 0; i < APPLET_COUNT; i++)
+    if (argc > 1 && u_arg(1)[0] == '-' && u_arg(1)[1] == 'x' && u_arg(1)[2] == 0)
     {
-        const char *name = &applet_names[applet_off[i]];
-        uraw_write(" ", 1);
-        uraw_write(name, ulen(name));
+        char ch;
+        while (u_read_byte(-1, &ch) > 0)
+        {
+            unsigned int v = (unsigned int)(unsigned char)ch;
+            uctx.num_buf[0] = hex[v >> 4];
+            uctx.num_buf[1] = hex[v & 0x0Fu];
+            if (uout_write(uctx.num_buf, 2) < 0)
+                return -1;
+        }
+        unewline();
+        return 0;
     }
-    uraw_newline();
+    for (i = 1; i < argc; i++)
+    {
+        const char *word = u_arg(i);
+        if (i > 1)
+            uspace();
+        if (uout_write(word, ulen(word)) < 0)
+        {
+            u_error(U_DIAG_NOT_AVAILABLE);
+            return -1;
+        }
+    }
+    if (unewline() < 0)
+    {
+        u_error(U_DIAG_NOT_AVAILABLE);
+        return -1;
+    }
+    return 0;
+}
+
+static int builtin_cd(int argc)
+{
+    int rc = sys_chdir(argc > 1 ? u_arg(1) : "/");
+    if (rc < 0)
+    {
+        u_error(U_DIAG_NOT_FOUND);
+        return rc;
+    }
+    return 0;
+}
+
+static int builtin_pwd(int argc)
+{
+    (void)argc;
+    sys_getcwd((char *)uctx.tool.buf, TOOL_BYTES);
+    uputs((char *)uctx.tool.buf);
+    unewline();
+    return 0;
 }
 
 __attribute__((noinline)) static int run_one(int argc)
 {
+    const char *name = applet_names;
     int i;
     for (i = 0; i < APPLET_COUNT; i++)
     {
-        if (scmp(u_arg(0), &applet_names[applet_off[i]]) == 0)
+        if (scmp(u_arg(0), name) == 0)
             return applet_mains[i](argc);
+        name += ulen(name) + 1;
     }
     u_error(U_DIAG_INVALID_OP);
     return -1;
@@ -200,17 +218,15 @@ enum
     LEX_WORD = 1,
     LEX_IN = 2,
     LEX_OUT = 3,
-    LEX_APPEND = 4,
-    LEX_PIPE = 5,
-    LEX_SEMI = 6,
-    LEX_ERR = 7
+    LEX_PIPE = 4,
+    LEX_ERR = 5
 };
 
 static char *u_token(char **pp)
 {
     char *p = *pp;
     char *s;
-    while (*p == ' ' || *p == '\t')
+    while (*p == ' ')
         p++;
     if (*p == '\0')
     {
@@ -218,7 +234,7 @@ static char *u_token(char **pp)
         return 0;
     }
     s = p;
-    while (*p != '\0' && *p != ' ' && *p != '\t')
+    while (*p != '\0' && *p != ' ')
         p++;
     if (*p != '\0')
     {
@@ -259,15 +275,10 @@ __attribute__((noinline)) static void parse_stage(void)
             case '|':
                 op = LEX_PIPE;
                 break;
-            case ';':
-                op = LEX_SEMI;
-                break;
             default:
                 break;
             }
         }
-        else if (tok[0] == '>' && tok[1] == '>' && tok[2] == 0)
-            op = LEX_APPEND;
         if (op == LEX_WORD)
         {
             if (argc < SHELL_MAX_ARGS)
@@ -276,25 +287,24 @@ __attribute__((noinline)) static void parse_stage(void)
                 argc++;
             }
         }
-        else if (op >= LEX_IN && op <= LEX_APPEND)
+        else if (op == LEX_IN || op == LEX_OUT)
         {
             char *fname = u_token(&p);
             int fd;
             int flags;
             if (fname == 0 || fname[0] == '<' || fname[0] == '>' ||
-                    fname[0] == '|' || fname[0] == ';')
+                    fname[0] == '|')
             {
                 uusage(argc > 0 ? &uctx.input_buffer[uctx.arg_off[0]] : 0);
                 delim = LEX_ERR;
                 break;
             }
             flags = op == LEX_IN ? SYS_O_READ :
-                    (op == LEX_OUT ? (SYS_O_WRITE | SYS_O_CREATE | SYS_O_TRUNC) :
-                     (SYS_O_WRITE | SYS_O_CREATE | SYS_O_APPEND));
+                    (SYS_O_WRITE | SYS_O_CREATE | SYS_O_TRUNC);
             fd = sys_open(fname, flags);
             if (fd < 0)
             {
-                u_error(U_DIAG_NOT_FOUND);
+                u_error(fd == -EROFS ? U_DIAG_NOT_AVAILABLE : U_DIAG_NOT_FOUND);
                 delim = LEX_ERR;
                 break;
             }
@@ -376,7 +386,7 @@ __attribute__((noinline)) static void shell_reset(void)
     uctx.ring_len[1] = 0;
 }
 
-__attribute__((noinline)) static void run_line(void)
+static void run_line(void)
 {
     uctx.cmd_stage = 0;
     for (;;)
@@ -402,13 +412,7 @@ __attribute__((noinline)) static void run_line(void)
             uctx.cmd_stage++;
         }
         else
-        {
-            uctx.cmd_stage = 0;
-            uctx.ring_len[0] = 0;
-            uctx.ring_len[1] = 0;
-            if (uctx.cmd_delim == LEX_END)
-                break;
-        }
+            break;
     }
     shell_reset();
 }
@@ -421,7 +425,6 @@ __attribute__((noinline)) static int shell_getc(void)
 void userland_run(void)
 {
     shell_reset();
-    print_banner();
     print_prompt();
     for (;;)
     {
@@ -431,7 +434,12 @@ void userland_run(void)
         c = (unsigned char)uctx.num_buf[0];
         if (uctx.esc != 0)
         {
-            uctx.esc = uctx.esc == 1 && (c == '[' || c == 'O') ? 2 : 0;
+            if (uctx.esc == 1)
+                uctx.esc = c == '[' || c == 'O' ? 2 : 0;
+            else if (c == 27)
+                uctx.esc = 1;
+            else if ((unsigned)(c - 0x40) < 0x3F)
+                uctx.esc = 0;
             continue;
         }
         if (c == 27)
@@ -460,7 +468,7 @@ void userland_run(void)
                 uraw_write("\b \b", 3);
             }
         }
-        else if (((unsigned)(c - 32) < 95 || c == '\t') && uctx.input_len < INPUT_LEN - 1)
+        else if ((unsigned)(c - 32) < 95 && uctx.input_len < INPUT_LEN - 1)
         {
             uctx.input_buffer[uctx.input_len++] = (char)c;
             uraw_write(&uctx.num_buf[0], 1);

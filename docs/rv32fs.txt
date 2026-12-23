@@ -4,164 +4,387 @@ rv32fs - V6-INSPIRED LOG FILESYSTEM
 Overview
 --------
 rv32fs is the persistent, V6-inspired filesystem for rv32nix. It stores
-named files and directories as self-contained fixed-size records inside a
-small circular log managed by rv32ftl. It is designed for the CH32V003
-XS profile first and for wider profiles on larger media later.
+inodes, directory entries and file data in fixed-size 64 B records inside
+a small circular log managed through the rv32ftl media seam. Internal
+flash (1 KiB, shared by /home and /etc) and separate /sd0 media (QEMU
+4 KiB, CH32 1 KiB) use the same implementation.
 
 The implementation lives in:
-  src/rv32fs.h/.c      filesystem API, records, liveness, paths, devices
-  src/rv32fs_geom.h    header/geometry codec and profile descriptors
-  src/rv32ftl.h        board media seam (descriptor/callbacks; primitives
-                       folded into rv32fs.c as static helpers)
+  src/rv32fs.h/.c   records, inodes, dirs, mounts, path walk, open helpers
+  src/rv32ftl.h     media descriptor/callback seam
+  src/board/*/hal_*.c supplies const rv32fs_media / rv32sd_media descriptors
+  src/kctx.h        fs_work(20 B) + fs_seq[2](8 B) + fs_cursor[2](2 B)
+  (static)          fs_media_cur pointer (4 B in .bss)
 
 Design goals
 ------------
-- No static SRAM in the filesystem or FTL.
-- Small, bounded stack and no large local buffers.
-- Streaming record I/O through media callbacks.
-- Best-effort power-loss behavior rather than a transactional guarantee.
-- One record per fixed block on XS; larger profiles may group records.
-- Synthetic /dev GPIO nodes and ordinary persistent files share one API.
+- Minimal SRAM: only 30 B of workspace inside kctx plus one 4 B pointer
+  (fs_media_cur); no caches, page buffers, dirent cache, or GC tables.
+- Small bounded stack and no large local buffers; I/O via media
+  read16/program16/erase_block callbacks.
+- Streaming record I/O: payload emitted half-word by half-word, merging
+  patched bytes from a prior record page when rewriting.
+- Best-effort power-loss behavior (commit half-word last) rather than
+  transactional/journaled guarantees.
+- One 64 B record per 64 B physical page; round-robin placement via
+  per-media cursor; old page erased after new commit.
+- Synthetic /dev devices and persistent files/dirs share one node/API.
 
-Namespace and devices
+Namespace and node encoding
+---------------------------
+Nodes are encoded as (mount << 6) | local, with mount bits in kctx
+fs_work.mount/proc cwd node:
+  node 0             synthetic root "/" (mount 0 local 0)
+  node 1             synthetic "/dev" directory (RV32FS_DEV_DIR)
+  nodes 2..22        device nodes (mount 0, local 2..22):
+                       2..17   gpio0..gpio15  (index/pin 0..15)
+                       18      ttyS0          (pin 16, TTY)
+                       19      ttyS1          (pin 17, TTY, ENODEV)
+                       20      stdin          (pin 16, TTY)
+                       21      stdout         (pin 16, TTY)
+                       22      stderr         (pin 16, TTY)
+  mount 1 (/home)    local inode ids 1..63 (root inode 1)
+  mount 2 (/etc)     local inode ids 1..63 (root inode 2, shared media)
+  mount 3 (/sd0)     local inode ids 1..63 (root inode 1, separate media)
+Device names live in a static blob (21 names); fs_dev_lookup finds by
+name, rv32fs_dev_pin maps gpio index 0..15 -> pin, ttyS1 -> 17, and
+ttyS0/stdin/stdout/stderr -> 16. rv32fs_is_dev matches nodes 2..22.
+No permissions, ownership, timestamps, hard links, symlinks, or device
+major/minor numbers exist.
+
+Mount table and media
 ---------------------
-Root is inode 0 and is implicit. /dev is a synthetic directory with a fixed
-ID (31) and contains generated names gpio0..gpio15 plus ttyS0, ttyS1,
-stdin, stdout and stderr. ttyS0 and its stdin/stdout/stderr aliases are
-the serial console (fd 0/1 semantics through the normal open path);
-ttyS1 is reserved for a future bitbanged 9600 baud port and currently
-returns -ENODEV on read/write. Device IDs returned to the kernel are
-RV32FS_DEV_BASE (100) + pin (116/117 for ttyS0/ttyS1). Device files are
-not stored in the log; the kernel drives GPIO/console through HAL calls.
-The open-state flags byte distinguishes GPIO devices from tty devices
-with the RV32FS_OPEN_TTY bit.
+struct fs_mount_desc { const char *name; uint8_t root; uint8_t media; }
+Fixed table CFG_MAX_MOUNTS=8:
+  index 0  { 0,    0, 0xFF } reserved root (synthetic, no media)
+  index 1  { "home", 1, 0 } /home, root inode 1, internal media 0
+  index 2  { "etc",  2, 0 } /etc,  root inode 2, same internal media 0
+  index 3  { "sd0",  1, 1 } /sd0,  root inode 1, separate media 1
+  indices 4..7 {0,0,0} unused
+/dev is synthetic (special node 1) and is not in the descriptor table;
+/tmp is intentionally absent/inactive (reserved name; access returns
+-ENOENT / not found, creation under root returns -EROFS / not available).
+kctx.fs_mounted is an 8-bit mask; rv32fs_init sets root bit 0 and bits
+for every media mount (home/etc/sd0), i.e. all four configured mounts
+start active. sys_mount(path):
+  - null/empty path: set bits for all media mounts, return 0 (remount all)
+  - "/" or "/dev": validation/no-op return 0
+  - known media mount name (leading/trailing slash accepted, but nested
+    paths rejected): set its bit, return 0
+  - unknown path: -ENOENT
+sys_umount(path):
+  - null/empty path: clear all media mount bits; for every process whose
+    cwd is in an unmounted mount, reset cwd to root node 0
+  - "/" or "/dev": -EBUSY
+  - known media mount name: clear its bit and reset matching cwds
+  - unknown path: -ENOENT
+Data is not erased by unmount; remounting restores visibility. fs_enter()
+for a media mount rejects inactive mounts with -ENODEV and selects
+fs_media_cur = &rv32sd_media or &rv32fs_media.
 
-Persistent files/directories use IDs 1..30. IDs are 5 bits in the header on
-all profiles; the XS allocator avoids IDs present in any valid record.
-There are no hard links, symlinks, permissions, timestamps, or ownership.
+Media geometry
+--------------
+  Internal (rv32fs_media): 1024 B = 16 x 64 B records (shared /home+/etc)
+  QEMU SD  (rv32sd_media): 4096 B = 64 x 64 B records
+  CH32 SD  (rv32sd_media): 1024 B = 16 x 64 B records
+Each record: 8 B header + 56 B payload = 64 B.
+Max file size: 1024 B (RV32FS_MAX_FILE_BYTES), stored as up to 19 DATA
+chunks (56 B each: chunk indices 0..18, last chunk 16 B max needed).
+Max name component: 7 chars (8-byte dirent field; path component >7
+returns -ENAMETOOLONG). Max syscall path string: 28 chars (str_ok bound
+with NUL in range). Max root inode ranges 1..63 per media; ids 1 and 2
+are reserved root inodes on the internal media (home root 1, etc root 2);
+user inodes are allocated first-free in 3..63 per media. Mount roots on
+SD are inode 1 (inode 2 unused unless allocated? allocator starts at 3,
+so inode 2 remains reserved/unallocated on SD).
 
-Supported V6-inspired operations
+On-media record format
+----------------------
+Record byte offsets:
+  +0  uint16 LE header word 0:
+        low byte  = 0xA5 commit marker (FS_COMMIT)
+        high byte bits 0..5 = id (0..63)
+        high byte bits 6..7 = kind (1 SUPER, 2 INODE, 3 DATA; 0 invalid)
+  +2  uint16 LE index (only low byte used; high byte 0 when emitted)
+  +4  uint16 LE sequence (16-bit per-media monotonic sequence)
+  +6  uint16 reserved/unprogrammed (erased 0xFF; not validated)
+  +8  56-byte payload (half-word programmed)
+Logical key for finding newest version: (kind<<14)|(id<<8)|idx (16-bit).
+fs_page() validates the record by reading header word 0, checking low
+byte == 0xA5 and kind != 0, then reads idx and seq (reads via read16
+callbacks; any I/O error returns invalid). fs_scan() linearly scans every
+record slot in the active media for matching key and picks the record
+with the greatest 16-bit sequence (strict '>' so ties keep the earlier
+slot); the selected page/seq/fields are left in kctx.fs_work. There is no
+CRC/checksum/ECC, no log structure version field, and no liveness bitmap:
+erasure of obsolete pages is the deletion mechanism.
+Emitting (fs_emit):
+  - scan slots from kctx.fs_cursor[which] round-robin across np=volume>>6
+    records; advance cursor after each examined slot.
+  - A slot with first half-word low byte == 0xA5 is considered occupied
+    and skipped. For a slot whose first half-word is not 0xFFFF (torn/
+    stale bytes), erase the page before programming (flash erase-before-
+    write); freshly erased 0xFFFF pages need no erase.
+  - if no free slot in full pass: return -ENOSPC.
+  - allocate next sequence: fs_seq[which] = (fs_seq[which]+1) & 0xFFFF;
+    store into fs_work.seq.
+  - program +2 (idx), +4 (seq), then all 28 payload half-words streaming:
+    if rewriting an oldpage, read old payload half-word and merge patched
+    bytes from src; otherwise start word=0 and merge patched bytes;
+    untouched bytes are 0x00 (not 0xFF).
+  - program header word 0 last: low commit byte 0xA5 + high byte id/kind
+    (kind<<6|id)<<8. This commit half-word is the durability marker.
+  - erase oldpage if oldpage != 0xFFFF (best effort; error ignored on old
+    erase). Old page erase happens after new commit; crash between commit
+    and old erase can leave duplicate keys, scan picks higher seq and the
+    lower-seq duplicate is later reclaimed when cursor reaches its slot.
+  - Return 0 or negative error (-EIO/-ENOSPC).
+fs_rd(off,buf,len) reads payload byte-by-byte from half-words at
+record+8+off; bounds-checks off+len <= 56; returns -EIO on out-of-range
+or media error.
+Record payload layouts:
+  SUPER (kind=1, id=0, idx=0):
+    Created on empty-media format by emitting 4 bytes patch at payload
+    offset 0 containing "VFS1". Startup only checks for presence of a
+    valid SUPER record (kind==1) to recognize a formatted volume; the
+    four bytes are not validated.
+  INODE (kind=2, id=1..63, idx=0):
+    payload bytes 0..5 = struct fs_inode:
+      +0 uint16 size (file bytes 0..1024; 0 for dirs)
+      +2 uint8 type (1 = RV32FS_INODE_FILE, 2 = RV32FS_INODE_DIR)
+      +3 uint8 parent (parent directory inode local id; mount root
+      inodes are stored with parent = own id at format)
+      +4 uint8 blocks (reserved; remains 0 in current build)
+      +5 uint8 spare (0)
+    All fields stored little-endian/plain bytes; only 6 bytes patched,
+    remaining 50 payload bytes are 0 from the initial emit.
+  DATA (kind=3, id=inode id, idx=chunk index 0..):
+    For a file inode: payload bytes 0..55 are the 56-byte file chunk at
+    file offset idx*56; bytes beyond current chunk data remain 0 (fresh)
+    or are preserved from the previous chunk page when partially patched.
+    For a directory inode: payload holds 7 directory entries, 8 B each:
+      +0 char name[7]  (NUL-padded; max 7 chars, no slash/NUL inside)
+      +7 uint8 meta    (bits 0..5 inode id 1..63, bit 6 FS_DIR_BIT=0x40
+                        for directory; meta==0 means empty/deleted slot)
+    Directory chunks are scanned in index order; each 8-byte slot with
+    meta==0 is an empty slot. A directory with no DATA record yet is
+    empty. Directory size field stays 0; readdir st reports size=0 and
+    is_dir=1 for directories. Deleted dirents are rewritten to 8 zero
+    bytes in place (new DATA record for same chunk with seq increment).
+    Because every record update writes a new 64 B page, record usage is
+    bounded by media capacity; stale pages remain until overwritten by
+    the round-robin allocator.
+Sequence numbers are 16-bit and wrap modulo 65536 without explicit
+relocation handling; volumes are small and v1 has no GC/compaction.
+
+Startup and format (rv32fs_init)
 --------------------------------
-- rv32fs_init
-- rv32fs_find(cwd, path, type): root/dev/device lookup (flat files)
-- rv32fs_create(cwd, name): create a file record in root
-- rv32fs_write_at(id, pos, buf, len): overwrite/extend; pos=-1 appends;
-  pos=0/len=0 truncates to zero bytes
-- rv32fs_read(id, pos, buf, len): positional read
-- rv32fs_readdir(dir, index, name, name_len, is_dir): root or /dev entries
-- rv32fs_size(id): file size (used by lseek SEEK_END)
-- rv32fs_dir_name(dir, buf, len): format cwd path
-- rv32fs_lseek(id, offset): validate seek target
-- rv32fs_remove(id): erase every valid record for a flat file ID
-- rv32fs_rename(id, name): rewrite the metadata record with a new name and
-  same ID/inline content, then erase the previous record; same-name is a
-  no-op, existing other name returns -EEXIST
-- Device helpers: rv32fs_is_dev, rv32fs_dev_pin, rv32fs_dev_name
+rv32fs_init() calls fs_init_media(which, roots) for internal media 0 with
+roots=2 and SD media 1 with roots=1:
+  - check media read16/program16 non-null; if media.init callback exists
+    call it and require RV32FTL_OK (QEMU fills region 0xFF; CH32 NULL).
+  - reset fs_seq[which]=0, fs_cursor[which]=0.
+  - scan all records; track whether any valid record was seen (seen),
+    whether any SUPER record exists (seen & 2), and max sequence ->
+    fs_seq[which] and page -> cursor. If records exist, cursor is set to
+    (max_seq_page + 1) & (np-1).
+  - seen==0 (blank/erased media): emit SUPER record "VFS1", then for
+    r=1..roots save inode r as {size=0, type=DIR, parent=r, blocks=0,
+    spare=0}. Returns 0 (formatting both media succeeds).
+  - seen!=0 but no SUPER record: return -EIO (format corruption); main
+    panics "fs init failed".
+  - Otherwise keep existing state and advance cursor past the newest
+    page: cursor = (cursor+1) & (np-1).
+On boot QEMU media backend fills regions with 0xFF, so QEMU formats fresh
+media each boot (contents are not host-persistent across QEMU runs).
+CH32 has no init callback; if flash pages are blank 0xFF it formats via
+the flash program/erase callbacks, and otherwise keeps existing records.
+Current metric budget leaves the FS in flash; FS workspace is 30 B in
+kctx + 4 B fs_media_cur.
 
-Current milestone is intentionally flat: root files plus synthetic /dev;
-persistent subdirectories/mkdir are deferred for code budget; flat
-rm/unlink and mv/rename are implemented.
-Names are limited to 7 characters in the XS profile (8-byte fixed field
-including NUL). Paths resolve without recursion or local path buffers.
-Relative paths resolve from the process cwd byte; absolute paths start at
-root. Directory nesting (max 4) is reserved by the geometry format but not
-yet active in this XS runtime.
+Path resolution (fs_walk / rv32fs_find)
+---------------------------------------
+Paths are relative to cwd_node unless starting with '/'; repeated slashes
+are skipped; components longer than 7 chars -> -ENAMETOOLONG. Empty path
+returns -EINVAL. Component handling:
+  - "." is skipped.
+  - ".." at root or /dev -> root node 0; at a device node -> -ENOTDIR;
+    at a mount root (local == mount descriptor root) -> global root node
+    0; elsewhere loads inode and moves to (same mount << 6 | inode.parent).
+  - At synthetic root node 0:
+      "dev" -> node 1 (/dev dir)
+      else look up mount name in descriptor table: unknown -> -ENOENT;
+      inactive mount -> -ENODEV; active -> (mount<<6)|mount.root.
+  - At /dev node 1: device name lookup -> device node 2..22; extra path
+    after device or unknown name -> -ENOTDIR/-ENOENT; further component
+    after device also -ENOTDIR.
+  - At device node: further components -> -ENOTDIR.
+  - At persistent dir node: fs_enter(mount) (media mount + active check),
+    fs_dir_find(dir_local, component, FS_SEL_NAME). Missing -> -ENOENT.
+    If more path remains and found dirent is not DIR bit -> -ENOTDIR;
+    else cur = (mount<<6)|entry_id and continue; when path ends return
+    current node (or parent+tail encoding when want_parent is used by
+    create/mkdir/rename).
+want_parent mode (create/mkdir/rename destination) parses the final
+component and returns the parent node in low bits plus byte offset of
+the final component shifted into high bits (offset stored in bits 10..14
+within a 16-bit int; path strings are <=28 chars and component offsets
+fit). Creating/renaming with final name "." or ".." returns -EEXIST.
+rv32fs_find(cwd,path,type) resolves then applies type filter:
+  RV32FS_ANY (-1) any; RV32FS_FILE(0) requires non-dir file/dev; RV32FS_DIR(1)
+  requires dir. Root/dev are directories (rejected for FILE with -EINVAL);
+  device nodes count as non-dir for FILE (rejected for DIR with -EINVAL);
+  persistent nodes load inode and compare type (mismatch -> -EINVAL).
+Root and /dev are synthetic/read-only targets: creation under them enters
+mount 0 via fs_enter -> -EROFS; mount roots are inodes and thus writable
+directories (entries can be created inside /home, /etc, /sd0), but
+removing/renaming/rmdir of mount roots is rejected.
+
+Filesystem operations
+---------------------
+rv32fs_create(cwd,path) / rv32fs_mkdir(cwd,path) -> fs_make(cwd,path,type):
+  walk destination parent; check existing dirent with same name (found ->
+  -EEXIST); allocate first free inode id 3..63 on the selected media
+  (no INODE record exists for id; none free -> -ENOSPC); initialize inode
+  {size=0,type,parent=parent_local,blocks=0,spare=0}; save inode record
+  then add directory entry {name, id | (dir?0x40:0)} in parent; if dirent
+  emit fails erase created inode objects and return error. Returns node
+  (mount<<6)|id. Parent directory entries may require new DATA chunk
+  records (7 entries/chunk) and can fail with -ENOSPC when media full.
+rv32fs_write_at(node,pos,buf,len):
+  requires file inode (EINVAL otherwise), len>=0, buf non-null if len>0.
+  start = (pos < 0) ? inode.size : pos (pos=-1 means append at EOF);
+  if start > 1024 or len > 1024-start -> -ENOSPC. Loops over chunk index
+  = start/56, offset = start%56: if an existing DATA record for
+  (id,idx) exists use it as oldpage, else oldpage=0xFFFF; emit patch at
+  payload offset of length min(56-off,remaining) from buf (merges
+  surrounding bytes from old chunk page); advance across chunk boundary
+  as needed. After chunks written, if end = start+len > inode.size update
+  inode.size=end and save inode record. Returns len (not negative).
+  Sparse/holes beyond chunks read as zero.
+rv32fs_read(node,pos,buf,len):
+  requires file inode; pos<0/len<0/null buf -> -EINVAL; if pos >= size
+  return 0; clamp len to size-pos; loops chunk index/offset scanning DATA
+  key: if chunk exists read requested bytes via fs_rd else fill zeros;
+  returns bytes read (<=len); I/O error -> -EIO.
+rv32fs_truncate(node):
+  requires file inode; erases all DATA records with id=local via
+  fs_erase_objects (every matching page); sets inode.size=0, blocks=0 and
+  saves inode. Returns 0 or error. Kernel sys_open with O_TRUNC calls this
+  for non-device open.
+rv32fs_remove(node):
+  requires existing persistent file inode (root/dev/device rejected by
+  select/find; dir -> -EISDIR via type check). Removes dirent from
+  inode.parent, then erases all DATA records and INODE records for id
+  (fs_free_node). Returns 0/negative. Kernel sys_remove first scans every
+  process open slot and returns -EBUSY if a valid non-device fd has same
+  id; devices rejected as not found by applet/kernel path checks.
+rv32fs_rmdir(cwd,path):
+  resolves path; rejects root node, /dev, device nodes, cwd itself, and
+  mount root -> -EINVAL; missing -> error; non-dir -> -ENOTDIR; emptiness
+  check fs_dir_index(local,0,...) returns 1 if any live entry -> -EEXIST;
+  otherwise removes dirent from parent and frees DATA+INODE records.
+rv32fs_rename_path(cwd,node,newpath):
+  loads old inode; rejects mount root -> -EINVAL; remembers old_parent and
+  type; walks destination with want_parent; if destination mount differs
+  -> -ENODEV; for directory source walks destination ancestor chain up to
+  mount root (guard 64) to reject moving a dir into its own descendant
+  (-EINVAL; guard exhaustion -EIO); checks destination dirent:
+    existing same id & same parent -> 0 no-op
+    any other existing entry -> -EEXIST
+  same parent: rewrite dirent in place for the matching id with new name
+  (preserves id) via fs_emit oldpage patch; different parent: add new
+  dirent in destination parent, remove old dirent from old parent, load
+  inode, set parent=destination parent, save inode. Returns 0/negative.
+  Errors can leave best-effort partial updates; no transactional rollback.
+  Open fds remain valid after rename (same inode id).
+rv32fs_stat_path(cwd,path,st):
+  st null/path null -> -EINVAL; find ANY; root/dev -> {size=0,is_dir=1};
+  device -> {size=0,is_dir=0}; persistent inode -> size and is_dir based
+  on type (DIR=>1 else 0). Returns 0/negative.
+rv32fs_readdir(dir_node,index,name,name_len,st):
+  name null or name_len<=0 or index<0 -> -EINVAL; if st nonnull zero it.
+  Root: index0 "dev"; then mount table names (home, etc, sd0) in order
+  regardless of mounted state; st.is_dir=1 for entries; returns 1/0.
+  /dev: enumerates 21 device names in order skipping GPIO pins where
+  hal_gpio_valid(i)==0 (CH32 pin15 unmasked); st remains size0/is_dir0
+  for devices; returns 1/0.
+  Device dir node itself invalid -> -EINVAL.
+  Persistent dir: enters mount and fs_dir_index(dir,index,...): scans
+  DATA chunks in order and 8-byte dirent slots, counts only meta!=0
+  entries; index counts matching entry order; for each found copies name
+  via str_cat, sets st size0/is_dir (DIR bit) and for files loads inode
+  to fill size (missing inode -> -ENOENT). Returns 1 or 0 at end.
+rv32fs_size(node): loads inode, returns size (or negative error).
+rv32fs_getcwd(cwd_node,buf,len):
+  buf null/len<=0 -> -EINVAL; root -> "/", /dev -> "/dev/", device ->
+  -EINVAL; persistent walks inode parents to mount root prepending each
+  dirent name (found via fs_dir_find parent/id because inode has only
+  parent id, not stored name) and prepends mount name last; too small
+  buffer -> -ENAMETOOLONG/-ENOENT as handled; returns 0 and NUL-terminated
+  path. Current callers use 32 B tool buffer (max 31 char path + NUL).
 
 Open-file state
 ---------------
-rv32fs itself keeps no open-file table. The kernel stores four 2-byte open
-states per process in kctx.open_state[2][PROC_MAX_FDS][2] (16 B, fds 2..5,
-within the fixed 96 B kctx), as a little-endian 16-bit word:
-  bits 0..4   file id (1..30) or device pin (0..17)
-  bits 5..11  current byte offset 0..127 (max inline file is 50 B)
-  bit 12      APPEND (persistent O_APPEND)
-  bit 13      DEVICE
-  bit 14      TTY
-  bit 15      VALID
-READ/WRITE permission bits were dropped (the runtime never enforced them).
-Forced-inline rv32fs_open_* helpers read/write this state. O_APPEND is
-persistent: a write on an append-open descriptor calls write_at with pos=-1,
-which resolves current file size and writes at EOF. Four open objects per
-process are supported (fds 2..5; shell redirection and cp/dd share them).
+rv32fs keeps no open-file table; the kernel stores 4 slots per process in
+kctx.open_state[2][4][3] (24 B; fds 2..5). Each slot is 3 bytes:
+  byte 0      offset bits 0..7
+  byte 1      id bits 0..7 (persistent inode id 1..63 or device pin 0..17)
+  byte 2      bits 0..2 offset bits 8..10 (offset range 0..1024)
+              bit 3 (0x08) APPEND
+              bit 4 (0x10) DEVICE
+              bit 5 (0x20) TTY
+              bit 6 (0x40) ID_HI (id bit 8, reserved for wider ids)
+              bit 7 (0x80) VALID
+rv32fs.h inline helpers pack/unpack/clear:
+  rv32fs_open_clear, rv32fs_open_set, rv32fs_open_valid,
+  rv32fs_open_id, rv32fs_open_flags, rv32fs_open_offset,
+  rv32fs_open_set_offset. Always-inline keeps helper frames absent.
+Device open: kernel sys_open sets DEVICE, and TTY when id >=
+RV32FS_DEV_TTYS0 (node18), stores hal pin (gpio 0..15 -> 0..15; ttyS1
+node19 -> 17; ttyS0 and aliases -> 16). TTY with pin >=17 (ttyS1) returns
+-ENODEV on read/write; pin16 routes to HAL console. GPIO read returns one
+ASCII '0'/'1' on offset 0, then 0; GPIO write at offset 0 configures
+OUTPUT and drives HIGH if first byte '1' else LOW, marks offset 1, returns
+len. Persistent files open with APPEND flag if SYS_O_APPEND requested.
+Kernel sys_open checks for a free fd slot BEFORE path resolution/create/
+truncate and returns -ENOSPC without media mutation if all four slots are
+valid. sys_lseek works on valid non-device fds, whence SET/CUR/END (END
+uses rv32fs_size), target must be 0..RV32FS_OPEN_OFFSET_MAX=1024, updates
+offset, returns target. Open read/write permission bits are flags only
+and not enforced; O_TRUNC truncates non-device file on open. fd read/write
+advance offset by bytes transferred (append writes always go to current
+EOF and do not advance offset). sys_close clears all three bytes. Kernel
+sys_remove checks all processes' valid non-device open slots for same id
+and returns -EBUSY before erasing.
 
-Current XS implementation status
---------------------------------
-The current firmware implementation is an inline-record milestone:
-- One record per 64 B block; 16 blocks total (1 KiB storage).
-- Body contains 7-char name and up to 50 bytes of inline file data;
-  parent/dir byte is reserved/zero in the flat runtime.
-- Max file size is 50 B in the current build; ID namespace 1..30, live
-  objects bounded by the 16 blocks (overwrite needs a free erased block).
-- Truncate and overwrite write a replacement record and erase the previous
-  record block; a free erased block is required before each emit. Records
-  are emitted streaming (bytes selected from source record/patch/name per
-  half-word), so the workspace needs no 60 B body buffer.
-- CRC-8 currently validates the 3-byte header tag only; body integrity is
-  best-effort in this size-optimized milestone.
-- Chunked files up to 511 B, chunk conversion, dead-record reclamation,
-  sequence relocation/wear rotation, profile markers and EXT runtime are
-  reserved by the design/geometry but not yet wired into this milestone.
-- The 50 B limit and header-only CRC are temporary code-budget tradeoffs
-  to keep CH32 firmware within the 15,360 B firmware hard cap (1 KiB storage).
+Errors (negative enum in syscall.h)
+-----------------------------------
+ENOENT (2), ESRCH(3), EIO(5), EBADF(9), EFAULT(14), EBUSY(16), EEXIST(17),
+ENODEV(19), ENOTDIR(20), EISDIR(21), EINVAL(22), ENOSPC(28), EROFS(30),
+ENAMETOOLONG(36). Kernel validates pointer ranges and path strings with
+str_ok before filesystem calls; invalid pointers yield -EFAULT.
 
-Record liveness and GC policy
------------------------------
-Each valid record has a 12-bit sequence on XS. Normally only the newest
-record for an (id) is live. The format also reserves op=DATA (chunks),
-op=DELETE (tombstones), and the full 511 B layout:
-- CREATE/UPDATE is the file/directory metadata record.
-- DATA chunks are keyed by (id, chunk index); newest sequence wins.
-- DELETE kills older records for an id; tombstones are not preserved.
-- GC is FS-driven. A full implementation computes the live set, erases dead
-  blocks together, and copies surviving records only when reclaiming a
-  larger erase group. No liveness callback into FS from FTL is used.
-Future GC must also enforce a sequence relocation window (512 record
-writes on XS) so a cold live record cannot survive 12-bit sequence wrap.
-
-Power-loss model
-----------------
-Writes are best effort. A record is written body-first, header half-words
-last; the final header half-word carries the CRC byte and op fields so a
-partially written header normally fails header CRC validation. There is
-no journal, atomic multi-record update, or guaranteed rollback; torn/
-partial records may be skipped best-effort and multi-record operations can
-leave a prefix applied after power loss.
-
-Media and profile boundaries
-----------------------------
-rv32fs uses only rv32ftl read/program/erase callbacks; it contains no board
-register access. The XS geometry is selected now. The geometry table also
-describes S/M/L/XL/XXL profiles; larger profiles require their EXT-header
-paths, chunk index widths, offset widths, markers, and runtime indexing to
-be enabled. A profile mismatch is not auto-detected on XS (no marker);
-S+ profiles reserve a VOLUME record for format/profile validation.
-
-Limits and known runtime limits
--------------------------------
-- Max file: 50 B currently (511 B XS design with chunks pending).
-- Max names: 7 chars; flat root + /dev; ID namespace 1..30, storage 16 records;
-  "."/".."/"dev" are rejected as persistent names.
-- Flat unlink/remove and rename/mv are implemented; no persistent
-  directories, mkdir or rmdir yet.
-- No GC compaction/sequence relocation yet; best-effort writes only.
-  Remove erases matching records immediately; kernel rejects removing an
-  ID that is open in any process fd slot (-EBUSY).
-- Open state: four 2-byte fds per process (2..5); O_APPEND supported.
-- CH32 firmware is 14060 B after the RV32EC compressed build (hard cap
-  15,360 B, 1300 B margin; 1 KiB storage reserve; 10 KiB soft gate 10240 B
-  still overrun by 3820 B). Linked SRAM is 512 B total: static 416 B
-  (uctx 320 + kctx 96) + 96 B istack; fs_work is 40 B inside kctx.
-- Open files with new names remain valid because rename keeps the ID;
-  remove checks open slots and returns -EBUSY before erasing records.
-
-Errors use the kernel errno enum (negative values):
-ENOENT, EEXIST, EBUSY, ENODEV, ENOTDIR, EINVAL, ENOSPC, ENAMETOOLONG,
-EIO, EFAULT.
-Invalid pointers and path buffers are validated by the kernel before calls.
-
-Persistence
------------
-On QEMU the media backend fills its NOLOAD storage region with 0xFF at boot;
-on CH32 the reserved flash pages are used directly. A formatted empty
-volume is all 0xFF. Files persist across close/reopen and across operations
-within a boot; CH32 hardware persistence depends on the flash media driver.
+Limits and current implementation status
+----------------------------------------
+- 64 B records = 8 B header + 56 B payload; 1 KiB internal media shared
+  /home+/etc (16 records); /sd0 separate media (QEMU 4 KiB/64 records,
+  CH32 1 KiB/16 records).
+- Max file 1024 B; max name 7 chars; max path argument 28 chars; max
+  dirents 7 per DATA chunk, bounded by available records; inode namespace
+  1..63 per media with roots 1/2 reserved; max mounts 8 (4 configured).
+- Multi-chunk files (up to 19 DATA chunks), persistent directories,
+  mkdir/rmdir, rename across dirs within a mount, remove, truncate,
+  lseek/append, stat/readdir, synthetic /dev and mount/umount all
+  implemented in v1.
+- No caches, no GC/compaction, no sequence-relocation/wear leveling beyond
+  round-robin record allocation, no CRC/checksum or body integrity check,
+  no bad-block remapping, no journaling/atomic multi-record operations, no
+  hard/symbolic links, permissions, ownership, or timestamps.
+- Remove/rename/rmdir erase old pages best-effort; crash/torn writes can
+  leave obsolete or partial records (newest seq wins; invalid pages are
+  erased/reused later). Old empty dirent slots remain as zeroed entries
+  until overwritten.
+- Current metrics: QEMU text 11956 B, CH32 text 12092 B (<=12288 gate),
+  linked SRAM 640 B (fs_media_cur 4 B + kctx 92 + ubss 408 + istack 136);
+  static stack estimates main 168/264 B, trap 92/136 B both targets.

@@ -26,83 +26,34 @@ union tool_mem
     uint8_t buf[TOOL_BYTES];
     struct
     {
-        const char *base;
         char name[NAME_LEN];
-        char full[CFG_PATH_LEN];
         struct sys_stat st;
         uint8_t index;
         uint8_t long_mode;
+        uint8_t path_arg;
     } ls;
-    struct
-    {
-        int i;
-        int j;
-        int argc;
-        int fd;
-        uint16_t bytes;
-        uint16_t lines;
-        uint16_t words;
-        uint8_t flags;
-        uint8_t inword;
-        char ch;
-    } wc;
-    struct
+    struct cat_state
     {
         int fd;
-        int number;
-        int start;
-        int stdin_mode;
-        int line;
-        int new_line;
+        uint16_t line;
+        uint8_t start;
+        uint8_t number;
+        uint8_t stdin_mode;
+        uint8_t new_line;
         char ch;
     } cat;
-    struct
-    {
-        const char *inpath;
-        const char *outpath;
-        const char *arg;
-        const char *v;
-        int argc;
-        uint16_t count;
-        uint8_t has_count;
-        uint8_t i;
-        char ch;
-    } dd;
     struct
     {
         int in_fd;
         int out_fd;
         int rc;
-        int copied;
-        int limit;
         char ch;
     } copy;
-    struct
-    {
-        const char *path;
-        struct sys_stat st;
-    } stat;
     struct
     {
         int index;
         int info;
     } ps;
-    struct
-    {
-        int i;
-        int start;
-        int newline;
-        char ch;
-    } echo;
-    struct
-    {
-        int fd;
-        int start;
-        int count;
-        uint16_t limit;
-        char mode;
-        char ch;
-    } head;
 };
 
 struct uctx
@@ -127,7 +78,7 @@ struct uctx
     uint8_t pipe_ring[2][PIPE_BYTES];
 };
 
-typedef char uctx_size_ok[(sizeof(struct uctx) == 320) ? 1 : -1];
+typedef char uctx_size_ok[(sizeof(struct uctx) == 408) ? 1 : -1];
 
 extern struct uctx uctx;
 

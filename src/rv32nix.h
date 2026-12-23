@@ -4,8 +4,6 @@
 #include "hal_core.h"
 #include "syscall.h"
 
-
-
 static inline void console_write(const char *s)
 {
     while (*s != '\0')
@@ -38,7 +36,6 @@ static inline void console_write_hex(uint32_t u)
 }
 
 size_t strlen(const char *s);
-int strcmp(const char *a, const char *b);
 int str_cat(char *dst, int pos, int len, const char *src);
 void panic(const char *msg);
 void trap_handler(void);

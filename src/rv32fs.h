@@ -2,7 +2,6 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "syscall.h"
-#include "rv32fs_geom.h"
 
 enum
 {
@@ -13,111 +12,147 @@ enum
 
 enum
 {
-    RV32FS_ROOT_INUM = 0,
-    RV32FS_DEV_DIR = 31,
-    RV32FS_DEV_BASE = 100,
+    RV32FS_MOUNT_ROOT = 0,
+    RV32FS_MOUNT_HOME = 1,
+    RV32FS_MOUNT_ETC = 2,
+    RV32FS_MOUNT_SD0 = 3,
+    RV32FS_MOUNT_DEV = CFG_MAX_MOUNTS,
+    RV32FS_MOUNT_SHIFT = 6,
+    RV32FS_MOUNT_LOCAL_MASK = 63
+};
+
+enum
+{
+    RV32FS_ROOT_NODE = 0,
+    RV32FS_DEV_DIR = 1,
+    RV32FS_DEV_BASE = 2,
+    RV32FS_ROOT_INUM = 1,
+    RV32FS_ETC_ROOT_INUM = 2,
+    RV32FS_FIRST_INUM = 3,
+    RV32FS_MAX_INODE = 63,
     RV32FS_DEV_COUNT = 16,
-    RV32FS_OPEN_BYTES = 2,
-    RV32FS_OPEN_APPEND = 0x1000,
-    RV32FS_OPEN_DEVICE = 0x2000,
-    RV32FS_OPEN_TTY = 0x4000,
-    RV32FS_OPEN_VALID = 0x8000,
-    RV32FS_OPEN_ID_MASK = 0x1F,
-    RV32FS_OPEN_OFFSET_MAX = 127,
-    RV32FS_DEV_TTYS0 = 116,
-    RV32FS_DEV_TTYS1 = 117
+    RV32FS_DEV_NAMES = 21,
+    RV32FS_DEV_TTYS0 = RV32FS_DEV_BASE + RV32FS_DEV_COUNT,
+    RV32FS_DEV_TTYS1 = RV32FS_DEV_TTYS0 + 1,
+    RV32FS_DEV_LAST = RV32FS_DEV_BASE + RV32FS_DEV_NAMES - 1
+};
+
+enum
+{
+    RV32FS_INODE_FILE = 1,
+    RV32FS_INODE_DIR = 2,
+    RV32FS_MAX_FILE_BYTES = 1024,
+    RV32FS_HDR_BYTES = 8,
+    RV32FS_RECORD_BYTES = 64,
+    RV32FS_PAYLOAD_BYTES = 56,
+    RV32FS_DIR_SLOTS = 7,
+    RV32FS_DIRENT_BYTES = 8
+};
+
+enum
+{
+    RV32FS_OPEN_BYTES = 3,
+    RV32FS_OPEN_APPEND = 0x08,
+    RV32FS_OPEN_DEVICE = 0x10,
+    RV32FS_OPEN_TTY = 0x20,
+    RV32FS_OPEN_ID_HI = 0x40,
+    RV32FS_OPEN_VALID = 0x80,
+    RV32FS_OPEN_OFFSET_MAX = 1024
+};
+
+struct fs_inode
+{
+    uint16_t size;
+    uint8_t type;
+    uint8_t parent;
+    uint8_t blocks;
+    uint8_t spare;
+};
+
+struct fs_dirent
+{
+    char name[7];
+    uint8_t meta;
 };
 
 struct rv32fs_work
 {
-    const char *name;
-    const char *patch;
-    uint32_t tag;
-    uint32_t id_mask;
-    uint16_t seq;
-    uint16_t found_seq;
-    uint16_t hw;
-    uint16_t hw2;
-    uint16_t src_block;
-    uint16_t dst_block;
-    uint8_t patch_off;
-    uint8_t patch_len;
-    uint16_t i;
+    uint32_t seq;
+    uint16_t phys;
+    uint8_t len;
+    uint8_t kind;
     uint8_t id;
-    uint8_t inline_len;
-    uint8_t old_inline_len;
-    uint8_t nlen;
-    uint8_t crc;
-    uint8_t b0;
-    uint8_t b1;
-    uint8_t status;
+    uint8_t idx;
+    uint8_t mount;
+    union
+    {
+        struct fs_inode inode;
+        struct fs_dirent entry;
+    } u;
 };
 
-
+int rv32fs_node_mount(int node);
+int rv32fs_node_local(int node);
+int rv32fs_make_node(int mount, int local);
+int rv32fs_is_dev(int node);
+int rv32fs_dev_pin(int node);
 int rv32fs_init(void);
-int rv32fs_is_dev(int id);
-int rv32fs_dev_pin(int id);
-void rv32fs_dev_name(int id, char *buf, int buf_len);
-void rv32fs_dir_name(int inum, char *buf, int buf_len);
-int rv32fs_find(int cwd_inum, const char *path, int type);
-int rv32fs_create(int cwd_inum, const char *name);
-int rv32fs_write_at(int id, int pos, const char *buf, int len);
-int rv32fs_read(int id, int pos, char *buf, int len);
-int rv32fs_readdir(int dir_inum, int index, char *name, int name_len, int *is_dir);
-int rv32fs_size(int id);
-int rv32fs_lseek(int id, uint16_t offset);
-int rv32fs_remove(int id);
-int rv32fs_rename(int id, const char *name);
-int rv32fs_rename_path(int cwd_inum, int id, const char *newpath);
-int rv32fs_stat_path(int cwd_inum, const char *path, struct sys_stat *st);
-int rv32fs_truncate(int id);
-
-static __attribute__((always_inline)) inline uint16_t rv32fs_open_word(const uint8_t *open)
-{
-    return (uint16_t)open[0] | (uint16_t)((uint16_t)open[1] << 8);
-}
-
-static __attribute__((always_inline)) inline void rv32fs_open_set_word(uint8_t *open, uint16_t value)
-{
-    open[0] = (uint8_t)(value & 0xFFu);
-    open[1] = (uint8_t)((value >> 8) & 0xFFu);
-}
+int rv32fs_mount(const char *path);
+int rv32fs_umount(const char *path);
+int rv32fs_find(int cwd_node, const char *path, int type);
+int rv32fs_create(int cwd_node, const char *path);
+int rv32fs_mkdir(int cwd_node, const char *path);
+int rv32fs_rmdir(int cwd_node, const char *path);
+int rv32fs_write_at(int node, int pos, const char *buf, int len);
+int rv32fs_read(int node, int pos, char *buf, int len);
+int rv32fs_readdir(int dir_node, int index, char *name, int name_len,
+                   struct sys_stat *st);
+int rv32fs_size(int node);
+int rv32fs_remove(int node);
+int rv32fs_rename_path(int cwd_node, int node, const char *newpath);
+int rv32fs_stat_path(int cwd_node, const char *path, struct sys_stat *st);
+int rv32fs_truncate(int node);
+int rv32fs_getcwd(int cwd_node, char *buf, int len);
 
 static __attribute__((always_inline)) inline void rv32fs_open_clear(uint8_t *open)
 {
-    rv32fs_open_set_word(open, 0);
+    open[0] = 0;
+    open[1] = 0;
+    open[2] = 0;
 }
 
-static __attribute__((always_inline)) inline void rv32fs_open_set(uint8_t *open, uint8_t id, uint16_t flags)
+static __attribute__((always_inline)) inline void rv32fs_open_set(uint8_t *open, uint16_t id, uint8_t flags)
 {
-    uint16_t value = (uint16_t)(((uint16_t)id & 0x1Fu) |
-                                (flags & 0xF000u));
-    rv32fs_open_set_word(open, value);
+    open[0] = 0;
+    open[1] = (uint8_t)(id & 0xFFu);
+    open[2] = (uint8_t)((flags & 0xB8u) |
+                        ((id >> 8) != 0 ? RV32FS_OPEN_ID_HI : 0));
 }
 
 static __attribute__((always_inline)) inline int rv32fs_open_valid(const uint8_t *open)
 {
-    return (rv32fs_open_word(open) & RV32FS_OPEN_VALID) != 0;
+    return (open[2] & RV32FS_OPEN_VALID) != 0;
 }
 
-static __attribute__((always_inline)) inline uint8_t rv32fs_open_id(const uint8_t *open)
+static __attribute__((always_inline)) inline uint16_t rv32fs_open_id(const uint8_t *open)
 {
-    return (uint8_t)(rv32fs_open_word(open) & RV32FS_OPEN_ID_MASK);
+    return (uint16_t)((uint16_t)open[1] |
+                      ((open[2] & RV32FS_OPEN_ID_HI) != 0 ? 0x100u : 0u));
 }
 
-static __attribute__((always_inline)) inline uint16_t rv32fs_open_flags(const uint8_t *open)
+static __attribute__((always_inline)) inline uint8_t rv32fs_open_flags(const uint8_t *open)
 {
-    return (uint16_t)(rv32fs_open_word(open) & 0xF000u);
+    return (uint8_t)(open[2] & 0x38u);
 }
 
-static __attribute__((always_inline)) inline uint8_t rv32fs_open_offset(const uint8_t *open)
+static __attribute__((always_inline)) inline uint16_t rv32fs_open_offset(const uint8_t *open)
 {
-    return (uint8_t)((rv32fs_open_word(open) >> 5) & 0x7Fu);
+    return (uint16_t)((uint16_t)open[0] |
+                      ((uint16_t)(open[2] & 0x07u) << 8));
 }
 
 static __attribute__((always_inline)) inline void rv32fs_open_set_offset(uint8_t *open, uint16_t offset)
 {
-    uint16_t value = (uint16_t)(rv32fs_open_word(open) & 0xF01Fu);
-    value = (uint16_t)(value | (uint16_t)(offset << 5));
-    rv32fs_open_set_word(open, value);
+    open[0] = (uint8_t)(offset & 0xFFu);
+    open[2] = (uint8_t)((open[2] & 0xF8u) | ((offset >> 8) & 0x07u));
 }

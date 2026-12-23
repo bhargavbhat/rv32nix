@@ -132,34 +132,42 @@ const struct hal_ops hal_ops =
 };
 
 extern char _storage_start;
+extern char _sd_start;
 
-static uint8_t *qemu_storage_bytes(void)
+static uint8_t *qemu_media_bytes(const void *context)
 {
-    return (uint8_t *)(uintptr_t)&_storage_start;
+    return (uint8_t *)(uintptr_t)context;
 }
 
-static int qemu_storage_init(const void *context)
+static int qemu_media_init(const void *context, uint32_t size)
 {
     uint32_t i;
-    uint8_t *p = qemu_storage_bytes();
-    (void)context;
-    for (i = 0; i < 1024u; i++)
+    uint8_t *p = qemu_media_bytes(context);
+    for (i = 0; i < size; i++)
         p[i] = 0xFFu;
     return RV32FTL_OK;
 }
 
+static int qemu_storage_init(const void *context)
+{
+    return qemu_media_init(context, 1024u);
+}
+
+static int qemu_sd_init(const void *context)
+{
+    return qemu_media_init(context, 4096u);
+}
+
 static int qemu_storage_read16(const void *context, uint32_t offset, uint16_t *value)
 {
-    uint8_t *p = qemu_storage_bytes();
-    (void)context;
+    uint8_t *p = qemu_media_bytes(context);
     *value = (uint16_t)p[offset] | ((uint16_t)p[offset + 1u] << 8);
     return RV32FTL_OK;
 }
 
 static int qemu_storage_program16(const void *context, uint32_t offset, uint16_t value)
 {
-    uint8_t *p = qemu_storage_bytes();
-    (void)context;
+    uint8_t *p = qemu_media_bytes(context);
     p[offset] = (uint8_t)(value & 0xFFu);
     p[offset + 1u] = (uint8_t)((value >> 8) & 0xFFu);
     return RV32FTL_OK;
@@ -168,9 +176,8 @@ static int qemu_storage_program16(const void *context, uint32_t offset, uint16_t
 static int qemu_storage_erase(const void *context, uint32_t erase_index)
 {
     uint32_t i;
-    uint8_t *p = qemu_storage_bytes();
+    uint8_t *p = qemu_media_bytes(context);
     uint32_t offset = erase_index << 6;
-    (void)context;
     for (i = 0; i < 64u; i++)
         p[offset + i] = 0xFFu;
     return RV32FTL_OK;
@@ -180,19 +187,26 @@ const struct rv32ftl_media rv32fs_media =
 {
     .volume_bytes = 1024u,
     .record_size = 64u,
-    .erase_size = 64u,
     .program_unit = 2u,
     .record_shift = 6u,
-    .erase_shift = 6u,
     .erased_byte = 0xFFu,
-    .flags = 0u,
-    .context = 0,
+    .context = &_storage_start,
     .init = qemu_storage_init,
     .read16 = qemu_storage_read16,
     .program16 = qemu_storage_program16,
     .erase_block = qemu_storage_erase,
-    .sync = 0,
-    .is_bad = 0,
-    .mark_bad = 0,
-    .ecc_status = 0
+};
+
+const struct rv32ftl_media rv32sd_media =
+{
+    .volume_bytes = 4096u,
+    .record_size = 64u,
+    .program_unit = 2u,
+    .record_shift = 6u,
+    .erased_byte = 0xFFu,
+    .context = &_sd_start,
+    .init = qemu_sd_init,
+    .read16 = qemu_storage_read16,
+    .program16 = qemu_storage_program16,
+    .erase_block = qemu_storage_erase,
 };

@@ -14,8 +14,10 @@ enum
     EEXIST = 17,
     ENODEV = 19,
     ENOTDIR = 20,
+    EISDIR = 21,
     EINVAL = 22,
     ENOSPC = 28,
+    EROFS = 30,
     ENAMETOOLONG = 36
 };
 
@@ -67,9 +69,13 @@ struct sys_stat
 int sys_stat(const char *path, struct sys_stat *st);
 int sys_ps_info(int index);
 
-int sys_readdir(const char *path, int index, char *name, int name_len, int *is_dir);
+int sys_readdir(const char *path, int index, char *name, int name_len, struct sys_stat *st);
 int sys_chdir(const char *path);
 int sys_getcwd(char *buf, int len);
+int sys_mount(const char *path);
+int sys_umount(const char *path);
+int sys_mkdir(const char *path);
+int sys_rmdir(const char *path);
 int sys_spawn(void (*entry)(void));
 int sys_kill(int pid, int sig);
 int sys_wait(int pid);

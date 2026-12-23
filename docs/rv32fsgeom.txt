@@ -1,143 +1,123 @@
-rv32fs GEOMETRY AND HEADER FORMAT
+rv32fs RECORD AND VOLUME GEOMETRY
 =================================
 
 Overview
 --------
-rv32fs_geom.h defines the on-record header codec and the T-shirt profile
-geometry table (XS..XXL). The header is a contiguous little-endian bitstream
-so the 4 B base header can be extended by 4 B without moving existing fields.
+This file summarizes the on-media layout and arithmetic used by the
+current rv32fs implementation (src/rv32fs.h/.c). The old rv32fs_geom.h
+header and XS..XXL profile table were removed; v1 uses one fixed record
+geometry shared by internal and SD media:
 
-Files
------
-  src/rv32fs_geom.h   op/flag constants, geometry struct, inline codec
-  src/rv32fs.c        const geometry table (XS..XXL)
+  64 B record = 8 B header + 56 B payload
+  media volume = power-of-two count of 64 B records/erase blocks
 
-Base header (EXT=0): 4 bytes
-----------------------------
-Offsets are byte offsets from the record start:
-  byte 0       seq[7:0]
-  byte 1       bits0..3 seq[11:8]
-               bits4..7 id[3:0]
-  byte 2       bit0 id[4]
-               bits1..2 op[1:0]
-               bits3..5 flags[2:0]
-               bit6 flags bit3 (op_hi in extended)
-               bit7 flags bit4 = EXT
-  byte 3       CRC-8 over bytes 0..2 (header tag)
+Per-record header (little-endian half-words)
+--------------------------------------------
+  offset 0  half-word 0:
+              byte 0 = 0xA5 commit marker (FS_COMMIT, written last)
+              byte 1 = bits 0..5 id (0..63), bits 6..7 kind
+  offset 2  half-word 1: index (idx) in low byte; high byte 0
+  offset 4  half-word 2: 16-bit sequence number (per media)
+  offset 6  half-word 3: reserved/unprogrammed (0xFFFF erased)
+  offset 8  56 B payload
 
-Encoders/decoders:
-  rv32fs_hdr_tag_pack_lo(seq,id,op,flags)
-  rv32fs_hdr_tag_pack_byte2(seq,id,op,flags)
-  rv32fs_hdr_tag(hw0, byte2)
-  rv32fs_hdr_tag_hw0(tag), rv32fs_hdr_tag_byte2(tag)
-  rv32fs_hdr_seq12(tag), rv32fs_hdr_id5(tag)
-  rv32fs_hdr_op_base(tag), rv32fs_hdr_flags(tag)
-  rv32fs_hdr_ext(tag), rv32fs_hdr_op(tag)
-  rv32fs_hdr_chunk_xs(tag)
+Kinds:
+  1 SUPER   volume marker record (id 0, idx 0, payload starts "VFS1")
+  2 INODE   inode metadata record (id = inode 1..63, idx 0, payload 6 B)
+  3 DATA    data chunk or directory-entry chunk (id = inode, idx = chunk)
+  0 invalid (also erased 0xFF first byte fails commit check)
 
-Operations (base):
-  0 DATA          chunk data record; flags[2:0] = chunk index on XS
-  1 CREATE/UPDATE file/directory metadata record; flags = 0
-  2 DELETE        tombstone; flags = 0
-  3 INVALID       erased/unknown; rejected before CRC
+Lookup key = (kind << 14) | (id << 8) | idx (16-bit).
+A record is valid if header word 0 low byte == 0xA5 and kind != 0.
+fs_scan walks every 64 B slot in the active media, selects valid records
+with matching key and maximum 16-bit seq (strict '>' keeps earlier slot on
+ties). Sequence values increment per emitted record per media and wrap
+modulo 65536; no relocation/GC exists in v1.
 
-flags bit4 = EXT. Base records require EXT=0; an erased header byte2 is
-0xFF, so op=3/INVALID and EXT=1 are rejected immediately.
+Payload layouts
+---------------
+SUPER:
+  payload[0..3] = 'V','F','S','1'; remaining payload bytes 0.
+  Startup only checks that at least one valid SUPER record exists when
+  media is non-empty; payload contents are not validated.
 
-Extended header (EXT=1): 8 bytes
---------------------------------
-  bytes 0..2   base low fields as above (flags bit4 must be 1)
-  bytes 3..5   seq_hi[11:0], id_hi[10:0], reserved bit
-               byte3 = seq_hi[7:0]
-               byte4 = seq_hi[11:8] | id_hi[3:0]<<4
-               byte5 = id_hi[10:4] | reserved0<<7
-  bytes 6..7   CRC-16 little-endian over bytes 0..5 (reserved profile)
+INODE (6 bytes at payload offset 0):
+  +0 uint16 size    file length 0..1024 (0 for directories)
+  +2 uint8 type     1 FILE, 2 DIR
+  +3 uint8 parent   parent dir inode local id (mount root parent = self)
+  +4 uint8 blocks   reserved; stays 0 in current build
+  +5 uint8 spare    0
+  Remaining payload bytes are 0 on creation and preserved on rewrite.
 
-Extended combined fields:
-  seq  = seq_low | (seq_hi << 12)      24 bits
-  id   = id_low  | (id_hi  << 5)       16 bits
-  op   = op_low  | (flags bit3 << 2)   3 bits
-        0 DATA, 1 CREATE, 2 DELETE, 3 VOLUME, 4..6 reserved, 7 INVALID
-  EXT flag must stay 1; flags[2:0] future/reserved
+DATA for a file:
+  payload[0..55] = file bytes at circular file offset idx*56.
+  Max file 1024 B => up to 19 chunks (indices 0..18); chunks are written
+  only as needed by write_at. Missing chunks read as zero bytes. Partial
+  chunk writes merge patched bytes with the previous chunk page (or zero
+  for a new chunk) when emitting the new record.
 
-The header accessors in rv32fs_geom.h expose both base and extended forms
-using 24/32-bit values; no packed C structs or bitfield structs are used.
+DATA for a directory:
+  payload = 7 entries x 8 B:
+    +0 char name[7]  NUL-padded component name (max 7 chars)
+    +7 uint8 meta    bits0..5 inode id (1..63), bit6 (0x40) DIR flag;
+                     meta == 0 means empty/deleted entry slot
+  Directory chunks are scanned in index order; insertion uses the first
+  slot with meta==0 across chunks (creating a new DATA record when the
+  next chunk index does not exist). Deletion zeroes the 8 B slot in place
+  via a new record for that chunk. Directory size stays 0; emptiness is
+  detected by scanning for any meta != 0.
 
-CRC-8
------
-rv32fs_crc8_update(crc, byte):
-  polynomial 0x07, initial value 0x00, MSB-first bit loop, no table.
-  Current XS firmware computes/validates CRC over the three non-CRC header
-  tag bytes only as a code-size tradeoff (version 1.1 of the format design
-  can extend coverage to the body when budget allows). Body content remains
-  structurally checked/best-effort; padded bytes are deterministic 0xFF/0
-  as described below.
-
-Record/body geometry fields
+Chunk arithmetic and limits
 ---------------------------
-struct rv32fs_geometry fields:
-  profile, record_size, header_size, body_size,
-  name_field, name_chars,
-  chunk_index_bytes, inline_len_bytes, parent_bytes,
-  offset_bits, chunk_max, depth_max,
-  ext, has_marker, max_file_size,
-  inline_bytes, chunk_data_bytes
+  RECORD_BYTES     64  (2^6)
+  HDR_BYTES         8
+  PAYLOAD_BYTES    56
+  DIR_SLOTS         7  (7 * 8 = 56)
+  DIRENT_BYTES      8
+  MAX_FILE_BYTES 1024  (19 chunks max; last chunk needs only 16 B)
+  MAX_INODE        63  (ids 1..63; roots 1/2 reserved on internal media;
+                        allocator scans 3..63 for an unused INODE record)
+  MAX_NAME chars    7  (8-byte field including NUL)
+  PATH_LEN         28  (str_ok syscall string bound)
+  CFG_MAX_MOUNTS    8  (fixed table: root, home, etc, sd0 configured)
 
-Profile table (examples from current implementation)
-----------------------------------------------------
-XS (CH32):
-  record 64, header 4, body 60, name 8/7 chars, chunk index in flags,
-  inline length 1 B, parent 1 B, offset 9, ext 0, no marker,
-  max file 511, inline 50, chunk data 59
+Media volumes (records = volume_bytes >> 6; cursor mask = records-1)
+-------------------------------------------------------------------
+  Internal rv32fs_media: 1024 B = 16 records; shared by /home (root inode
+    1) and /etc (root inode 2); both roots are distinct inode ids in the
+    same record log.
+  QEMU rv32sd_media:     4096 B = 64 records; /sd0 root inode 1.
+  CH32 rv32sd_media:     1024 B = 16 records; /sd0 root inode 1.
 
-S:
-  record 128, header 8, body 120, name 16/15 chars, chunk index 2 B,
-  inline length 1 B, parent 2 B, offset 16, ext 1, marker,
-  max file 65535, inline 100, chunk data 117
+Writing, commit and erase ordering
+----------------------------------
+fs_emit(oldpage, patch, src):
+  1. Scan from kctx.fs_cursor[which] across all records round-robin.
+     Occupied slot: low byte of header word 0 == 0xA5. Non-empty invalid
+     slot (word != 0xFFFF): erase its 64 B page before programming; blank
+     0xFFFF slot needs no erase. If all slots occupied: -ENOSPC.
+  2. Increment per-media 16-bit sequence.
+  3. Program payload (28 half-words, merging patch bytes from src and
+     unpatched bytes read from oldpage when oldpage exists), then header
+     +2 idx and +4 seq, then header word 0 (0xA5 commit + kind/id) last.
+     Header bytes 6..7 are left unprogrammed (0xFFFF on erased media).
+  4. Erase oldpage (if any) after the new committed record exists; erase
+     failure is ignored (best effort).
+fs_erase_objects(kind,id) scans all records and erases matching valid
+records (used by truncate/remove/rmdir/free). Record deletion/updates do
+not compact; obsolete pages are reclaimed only when the round-robin
+allocator reuses them. There is no CRC, journal, cache, or GC.
 
-M:
-  record 256, header 8, body 248, name 32/31, chunk index 3 B,
-  inline 1 B, parent 2 B, offset 24, ext 1, marker,
-  inline 212, chunk data 244
-
-L:
-  record 512, header 8, body 504, name 64/63, chunk index 3 B,
-  inline 2 B, parent 2 B, offset 32, ext 1, marker,
-  inline 435, chunk data 500
-
-XL:
-  record 1024, header 8, body 1016, name 128/127, chunk index 3 B,
-  inline 2 B, parent 2 B, offset 32, ext 1, marker,
-  inline 883, chunk data 1012
-
-XXL:
-  record 2048, header 8, body 2040, name 256/255, chunk index 3 B,
-  inline 2 B, parent 2 B, offset 32, ext 1, marker,
-  inline 1779, chunk data 2036
-
-Derived body rules
-------------------
-DATA:
-  body[0] = valid_len (0..chunk_data_bytes-1)
-  body[1..] = data
-  remaining body = 0xFF padding, covered by CRC
-
-CREATE/UPDATE (XS layout):
-  body[0] = parent id (bits0..4) | dir bit (bit5) | reserved bits6..7
-  body[1] = inline_len (0..inline_bytes)
-  body[2..9] = 8-byte NUL-padded name (max 7 chars)
-  body[10..59] = inline data, remaining padding 0xFF
-
-For extended profiles parent is 2 bytes, dir/flags 1 byte, inline length
-1 or 2 bytes, then fixed name field and inline data; exact layout follows
-the geometry fields.
+Open-state geometry (kernel RAM, not on media)
+----------------------------------------------
+3 B per open slot: byte0 offset[7:0], byte1 id[7:0], byte2:
+  bits0..2 offset[10:8] (0..1024), bit3 APPEND, bit4 DEVICE, bit5 TTY,
+  bit6 ID_HI, bit7 VALID. 2 processes x 4 slots x 3 B = 24 B in kctx.
 
 Current implementation note
 ---------------------------
-The geometry table includes all profile descriptors, but the current
-firmware implements the XS inline-record milestone only: flat root files
-up to 50 B, /dev synthetic, header-only CRC-8 validation, no chunks, no
-persistent directories, no markers/EXT runtime and no GC relocation.
-Extended header accessors and S/M/L/XL/XXL descriptors are present for
-future profile work; the on-media design limits in this document describe
-the full profile format and remain the target as code budget is recovered.
+All features above are active in v1 (multi-chunk 1024 B files, persistent
+directories, mounts, rename/remove/rmdir, truncated writes). Larger
+volumes need only a valid media descriptor with power-of-two record count
+and 64 B-sized records; larger records, compressed headers, sequence
+relocation/wear leveling and GC are deferred.

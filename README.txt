@@ -1,27 +1,32 @@
 rv32nix is a v6 UNIX-like OS for RISC-V 32-bit MMU-less microcontrollers which:
 
-- targets RISC-V 32-bit cores with RV32E and Zicsr capabilities
+- targets RISC-V 32-bit cores with RV32E, compressed instructions and Zicsr
 - is currently tested with QEMU (qemu-system-riscv32) using the GCC toolchain
 - aims to run on real hardware such as the WCH CH32V003
 
 Project goals are:
 - a minimal kernel with busybox-style userland, separated cleanly by a syscall layer
-- a small persistent XS flash-log filesystem
+- a small persistent V6-inspired flash record-log filesystem
 - portability to other similar ISAs like ARM and MIPS
 
 Current State:
-- applets supported: ls, pwd, cd, echo, cat, cp, wc, head, tail, stat,
-  ps, kill, rm, mv/rename, touch, clear, od/hexdump, dd, grep and exit
-- generic '<', '>', '>>' redirection, sequential '|' pipelines and ';'
-  command sequencing are supported; diagnostics use a small shared table;
-  background jobs/fork/exec are deferred
-- current sizing: QEMU flash 13952 B / CH32 flash 14060 B (1 KiB storage
-  reserve), static SRAM 416 B, linked RAM 512 B (112 B shell + 64 B bg +
-  96 B istack); 2 process slots, fds 2..5, 32 B alternating pipeline rings
-- persistent XS flash-log filesystem (flat root + synthetic /dev, 50 B
-  inline files, 7-char names, flat rm and mv/rename); directories,
-  chunked 511 B files and GC are deferred
-- console exposed as /dev/ttyS0 with stdin/stdout/stderr aliases
+- commands supported: echo, cd, pwd, ls, cat, cp, rm, mv/rename, mkdir,
+  rmdir, mount, umount, ps and kill; removed commands are no longer linked
+- shell supports '<', '>' redirection and sequential '|' pipelines using
+  alternating 16 B rings; '>>' and ';' are literal words, not operators;
+  diagnostics use raw console stdout
+- current sizing: QEMU text 11956 B, CH32 text 12092 B (both <=12288 B
+  12 KiB flash gate; CH32 has 1 KiB internal + 1 KiB SD storage reserved
+  below its 14 KiB linker flash region); linked SRAM 640 B (408 B U
+  region including 264 B shell stack, 96 B .bss including 92 B kctx, 136 B
+  interrupt stack; main stack estimate 168/264 B, trap 92/136 B)
+- persistent flash record filesystem: 64 B records (8 B header + 56 B
+  payload), 1 KiB internal media shared by /home and /etc, separate /sd0
+  media (QEMU 4 KiB, CH32 1 KiB), 1024 B max files, 7-char names, 28-char
+  paths, persistent directories with mkdir/rmdir/rename, mount/umount,
+  synthetic read-only / and /dev; no GC/compaction yet
+- console exposed as /dev/ttyS0 with stdin/stdout/stderr aliases; /dev
+  also exposes 16 GPIO pins as /dev/gpio0..gpio15
 - GPIO pins for CH32V003 are mapped, but not yet tested on the real board
 
 The docs/ directory contains detailed documentation for each submodule and instructions for building and testing with QEMU.

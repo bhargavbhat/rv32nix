@@ -4,9 +4,9 @@ MEMORY
 {
     rom (rx) : ORIGIN = 0x80000000, LENGTH = 64K
     storage (rw) : ORIGIN = 0x80010000, LENGTH = 1024
-    proc_ram (rwx) : ORIGIN = 0x80004000, LENGTH = 320
-    free_ram (rwx) : ORIGIN = 0x80004180, LENGTH = 1280
-    kernel_ram (rwx) : ORIGIN = 0x80004680, LENGTH = 192
+    sdstore (rw) : ORIGIN = 0x80010400, LENGTH = 4096
+    proc_ram (rwx) : ORIGIN = 0x80008000, LENGTH = 408
+    kernel_ram (rwx) : ORIGIN = 0x80008680, LENGTH = 256
 }
 
 SECTIONS
@@ -26,6 +26,12 @@ SECTIONS
         _storage_end = .;
     } >storage
 
+    .sdstore (NOLOAD) : {
+        _sd_start = .;
+        . = . + 4096;
+        _sd_end = .;
+    } >sdstore
+
     .ubss (NOLOAD) : {
         . = ALIGN(4);
         _proc_start = .;
@@ -35,13 +41,13 @@ SECTIONS
         . = ALIGN(4);
         _proc_bss_end = .;
         _proc_end = .;
-        _stack_top = _stack_bottom + 112;
+        _stack_top = _stack_bottom + 264;
     } >proc_ram
 
     .istack (NOLOAD) : {
         . = ALIGN(4);
         _istack_bottom = .;
-        . = . + 96;
+        . = . + 136;
         _istack_top = .;
     } >kernel_ram
 
@@ -67,6 +73,7 @@ SECTIONS
 
     _kernel_start = ORIGIN(kernel_ram);
     _gp = ORIGIN(proc_ram) + 0x400;
+    __global_pointer$ = _gp;
     _kernel_end = _bss_end;
     _end = _bss_end;
 }
@@ -74,7 +81,9 @@ SECTIONS
 ASSERT(_start == 0x80000000, "_start must be at DRAM base 0x80000000")
 ASSERT(_storage_start == 0x80010000, "storage base")
 ASSERT(_storage_end == 0x80010400, "storage end")
-ASSERT(_kernel_end - _kernel_start <= 192, "kernel_ram overflow")
-ASSERT(_proc_end - _proc_start <= 320, "proc_ram overflow")
+ASSERT(_sd_start == 0x80010400, "sd base")
+ASSERT(_sd_end == 0x80011400, "sd end")
+ASSERT(_kernel_end - _kernel_start <= 256, "kernel_ram overflow")
+ASSERT(_proc_end - _proc_start <= 408, "proc_ram overflow")
 ASSERT(_stack_bottom == ORIGIN(proc_ram), "stack region base")
 ASSERT(_bss_start == _istack_top, "kctx placement")

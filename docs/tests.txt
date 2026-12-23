@@ -4,109 +4,159 @@ TEST SUITE AND VALIDATION
 Overview
 --------
 test/test_rv32nix.py launches qemu-system-riscv32 (virt machine, RV32EC +
-Zicsr with C, no A/M/F/D/V, NS16550 UART on unix socket /tmp/rv32nixtest, TCP
-gdbstub on ephemeral localhost port), drives the shell, inspects memory via
-gdb, and reports pass/fail per check.
-test/qemu_gdb.py provides GdbClient, GpioProbe, find_symbol/find_symbol_info
-(riscv64-unknown-elf-nm lookups), and gdbstub packet helpers.
+Zicsr with C, no A/M/F/D/V, NS16550A UART on a unix socket and a TCP
+gdbstub on an ephemeral localhost port), drives the shell, inspects memory
+and registers through gdb, and reports PASS/FAIL per check. It also builds
+a temporary CH32V003 ELF with the same driver and checks both targets'
+sizes, layout and static stack estimates.
 
 Files
 -----
-test/test_rv32nix.py   main test runner (150 checks, exits 0 only if all pass)
-test/qemu_gdb.py       gdbstub client, nibble-packed GpioProbe, ELF helpers
-test/__pycache__/      ignored Python cache
+test/test_rv32nix.py   main test runner (306 checks, exits 0 only if all pass)
+test/qemu_gdb.py       GdbClient, GpioProbe, find_symbol/find_symbol_info
+test/__pycache__/      local Python cache (not staged)
 
 Running
 -------
   make test
-  make qemu-gdb             interactive QEMU + gdbstub helper (if present)
   python3 test/test_rv32nix.py
 
-Coverage (150 checks)
+Coverage (306 checks)
 ---------------------
- 1-5. Boot/banner/structure:
-  banner version + dynamic applet list (all 22 names in order incl.
-  rm/mv/rename/touch/clear/od/hexdump/dd/grep/exit), prompt, kctx 96 B /
-  uctx 320 B, U/K exact boundaries (U 320, K 192, stacks 112/96), process
-  slots initialized (2 slots: pid0 RUNNING, pid1 UNUSED).
- 6-12. Filesystem/dev basics:
-  ls root, pwd /, ls /dev gpio0/gpio9/gpio15, cd dev, pwd /dev/, ls dev
-  gpio nodes, ls /dev ttyS0/ttyS1/stdin/stdout/stderr aliases.
- 13-34. GPIO/QEMU storage/GDB probes:
-  GpioProbe reset state; echo/cat gpio2 high/low registers; gpio15
-  isolation; relative/absolute forms; gpio13/2 register checks; gpio7
-  external input high/low via gdb writes; input cleanup registers.
- 35-44. Echo/file/tty/pipeline basics:
-  echo plain, echo redirect creates file (CRLF), cat file, cat < file,
-  ls shows note, overwrite, cat overwritten, echo to /dev/ttyS0 console,
-  ttyS1 not available, pipeline echo | cat.
- 45-74. Tool checks:
-  cp copy/missing/usage; cat copy; wc counts/flags/pipeline; stat size/dir/
-  missing/usage; echo -n no newline + redirect size; ls -l root/dev; cat -n
-  file/pipeline; head file/pipeline/missing/usage; tail file/pipeline/missing;
-  ps listings (2 slots) and pipeline; kill usage/bad pid/SIGCHLD delivery.
- 75-100. Flat rm/mv/rename/orphans:
-  echo/create a, mv a b, content preserved, old gone; rename alias b c;
-  destination conflict rejected + source preserved; mv missing/usage; mv
-  absolute destination; rm deletes; missing; usage; device rejection; gdb
-  writes 2-byte open state for id5 -> rm busy, clears -> succeeds; absolute
-  mv/rm; removed file not found.
- 101-131. Generic redirection/pipeline and new tools:
-  echo > t1, echo >> t1 append, cat/size checks; cat < t1 > t2; ls > t3 and
-  read back; three-stage pipeline `cat t1 | tail -n1 | cat` (alternating
-  32 B rings); redirection overrides pipe input (`echo hi | cat < t2`);
-  semicolon sequencing; touch create/stat/preserve; clear escape sequence;
-  od/hexdump and od pipeline; dd if/of/count, output size/hex, missing/usage;
-  grep file/pipeline/missing/usage; multi-operand rm and verification.
- 132-142. Shell errors:
-  cd /dev, cd /, cd missing, ls missing, cat missing, cat < missing,
-  cat usage, cat < usage, echo > usage, unknown command, empty line prompt.
- 143-146. Signals/timer:
-  timer IRQ flag fires; shell runs while TERM blocked; blocked TERM deferred
-  pending/state via gdb; TERM kills shell ZOMBIE status 132.
- 147-150. Toolchain/metrics gates:
-  RV32EC compressed code enabled (Tag_RISCV_arch c2p0 + compressed
-  instruction count >100 from objdump); CH32 flash within 15360 B region;
-  QEMU main/trap stack estimates within 112/96 B; CH32 main/trap stack
-  estimates within 112/96 B.
+Boot, memory layout and process state:
+  - boot prints only the prompt root@rv32nix:/# (no banner).
+  - struct kctx == 92 B, struct uctx == 408 B, and exact linker/symbol
+    boundaries: U 0x80008000..0x80008198, shell stack top +264,
+    K _istack 136 B + fs_media_cur 4 B + kctx 92 B = 232 B, .bss 96 B.
+  - process slots: pid0 RUNNING (state 2), pid1 UNUSED (state 0).
 
-Signal test details:
-- kctx layout: hal ptr@0, hal_state[2]@4 (8 B; QEMU GPIO nibbles 2 pins/byte),
-  sched fields, irq_count@20, procs@24 (7-byte PCB stride), open_state@38
-  (2 bytes/fd), fs_work@56. GpioProbe base = kctx+4, pin access reads/writes
-  the low/high nibble at store + pin/2. Open-state busy test writes id5+
-  VALID (0x05 0x80). TERM blocked bit0x10 is set via gdb in PCB blocked
-  offset3; shell continues; clearing blocked causes zombie state4/status132
-  (status offset5).
+GPIO (shell + gdbstub GpioProbe):
+  - reset register state; echo 1/0 > gpio2 and /dev/gpio13, gpio15
+    isolation, cat / cat < readback; /dev/ttyS0 console alias and ttyS1
+    not available.
+  - gdb writes external IN levels on gpio7 for input-mode reads and checks
+    register cleanup.
 
-Memory report (printed at end of test run)
-------------------------------------------
-- stack_estimate(elf) parses objdump prologue frames (including detection of
-  __riscv_save_N/__riscv_restore_N prologues, folding helper frame sizes into
-  caller frames and ignoring helper call/tail edges), treats jal as calls and
-  j between functions as tail-call edges (subtracting caller frame), adds
-  manual indirect edges (all applet functions from run_line, HAL wrappers,
-  raw stdout shortcut for uline/uusage/uraw_write), and takes cycle-safe
-  longest paths from main and trap_entry roots. Gate main <=112 B, trap <=96
-  B for both QEMU and CH32 ELFs; top three main chains printed.
-- elf_metrics(elf) parses readelf sections: flash=text+data; static SRAM =
-  data+bss+ubss/proc_bss (uctx320+kctx96 = 416 B; istack NOLOAD extra96 B,
-  total linked 512 B).
-- build_ch32_metrics() runs `make -C ROOT BOARD=ch32v003 BUILD_DIR=<tmp> all`
-  (CH32 OPTFLAGS -Oz -fconserve-stack; -msave-restore disabled for stack budget)
-  and parses ELF metrics + CH32 stack estimates before temp cleanup.
-- Latest: QEMU flash 13952 B, static SRAM 416 B; CH32 flash 14060 B, static
-  416 B; linked RAM 512 B; stack main 108/112 B, trap 92/96 B both targets;
-  regions K/U 192/192 and 320/320 on both; 150/150 checks pass. 10 KiB soft
-  gate (10240 B) is intentionally overrun by 3820 B pending further compaction
-  or deferred applet profiles.
+Pointer and syscall validation (scratch programs via gdbstub):
+  - is_ro_ptr accepts text [stext,etext) and entire uctx [uctx,uctx+408),
+    rejects etext, uctx+408, kctx, SCRATCH and invalid low addresses.
+  - is_rw_ptr accepts input_buffer..uctx+408 and the current process stack
+    slot only; rejects stack gaps, kctx, text and SCRATCH.
+  - str_ok accepts <=28-byte strings with NUL in bound and rejects
+    29-byte strings, null/kctx/etext/out-of-range pointers.
+  - sys_open/sys_write/sys_read reject null/kernel/unwritable/out-of-range
+    pointers with -EFAULT, invalid lengths with -EINVAL, unopened/closed
+    fds with -EBADF, missing paths with -ENOENT, overlong paths with
+    -EFAULT; zero-length write succeeds.
+  - fd exhaustion: filling all four fd slots (2..5) makes sys_open return
+    -ENOSPC before truncating an existing file or creating a new one;
+    existing content remains intact and no new file appears.
+  - busy open state: a directly opened file rejects rm with -EBUSY but can
+    be renamed (same id); after clearing fd state rm succeeds and the
+    removed path disappears.
+
+Timer and signals:
+  - irq_count advances; injecting blocked TERM (pending+blocked 0x10) lets
+    the shell continue with pending deferred and state RUNNING; clearing
+    blocked on the next command leads to ZOMBIE state 4 / status 132
+    (128 + SIGTERM).
+
+Shell basics and input editing:
+  - ls root short/long, pwd, ls /dev and /dev entries long/short, missing
+    device/path errors, ls /home /etc /sd0 empty.
+  - empty line; ESC/CSI/SS3 swallowing and restart; backspace edit and
+    backspace at empty; tab ignored (not editable input); line input
+    truncated at 31 stored chars; unknown commands/removed commands
+    (touch, clear, wc, stat, head, tail, od, dd, grep, exit) print
+    invalid op; usage strings use the invoked name.
+
+Files, redirection and pipelines:
+  - echo words/empty/quotes; bare > creates empty file; echo > file writes
+    CRLF (2 B); echo words > file writes CRLF-terminated line; cat and
+    cat -n; cat < file; echo -x < file emits contiguous lowercase hex plus
+    CRLF; echo -x > file < file; multiple cat operands with missing paths.
+  - cp copy/missing/usage; rm multiple operands/missing/usage;
+    output input redirections, repeated redirection replacing fd,
+    pipeline stages (echo | cat, cat -n | cat, ls /dev | cat truncated at
+    the 16-byte ring), ps and ps | cat, missing redirect/input parse
+    errors, literal >> and ; words, bare > / < usage, empty pipeline
+    stages, explicit output redirect zeroing next pipe ring.
+  - read-only synthetic mounts: writes/mkdir under / and /dev report
+    not available; rm device/rmdir mounts rejected; mount / and /dev
+    no-op; umount / and /dev report busy; /tmp inactive rejects
+    ls/cd/mount/umount/mkdir; mounted /home+/etc share one 1 KiB flash
+    media and persist across mount/umount (contents restored).
+  - umount with no arg unmounts media mounts and resets matching cwd to /;
+    mount with no arg remounts all; explicit umount /home resets cwd prompt;
+    /etc remains accessible when only /home is unmounted.
+
+Directories, rename and limits:
+  - mkdir duplicate -> exists; cd updates prompt; relative mkdir/ls;
+    rmdir empty/nonempty/missing/root/dev/cwd/mount root; rmdir cwd's
+    subdirectory; mv/rename updates cwd and prompt; same-name rename is a
+    no-op; existing destination -> exists and source preserved; cross-mount
+    rename rejected; mv into own descendant rejected; rename of open file
+    allowed; open state blocks rm until cleared.
+  - fresh session: > /home/f00 .. f09 fill shared 1 KiB media; f10 and
+    /etc/g00 report not found (ENOSPC surface); removing f00 frees space
+    for f10; /etc still cannot create a directory entry.
+  - /sd0 max file: build 16 -> 64 -> 256 -> 1024 B files via cat
+    concatenation; 1024 B cap enforced when writing more (cat big big > b2
+    stops at 1024, big unchanged); removed files leave /sd0 empty.
+
+Metrics and toolchain gates:
+  - RV32EC compressed (C) code enabled (Tag_RISCV_arch c2p0 and >100
+    16-bit compressed instructions in objdump).
+  - No mul/div/rem instructions and no undefined symbols or libgcc
+    arithmetic helpers.
+  - QEMU/CH32 ELF: .text/flash <= 12288 B, data 0, linked SRAM == 640 B
+    (.ubss 408, .bss 96, .istack 136), kernel used 232 B, proc used 408 B.
+  - Static stack estimates within budgets: main 168/264 B and trap
+    92/136 B for both QEMU and CH32.
+
+Scratch harness notes
+---------------------
+- Asm emits RV32I base-ISA instructions (no C-only ops) at SCRATCH
+  (0x8000a000), uses SCRATCH_STACK (0x8000c800) and MAILBOX (0x8000b000),
+  saves/restores guest registers through gdb, and polls for prog.loop_pc
+  every 0.05 s.
+  A 0.02 s poll could catch/resume the vCPU before it left the entry PC;
+  0.05 s is required on the development VM.
+- Symbols after LTO/GC are resolved with find_any_symbol (handles .isra /
+  .constprop suffixes); sys_lseek/sys_exit/etc may not be emitted as
+  standalone symbols. Scratch calls currently target sys_open, sys_write,
+  sys_read, is_ro_ptr, is_rw_ptr, str_ok.
+- GpioProbe base = kctx+4 (packed nibbles, 2 pins per byte: pin p in byte
+  p/2, low nibble for even pins, high for odd). Fields: MODE bits0..1,
+  OUT latch bit2, IN level bit3.
+- Signal injection uses proc slots at kctx+16 (8 B each): pending kctx+19,
+  blocked kctx+20, state kctx+21, status kctx+22.
+- Open-state slots are 3 bytes each at kctx+32 (2 processes x 4 fds x 3 B);
+  valid bit 0x80, DEVICE 0x10, APPEND 0x08.
+
+Memory report (printed at end of a run)
+---------------------------------------
+- elf_metrics reads readelf sections and nm symbols: flash = text + data,
+  linked SRAM = data + bss + ubss + sbss + proc_bss + istack; kernel_used
+  and proc_used are linker region spans (_kernel_start.._kernel_end,
+  _proc_start.._proc_end).
+- stack_estimate parses objdump: frame sizes from sp,sp,-N prologues plus
+  __riscv_save/restore helper frames; jal as call edges, j between functions
+  as tail-call edges (subtract caller frame); manual applet/HAL edges for
+  indirect calls; longest paths from main and trap_entry roots.
+- Latest run: QEMU flash 11956 B, CH32 flash 12092 B (data 0 both); linked
+  SRAM 640 B both; regions K 232/232, U 408/408; main stack 168/264 B,
+  trap stack 92/136 B on both; 306/306 checks passed.
+  Test run time is roughly 20-40 s on the development VM (CH32 temp build
+  included).
 
 Known test constraints and debugging tips
 -----------------------------------------
-- Tests require /tmp writable; socket path is /tmp/rv32nixtest.
-- QEMU gdbstub pauses vCPU on connect; connect after boot banner and continue.
-- Rapid pause/resume (<~20 ms) can stall TCG vCPU; avoid tight gdb loops.
-- Cleanup terminates QEMU; check pgrep -af qemu-system-riscv32 if hung.
-- Output prints PASS/FAIL per check and final "N/150 checks passed".
-- Python 3 standard library only; no root/network needed.
-- CH32 backend is compile/link-verified only, not run on hardware.
+- Tests require /tmp writable for unix sockets and temp CH32 build dirs.
+- QEMU gdbstub pauses vCPU on connect; call gdb.pause()/resume() around
+  memory access. Connect gdb only after the shell prompt is reached.
+- Avoid tight pause/resume loops (<20 ms) and avoid multi-call storage
+  scratch probes touching fs pages; use shell scenarios for FS limits.
+- Cleanup terminates QEMU; check pgrep -af qemu-system-riscv32 if a run is
+  interrupted.
+- CH32 is compile/link-verified only, not run on hardware.

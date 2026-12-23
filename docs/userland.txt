@@ -4,183 +4,274 @@ USERLAND MODULE
 Overview
 --------
 src/userland.c is a tiny busybox-style multicall userland linked into the
-kernel image. It contains the shell and 22 applet names (20 functions plus
-rename/hexdump aliases): ls, pwd, cd, echo, cat, cp, wc, head, tail, stat,
-ps, kill, rm, mv/rename, touch, clear, od/hexdump, dd, grep, exit.
-It includes only syscall.h and userland.h. All filesystem, GPIO, console,
-and process interactions go through sys_* calls; it never includes rv32nix.h,
-hal.h, rv32fs.h, or process.h.
+kernel image. It contains the shell, builtins echo/cd/pwd, and an applet
+registry of 15 names: echo, cd, pwd, ls, cat, cp, rm, mv, rename, mkdir,
+rmdir, mount, umount, ps, kill. It includes only syscall.h, userland.h,
+applets.h and uapi.h; all filesystem, GPIO, console and process
+interactions go through sys_* calls. It never includes rv32nix.h, hal.h,
+rv32fs.h, or process.h.
 
 Files
 -----
-src/config.h      shared numeric limits as plain enums (no macros)
-src/userland.c    shell, diagnostics, tokenizer/parser, stream wrappers, compact registry
-src/applets/*.c   20 applet modules (ls, pwd, cd, echo, cat, cp, wc, head, tail,
-                  stat, ps, kill, rm, mv, touch, clear, od, dd, grep, exit)
-src/uhelp.c       shared applet helpers (u_parse_range, u_copy_paths, put_u16, ...)
-src/applets.h     applet_fn typedef and applet_* prototypes
-src/uapi.h        internal userland helper API (diagnostics, streams, args, helpers)
-src/userland.h    uctx/tool memory layout, sentinels, constants, userland_run()
+src/config.h       shared numeric limits as plain enums (no macros)
+src/userland.c     shell loop, ESC/backspace line editing, tokenizer,
+                   stage parser/runner, builtins echo/cd/pwd, diagnostics
+src/applets/*.c    11 applet modules: cat cp kill ls mkdir mount mv ps rm
+                   rmdir umount (mv.c also serves rename)
+src/uhelp.c        shared applet helpers: put_u16, u_copy_paths
+src/applets.h      applet_fn typedef and applet_* prototypes
+src/uapi.h         internal userland helper API and diagnostic enum
+src/userland.h     uctx/tool layout, constants, inline ulen(), userland_run()
+docs/              module documentation; core C has no comments
 
 Constants (config.h / userland.h)
 ---------------------------------
-CFG_PIPE_BYTES     = 32  userland pipeline ring size (2 banks, 32 B each)
+CFG_PIPE_BYTES     = 16  pipeline ring size (2 banks, 16 B each)
 CFG_TOOL_BYTES     = 32  shared tool scratch/buffer size
-CFG_SHELL_ARGS     = 5   max command words per stage
-CFG_INPUT_LEN      = 26  line buffer size (max 25 chars + NUL)
+CFG_SHELL_ARGS     = 5   max stored command words per stage
+CFG_INPUT_LEN      = 32  line buffer size (max 31 stored chars + NUL)
 CFG_NAME_LEN       = 8   7-char name + NUL
-CFG_PATH_LEN       = 12  resolved path scratch limit
+CFG_PATH_LEN       = 28  max syscall path string length (str_ok bound)
+CFG_MAX_MOUNTS     = 8   fixed mount table size
 CFG_MAX_PROCS      = 2   process slots (shell + 1 background)
 CFG_MAX_FDS        = 4   open fd slots per process (fds 2..5)
-CFG_SHELL_STACK    = 112 pid0 shell stack
-CFG_PROC_STACK     = 64  background stack size
+CFG_SHELL_STACK    = 264 pid 0 shell stack
+CFG_PROC_STACK     = 24  background stack size
 CFG_BG_STACK_COUNT = 1   background stack slots
 UFD_RING = 0xFF, UFD_NONE = 0xFD stream sentinels
 
-struct uctx (320 B .ubss, U region base, exact layout asserted):
-  +0x000 shell_stack[28]      112 B, pid 0 shell stack
-  +0x070 bg_stack[1][16]       64 B, background stack (pid 1)
-  +0x0b0 input_buffer[26]      26 B, line/argv token storage (in-place tokens)
-  +0x0ca arg_off[5]             5 B, byte offsets of command words in input_buffer
-  +0x0cf num_buf[4]             4 B, put_u16 decimal output scratch
-  +0x0d3 input_len, esc, in_fd, out_fd, in_ring, out_ring (6 B)
-  +0x0d9 ring_pos[2], ring_len[2], cmd_argc, cmd_stage, cmd_delim (7 B)
-  +0x0e0 tool union            32 B, explicit active-applet scratch (see below)
-  +0x100 pipe_ring[2][32]      64 B, two alternating pipeline rings
+struct uctx (408 B .ubss, U region base, exact layout asserted):
+  +0x000 shell_stack[66]      264 B, pid 0 shell stack
+  +0x108 bg_stack[1][6]        24 B, background stack (pid 1)
+  +0x120 input_buffer[32]      32 B, line/argv token storage (in-place)
+  +0x140 arg_off[5]             5 B, byte offsets of command words
+  +0x145 num_buf[4]             4 B, put_u16/hex/input byte scratch
+  +0x149 input_len, esc, in_fd, out_fd, in_ring, out_ring (6 B)
+  +0x14f ring_pos[2], ring_len[2], cmd_argc, cmd_stage, cmd_delim (7 B)
+  +0x156 padding                2 B
+  +0x158 tool union            32 B, active-applet scratch
+  +0x178 pipe_ring[2][16]      32 B, alternating pipeline rings
 Writable syscall buffers start at input_buffer; stacks are validated by
 proc_stack_ok and are not part of the global writable range.
 
-The tool union is an explicit reuse of one 32 B scratch area; only one applet
-runs at a time in the shell process. Members include ls (base pointer, name,
-full path, stat, index/flags), wc counters/mode, cat line-number state, dd
-parse state, copy fd/counter/limit, stat/ps/echo/head fields and a raw 32 B
-buf used by pwd/prompt/tail/grep. It replaces the old aliasing of background
-stacks as scratch and keeps tool frames small.
+union tool_mem is an explicit 32 B scratch area reused because only one
+applet runs at a time in the shell process. Members:
+  buf[32]        raw bytes; print_prompt()/pwd/getcwd use this for paths
+                 (up to 31 chars + NUL)
+  ls             char name[8]; struct sys_stat st; index/long_mode/path_arg
+  cat            int fd; uint16 line; start/number/stdin_mode/new_line;
+                 char ch
+  copy/ps        compact field layouts kept in the union (cp and ps use
+                 small stack locals today)
+Raw console diagnostics do not use tool scratch.
 
-Stream layer (stdin/stdout)
----------------------------
+Stream layer (stdin/stdout and pipeline rings)
+----------------------------------------------
 Applets read stdin and write stdout through userland wrappers:
-  uin_read(buf,len)    if in_fd == UFD_RING read from pipe_ring[in_ring]
-                       with ring_pos[in_ring]; else sys_read(in_fd, buf, len)
-  uout_write(buf,len)  if out_fd == UFD_RING append to pipe_ring[out_ring]
-                       while ring_len[out_ring] < PIPE_BYTES; else sys_write
-  u_read_byte(fd,ch)   fd < 0 ? uin_read(ch,1) : sys_read(fd,ch,1)
-  uputs(s), unewline(), uspace() normal output helpers
-  put_u16(v)           decimal output through uout_write using divisor
-                       table {1000,100,100,10,1} (no libgcc division)
-Diagnostics are centralized in enum u_diag + u_diag_text[]; u_error(id)
-writes via raw console helpers (uraw_write/uraw_line/uraw_newline) so errors
-stay visible when output is redirected. uusage(cmd) writes "usage: <cmd>\r\n"
-and applets pass u_arg(0), the invoked name. No generic printf/format code.
-In normal commands in_fd/out_fd are defaults 0/1. Redirections replace them
-with open fd slots 2..5. In pipelines, in_fd/out_fd use UFD_RING with ring
-bank indices.
+  uin_read(buf,len)    if in_fd == UFD_RING, copy up to len bytes from
+                       pipe_ring[in_ring] starting at ring_pos[in_ring]
+                       (advance until ring_len); else sys_read(in_fd,buf,len).
+  uout_write(buf,len)  if out_fd == UFD_RING, append bytes to
+                       pipe_ring[out_ring] while ring_len < 16 (dropping
+                       overflow; returns bytes appended); else
+                       sys_write(out_fd,buf,len).
+  u_read_byte(fd,ch)   fd < 0 ? uin_read(ch,1) : sys_read(fd,ch,1).
+  uputs(s), unewline(), uspace() output helpers through uout_write.
+  put_u16(v)           decimal output via uout_write using divisor table
+                       {1000,100,10,1} (no libgcc division); clamps
+                       negative values to 0.
+Diagnostics are centralized in enum u_diag:
+  0 not found, 1 not available, 2 busy, 3 exists, 4 invalid op
+u_error(id) writes the string + CRLF through raw console sys_write(1,...)
+so errors remain visible even when stdout is redirected/piped. u_error_path
+maps -EEXIST -> exists, -EROFS -> not available, everything else not found.
+uusage(cmd) writes "usage: <cmd>\r\n" raw; cmd is the invoked command name
+(u_arg(0)) when available (or null before any command word). There is no
+printf/format machinery, no quoting, and no stderr fd.
 
 Shell input loop
 ----------------
-print_banner() prints:
-  \n--- rv32nix v1.0 (RV32E+Zicsr) ---
-  Applets: <names walked from compact applet tables at runtime>
-userland_run() then prints the prompt root@rv32nix:<cwd># and loops on raw
-sys_read(SYS_FD_STDIN):
-  - CR/LF: echo CRLF, NUL-terminate input_buffer; if nonempty reset stream/
-    parser fields and call run_line(); reset input state; reprint prompt.
-  - Backspace (8/127): shorten buffer, NUL, emit "\b \b".
-  - ESC sequences are swallowed through CSI/SS3 final bytes or one byte.
-  - Printable ASCII/tab accepted while input_len < INPUT_LEN-1 (max 25 chars).
-Boot printk messages were removed; the userland banner is the boot output.
+userland_run() calls shell_reset() then prints the prompt:
+  "root@rv32nix:" + cwd (from sys_getcwd into uctx.tool.buf, max 32 B) +
+  "# " (no boot banner or version printout).
+shell_reset() sets input_len=0, esc=0, in_fd=stdin, out_fd=stdout, and
+clears both ring positions/lengths. The loop reads one byte at a time via
+sys_read(SYS_FD_STDIN, &uctx.num_buf[0], 1) (blocking; sched yields while
+the console is empty):
+  - NUL/read error: ignored.
+  - ESC handling: ESC enters esc=1; while esc==1, '[' or 'O' enters esc=2,
+    anything else returns to 0; while esc==2, byte 0x40..0x7E ends escape,
+    a nested ESC returns to esc=1, all bytes are swallowed (never stored
+    or echoed). ESC, CSI and SS3 sequences never reach the line buffer.
+  - CR (13) or LF (10): echo CRLF raw; NUL-terminate input_buffer at
+    input_len; if nonempty, reset input_len=0 and call run_line(); then
+    shell_reset() and reprint the prompt (empty line just prints prompt).
+  - Backspace (8 or 127): if input_len>0, decrement, NUL-terminate and emit
+    "\b \b" raw; at empty buffer it does nothing (no output).
+  - Printable ASCII (32..126): store and echo one char while
+    input_len < INPUT_LEN-1 (31); further chars are silently ignored.
+  - Tab (9) and all other control bytes are ignored (not editable input).
+The shell does not exit; there is no exit applet or command. The prompt
+is printed after every accepted line; diagnostics use raw console stdout.
 
 Tokenizer and stage parser
 -------------------------
-u_token() splits input_buffer on spaces/tabs and writes NUL terminators.
-Operators must be separate tokens surrounded by whitespace: < > >> | ;
-There is no attached-operator syntax, quoting, variables, globs, history,
-or job control. parse_stage() stores argument byte offsets in arg_off[0..4]
-and u_arg(i) resolves them:
-  - LEX_WORD tokens fill up to CFG_SHELL_ARGS words.
-  - < file opens SYS_O_READ into a free fd 2..5.
-  - > file opens WRITE|CREATE|TRUNC; >> opens WRITE|CREATE|APPEND.
-  - Multiple redirections replace the previous fd slot for that stream.
-  - Missing filename prints usage; open failure prints not found and aborts
-    remaining line; | / ; / end terminate the stage (cmd_delim).
-  - Redirection filenames do not consume command-word slots.
-run_line() loops stages:
-  - stage_prepare sets default in_fd (0 for stage 0, UFD_RING bank
-    (stage-1)&1 for later stages), default out_fd (STDOUT, or UFD_RING bank
-    stage&1 when followed by |), resets ring output length/input position.
-  - run_one() scans compact applet tables (name blob/offsets/mains) by name (linear scmp) and invokes main(argc).
-  - stage_cleanup closes redirection fds, restores defaults, resets positions.
-  - An explicit output redirection on a | stage overrides the ring and zeros
-    that stage's output ring so the next stage sees empty input.
-  - No kernel pipe or pipe_to_ring copy exists: stage N writes directly into
-    pipe_ring[stage&1], stage N+1 reads that bank, and stages alternate banks.
-  - ; resets stage parity/rings and continues with next command.
-  - Normal pipeline capacity is 32 B per stage and lossy; output beyond the
-    ring is dropped. Diagnostics use raw console stdout; unknown applet prints
-    invalid op. Pipelines run sequentially in the shell process (no concurrency).
+u_token() splits tokens on ASCII space only (tabs are never stored):
+leading spaces skipped; a token runs to space or NUL; the delimiter is
+replaced with NUL in place. There is no attached-operator syntax, quoting,
+escaping, globbing, variable expansion, history, or background '&'.
+parse_stage() parses one stage until end of line or '|':
+  - A token of exactly one char '<', '>' or '|' is an operator. Any longer
+    token (e.g. ">>", "&&", ";") is an ordinary word; '>>' and ';' are
+    literal words, not operators.
+  - Words fill arg_off[0..4] up to CFG_SHELL_ARGS=5; extra words are
+    scanned but not stored. Redirection filenames do not consume word
+    slots.
+  - '<' opens the next token with SYS_O_READ; '>' opens it with
+    SYS_O_WRITE|SYS_O_CREATE|SYS_O_TRUNC. Opening replaces the current
+    stream fd for that direction, closing the previous slot if it was
+    2..5. Open error prints raw "not available" for -EROFS else "not
+    found" and aborts the line (LEX_ERR).
+  - Missing redirection filename, or a filename token starting with
+    '<'/'>'/'|', prints usage for the current command word (or bare
+    "usage: ") and aborts the line.
+  - '|' ends the stage with cmd_delim=LEX_PIPE; end of line clears
+    cmd_delim=LEX_END. cmd_argc and cmd_delim are passed to run_line().
+No operator '>>' append, ';' sequencing, '&&'/'||', here-docs, environment
+variables, or script files exist.
+
+Stage and pipeline execution
+----------------------------
+run_line() sets cmd_stage=0 and loops:
+  - parse_stage(); on LEX_ERR close redirection fds and stop.
+  - If cmd_argc>0: stage_prepare(); run_one(argc); stage_cleanup().
+    Otherwise close_redirs().
+  - If cmd_delim == LEX_PIPE: if the stage had no command, zero the ring
+    bank for this stage (so downstream sees an empty stream); increment
+    cmd_stage and repeat. Otherwise stop.
+  - shell_reset() after the line.
+stage_prepare() resets esc and chooses stage streams:
+  - Default in_fd: stage 0 -> SYS_FD_STDIN; later stages -> UFD_RING with
+    in_ring=(stage-1)&1; ring_pos[in_ring] reset to 0.
+  - Explicit input redirection overrides that default for its stage.
+  - Default out_fd: if followed by '|' -> UFD_RING with
+    out_ring=stage&1 and ring_len[out_ring]=0; else SYS_FD_STDOUT.
+  - If an explicit output redirection is present on a '|' stage, it
+    replaces the pipe output and ring_len[stage&1] is zeroed so the next
+    stage reads empty input.
+stage_cleanup() closes any redirection fds 2..5 opened by parse_stage and
+restores in_fd=STDIN/out_fd=STDOUT.
+run_one(argc) scans the compact applet_names blob linearly with scmp over
+15 names and calls the matching applet_mains[i](argc). Unknown names print
+"invalid op" raw and return -1. Applet return values are ignored by the
+shell.
+Pipelines are sequential in the shell process: stage N writes directly to
+pipe_ring[N&1]; stage N+1 reads that same bank while potentially writing
+the other bank. Each ring holds at most 16 B; output beyond 16 B is
+dropped (lossy), and an empty/overridden upstream stage yields empty
+input. There is no kernel pipe, no concurrent producer/consumer and no
+blocking pipe wait.
 
 Applet summaries
 ----------------
-ls [-l] [path]:
-  sys_readdir writes name into tool.ls.name; short form prints names separated
-  by two spaces (dirs suffix /). Long form builds path in tool.ls.full
-  (limit CFG_PATH_LEN) via ls_path(), stats it, prints "dir name/" or
-  "size name" using put_u16.
-pwd: sys_getcwd into tool.buf (<=8 chars), prints.
-cd [path]: sys_chdir(path or "/"); error "not found".
-echo [-n] words...:
-  Writes words separated by spaces to out_fd; appends CRLF unless -n.
-  Redirection is handled by the shell, so redirected echo includes CRLF.
-  Write error (e.g. ttyS1) prints "not available".
+echo [args...]:
+  No options except exact first argument "-x". Normal mode prints words
+  separated by single spaces to out_fd (redirection/pipeline aware) then
+  CRLF; no args writes just CRLF; unknown words like "-n" are printed
+  literally (there is no -n). Write error prints "not available".
+  echo -x reads stdin via u_read_byte(-1,..) (so input redirection and pipe
+  stages work) and emits two lowercase hex digits per byte contiguously
+  followed by CRLF; extra words after -x are ignored.
 cat [-n] [file...]:
-  Optional leading -n numbers lines (decimal + tab, continuous over files).
-  Streams through uin_read/uout_write; with no files copies stdin only when
-  in_fd is not default console (file/ring redirect); otherwise usage: cat.
-  Appends CRLF after a file/stream only if last byte was not '\n'.
-cp src dst: open src, create/truncate dst, byte copy via shared u_copy_paths.
-wc [-l][-w][-c] [file]:
-  Defaults to all three counts; counts bytes, newlines, whitespace-separated
-  words with an inword state; emits selected counts separated by spaces then
-  filename.
-head [-n N|-c N] [file]:
-  Defaults 5 lines; shared u_parse_range for -nN/-n N/-cN/-c N; reads file
-  or stream wrapper until line/byte count; empty limit allowed.
-tail [-n N|-c N] [file]:
-  Defaults 5 lines. File mode: -c seeks from SEEK_END; -n counts lines then
-  seeks/rescans. Stdin mode keeps only the last 32 B in tool.buf (lossy over
-  longer input); -n0/-c0 output nothing.
-stat path: sys_stat; prints "dir <path>" or "size=<n> <path>".
-ps: loops CFG_MAX_PROCS; sys_ps_info packed state/cwd/status; prints pid,
-  state map URRSZ, cwd ("/dev/" for inum31 else "/"), decimal status.
-kill pid sig: decimal args via atoi_small -> sys_kill; errors "not found".
-rm file...: removes each flat file via sys_remove, continues on errors;
-  -EBUSY prints busy, others not found.
-mv old new (alias rename): sys_rename_path; existing dest prints exists,
-  missing/device errors print not found.
-touch file...: sys_open(WRITE|CREATE)+close; creates empty, preserves content.
-clear: writes ESC[2J ESC[H via uout_write.
-od/hexdump [file]: byte-wise stream read; prints two lowercase hex digits +
-  space, CRLF every 16 bytes and at partial line end.
-dd if=SRC of=DST [count=N]: shared u_copy_paths; count limits copied bytes
-  (0 copies none); missing/unknown args print usage.
-grep pattern [file]: fixed-string substring search line-by-line; strips CR;
-  line buffer is 32 B in tool.buf; matching lines printed with CRLF; no regex.
-exit: sys_exit(0); shell slot becomes ZOMBIE and scheduler idles.
+  Optional leading -n numbers lines continuously across files with a
+  decimal number + tab. With no file args, copies stdin only when in_fd is
+  not the raw console (so "< file" or a pipeline works); raw stdin prints
+  usage. Files open read-only via sys_open; open failure prints not found
+  and continues next operand. Uses fd=-1 stream read for stdin mode.
+  After a stream/file whose last byte was not '\n', emits CRLF; with -n it
+  also resets new_line so the next content gets a line number. Empty input
+  produces no numbering/output.
+cd [path]:
+  sys_chdir(path or "/" for missing/empty); error prints "not found".
+pwd:
+  sys_getcwd into tool.buf (32 B), prints path + CRLF.
+ls [-l] [path]:
+  Only exact "-l" is recognized. Long mode with a path first calls
+  sys_stat(path): if the path is a non-directory file, prints
+  "<size> <path>\r\n" and returns (so `ls -l file` works and devices show
+  size 0). Otherwise walks sys_readdir(path, index, name, 8, &st):
+    short mode prints name, "/" if directory, then two spaces between
+    entries, CRLF at end (empty directory prints CRLF);
+    long mode prints "dir <name>/\r\n" for directories or
+    "<size> <name>\r\n" for files/devices, one per line.
+  readdir error prints "not found". Root lists dev/home/etc/sd0 entries;
+  /dev lists valid device names; persistent dirs list live dirents.
+cp src dst:
+  Requires 2 args else usage. Opens src read (failure "not found"), opens
+  dst write|create|trunc, copies bytes one at a time via sys_read/
+  sys_write, closes both; any open/copy failure prints "not available"
+  and returns -1.
+rm file...:
+  Requires >=1 operand else usage; for each operand sys_remove, printing
+  "busy" for -EBUSY else "not found" on failure; continues through all
+  operands; returns last error (or 0).
+mv/rename old new:
+  Requires 2 args else usage. sys_rename; on failure u_error_path: -EEXIST
+  prints "exists", -EROFS "not available", all other errors (missing,
+  cross-mount -ENODEV, invalid) print "not found". Renaming an open file
+  allowed (same inode id); same-name rename is a no-op; directory cycle,
+  mount root, duplicate destination and cross-mount moves are rejected.
+mkdir path:
+  Requires 1 arg else usage. sys_mkdir; u_error_path prints "exists" for
+  duplicate, "not available" for EROFS (writes under / or /dev or /tmp
+  via root mount), otherwise "not found".
+rmdir path:
+  Requires 1 arg else usage. sys_rmdir; u_error_path prints "exists" for
+  nonempty (-EEXIST), "not available" for EROFS, otherwise "not found"
+  (missing, non-directory, cwd, root/dev/mount roots all surface as not
+  found).
+mount [path]:
+  No usage; calls sys_mount(path or all when no arg). No arg sets all
+  media mount bits (home/etc/sd0); explicit "/" or "/dev" is a 0 no-op;
+  unknown/nested/inactive names return -ENOENT -> "not found"; other
+  negative returns "not available".
+umount [path]:
+  No usage; sys_umount(path or all). No arg unmounts all media mounts and
+  resets cwds in unmounted mounts to root; "/" and "/dev" return -EBUSY ->
+  "busy"; unknown path -> "not found"; other error "not available".
+ps:
+  Ignores args; loops CFG_MAX_PROCS=2, packages sys_ps_info(index) bits
+  (state low 3 bits, cwd mid, status high) and prints one line per slot:
+  "<pid> <statechar>\r\n" with state map "URRSZZZZ" (0 U, 1 R, 2 R, 3 S,
+  4..7 Z). No header; prints pid 0 R, pid 1 U normally.
+kill pid sig:
+  Requires 2 args else usage. Parses one decimal character each for pid
+  and sig (argv[0]-'0'); sys_kill; negative result prints "not found"
+  (usage covers missing args). Only single-digit pid/signal inputs.
+Removed/absent commands (not in registry; print "invalid op"): touch,
+clear, wc, head, tail, stat, od/hexdump, dd, grep, exit, and any unknown
+name.
 
-Path and file capabilities
---------------------------
-- Flat root plus synthetic /dev; max 7-char names; 50 B inline files in XS.
-- Media is 1 KiB = 16 x 64 B records; ID namespace 1..30, live objects bounded
-  by free blocks (overwriting needs a free erased block).
-- /dev has 16 GPIO device nodes plus ttyS0/ttyS1/stdin/stdout/stderr.
-- Four per-process open slots: sys_open returns fds 2..5; redirection and
-  applet files share them. Open state is 2 B per slot (id5/offset7/flags4).
-- No persistent directories/mkdir/rmdir/links/chunks/GC; no stderr; errors go
-  to raw console.
-- Tool scratch is the explicit tool union; stacks are separate. Only shell
-  pid0 runs in release builds; pid1 is a background slot.
+Path, file and device capabilities
+----------------------------------
+- Synthetic read-only / (entries dev, home, etc, sd0) and /dev (gpio0..15,
+  ttyS0, ttyS1, stdin, stdout, stderr); persistent /home + /etc share one
+  1 KiB internal media; /sd0 uses separate media (QEMU 4 KiB, CH32 1 KiB).
+  CFG_MAX_MOUNTS=8 fixed mount table; /tmp is intentionally inactive.
+- Max path argument 28 chars; max component 7 chars (7-char names + NUL);
+  max file 1024 B stored as 56 B DATA chunks; directories hold 7 x 8 B
+  dirents per DATA record; inode ids 1..63 (roots 1/2 reserved).
+- Four per-process open slots (fds 2..5), 3 B open state per slot: 11-bit
+  offset (0..1024), file/device id, APPEND/DEVICE/TTY/VALID bits; console
+  fds 0/1. No kernel pipe or open-file table beyond those slots.
+- No persistent permissions/ownership/timestamps/links, no stderr fd,
+  no quoting/globs/scripts, and no background shell job wiring yet.
+- Tool scratch is the explicit tool union; stacks are separate. Only
+  shell pid 0 runs in release builds; pid 1 is a background slot.
 
 Exit status / process interaction
 ---------------------------------
-Applets return int but run_line ignores it. sys_spawn/sys_yield/sys_wait
-prototypes exist; userland has no spawn caller. No probe task is linked.
+Applets return int but run_line ignores it. sys_spawn/sys_yield/sys_wait/
+sys_exit exist in syscall.h/kernel.c/process.c; release userland has no
+spawn caller. No probe task is linked. Timer IRQs only flag scheduling;
+switches occur at syscall/yield/blocking-read points.

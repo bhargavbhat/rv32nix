@@ -1,44 +1,43 @@
 #include "applets.h"
 #include "uapi.h"
 
-static char *ls_path(char *dst, const char *base, const char *name)
-{
-    char *p = dst;
-    if (*base != 0)
-    {
-        while (*base != 0)
-            *p++ = *base++;
-        if (p[-1] != '/')
-            *p++ = '/';
-    }
-    while (*name != 0)
-        *p++ = *name++;
-    *p = 0;
-    return dst;
-}
-
 int applet_ls(int argc)
 {
-    uctx.tool.ls.long_mode = 0;
-    uctx.tool.ls.index = 0;
-    uctx.tool.ls.base = "";
+    int long_mode = 0;
+    int path_arg = 0;
+    int index;
+    const char *path = "";
     if (argc > 1)
     {
         const char *arg = u_arg(1);
         if (arg[0] == '-' && arg[1] == 'l' && arg[2] == 0)
         {
-            uctx.tool.ls.long_mode = 1;
+            long_mode = 1;
             if (argc > 2)
-                uctx.tool.ls.base = u_arg(2);
+                path_arg = 2;
         }
         else
-            uctx.tool.ls.base = u_arg(1);
+            path_arg = 1;
     }
-    for (;;)
+    if (path_arg != 0)
+        path = u_arg(path_arg);
+    if (long_mode != 0 && path_arg != 0)
     {
-        int is_dir = 0;
-        int rc = sys_readdir(uctx.tool.ls.base, (int)uctx.tool.ls.index,
-                             uctx.tool.ls.name, NAME_LEN, &is_dir);
+        if (sys_stat(path, &uctx.tool.ls.st) == 0 &&
+                uctx.tool.ls.st.is_dir == 0)
+        {
+            put_u16(uctx.tool.ls.st.size);
+            uspace();
+            uputs(path);
+            unewline();
+            return 0;
+        }
+    }
+    for (index = 0;; index++)
+    {
+        int rc = sys_readdir(path, index, uctx.tool.ls.name, NAME_LEN,
+                             &uctx.tool.ls.st);
+        int is_dir;
         if (rc < 0)
         {
             u_error(U_DIAG_NOT_FOUND);
@@ -46,32 +45,26 @@ int applet_ls(int argc)
         }
         if (rc == 0)
             break;
-        if (uctx.tool.ls.long_mode != 0)
+        is_dir = uctx.tool.ls.st.is_dir != 0;
+        if (long_mode != 0)
         {
-            ls_path(uctx.tool.ls.full, uctx.tool.ls.base, uctx.tool.ls.name);
-            if (sys_stat(uctx.tool.ls.full, &uctx.tool.ls.st) == 0)
+            if (is_dir)
+                uputs("dir ");
+            else
             {
-                if (uctx.tool.ls.st.is_dir != 0)
-                    uputs("dir ");
-                else
-                {
-                    put_u16(uctx.tool.ls.st.size);
-                    uspace();
-                }
+                put_u16(uctx.tool.ls.st.size);
+                uspace();
             }
-            uputs(uctx.tool.ls.name);
-            if (is_dir != 0)
-                uputs("/");
+        }
+        uputs(uctx.tool.ls.name);
+        if (is_dir)
+            uputs("/");
+        if (long_mode != 0)
             unewline();
-        }
         else
-        {
-            uputs(uctx.tool.ls.name);
-            uputs(is_dir != 0 ? "/  " : "  ");
-        }
-        uctx.tool.ls.index++;
+            uputs("  ");
     }
-    if (uctx.tool.ls.long_mode == 0)
+    if (long_mode == 0)
         unewline();
     return 0;
 }

@@ -8,5 +8,5 @@ int applet_cp(int argc)
         uusage(u_arg(0));
         return -1;
     }
-    return u_copy_paths(u_arg(1), u_arg(2), -1);
+    return u_copy_paths(u_arg(1), u_arg(2));
 }

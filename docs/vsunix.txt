@@ -3,11 +3,12 @@ RV32NIX VS UNIX V6, V7 AND 2.11BSD
 
 Scope
 -----
-"Today" means the current rv32nix tree: RV32E+Zicsr kernel with a 512 B
-total linked two-region SRAM layout (static 416 B), 2 process slots,
-fixed-action signals, QEMU tests (150 checks) and CH32V003 compile/link
-support (flash 14060 B). Historical columns describe
-the classic PDP-11 releases: UNIX V6 (1975), UNIX V7 (1979) and 2.11BSD
+"Today" means the current rv32nix tree: RV32EC+Zicsr kernel with a 640 B
+total linked two-region SRAM layout (static 96 B .bss + 408 B U region +
+136 B interrupt stack), 2 process slots, fixed-action signals, a 306-check
+QEMU/GDB/CH32 metrics suite, and CH32V003 compile/link support (12,092 B
+text; QEMU 11,956 B text; 12 KiB gate). Historical columns describe the
+classic PDP-11 releases: UNIX V6 (1975), UNIX V7 (1979) and 2.11BSD
 (1991/1992, with later patch levels). This is a feature overview, not a
 POSIX compliance audit; "Partial" means limited or non-standard support.
 
@@ -15,7 +16,7 @@ Feature comparison
 ------------------
 Feature                      rv32nix today        V6                 V7                 2.11BSD
 ---------------------------- -------------------- ------------------ ------------------ --------------------
-CPU / word size              RV32E 32-bit         PDP-11 16-bit      PDP-11 16-bit      PDP-11 16-bit
+CPU / word size              RV32EC 32-bit        PDP-11 16-bit      PDP-11 16-bit      PDP-11 16-bit
 Address space                Single, flat         Per-process with   Per-process with   Supervisor/user
                              code-only checks     supervisor/I&D     supervisor/I&D     separate I&D
 MMU / memory protection      None (no MMU/PMP)    PDP-11 MMU, swap   PDP-11 MMU, swap   Supervisor+I&D; no
@@ -24,12 +25,12 @@ Kernel execution             Bare metal, C99      PDP-11 asm/C       PDP-11 asm/
                              freestanding, no SP  no threads         no threads         supervisor mode
                                                                                         networking (/netnix)
 Scheduler                    Cooperative +        Preemptive clock   Preemptive clock   Preemptive clock
-                             IRQ-flag 1 ms        slices, priorities slices, priorities slices, priorities
-                             quantum at syscalls  sleep/wakeup       sleep/wakeup       sleep/wakeup, nice
+                             IRQ-flag timer at    slices, priorities slices, priorities slices, priorities
+                             syscall boundaries   sleep/wakeup       sleep/wakeup       sleep/wakeup, nice
 True compute preemption      No                   Yes                Yes                Yes
 Process slots                Fixed 2 (1 shell +   Dynamic process    Dynamic process    Dynamic process
-                             1 background)        table, fork         table, fork        table, fork/vfork
-Process creation             sys_spawn(entry)     fork/exec/wait      fork/exec/wait      fork/vfork/execve/
+                             1 background)        table, fork        table, fork        table, fork/vfork
+Process creation             sys_spawn(entry)     fork/exec/wait     fork/exec/wait     fork/vfork/execve/
                              only, no argv/fork                      execve, env        wait3/wait4
 Process control              exit/wait/zombie/    exit/wait/zombie   exit/wait/zombie   exit/wait/zombie,
                              stop/continue;       no job control     no job control     sessions, pgrp,
@@ -40,69 +41,82 @@ Signals                      Fixed-action 8:      ~15 traditional;   ~15 traditi
 User signal handlers         No                   Yes (signal())     Yes (signal())     Yes (signal/sigvec)
 Signal masks/blocking        Mask byte present;   No                 No                 Yes (sigblock/setmask)
                              no user handler API
-SIGSTOP/SIGCONT/job control  TSTP/CONT bits       No                 No                 Yes (full job control)
+SIGSTOP/SIGCONT/job control  TSTP/CONT bits; no   No                 No                 Yes (full job control)
+                             shell fg/bg hooks
 SIGCHLD/SIGALRM              CHLD exists; no      No / Yes           No / Yes           Yes / Yes
 Ptrace/debugger               No (QEMU gdbstub)    No                 ptrace             ptrace, adb
-Multi-user accounts          No (root prompt is  Yes; /etc/passwd  Yes; /etc/passwd  Yes; shadow passwd,
-                             cosmetic, no login)  login/getty       login/getty        accounts, login
+Multi-user accounts          No (cosmetic root@  Yes; /etc/passwd  Yes; /etc/passwd  Yes; shadow passwd,
+                             prompt, no login)   login/getty        login/getty        accounts, login
 UID/GID, file permissions    No                   Yes (9-bit mode)   Yes (9-bit mode)   Yes (+ quotas)
 Setuid / chroot              No                   Setuid yes         Setuid yes         Yes (+ chroot)
-Filesystem type              Flash log FS (XS)    On-disk inode FS   On-disk inode FS   On-disk 4.3BSD FS
-Persistence                  Flash (best effort)  Disk               Disk               Disk, dump/restore
-FS size                     XS: 16 x 64 B log    14-char names;     Larger inode FS;   1 KB-class BSD FS,
-                             records; max 50 B    hierarchy, mount   larger files,      quotas, long names
-                             inline, 7-char names hard links         mount, links       (63 chars, path 256)
-Directories                  Root and /dev only;  mkdir/rmdir, full   mkdir/rmdir, full  Full hierarchy,
-                             no mkdir/rmdir       hierarchy          hierarchy          . and .., rename
+Filesystem type              V6-inspired 64 B     On-disk inode FS   On-disk inode FS   On-disk 4.3BSD FS
+                             record log FS
+Persistence                  Flash + RAM-backed   Disk               Disk               Disk, dump/restore
+                             QEMU media; best     effort/versioned
+FS size                      64 B records = 8 B   hierarchy, mount   larger files,      quotas, long names
+                             header + 56 B body; hierarchy, mount linked data, etc.   (63 chars, path
+                             1 KiB internal /home+/etc; separate /sd0 1 KiB (CH32)    256)
+                             or 4 KiB (QEMU); 1024 B max file; 7-char names; 28-char
+                             path; 7 dirents/record; inode ids 1..63 per media
+Directories                  Persistent dirs under  mkdir/rmdir, full  mkdir/rmdir, full  Full hierarchy,
+                             /home /etc /sd0,        hierarchy          hierarchy          . and .., rename
+                             mkdir/rmdir/rename;
+                             synthetic / and /dev
 Hard links / symlinks        No / No              Yes / No           Yes / No           Yes / Yes
-unlink/rename/stat/utimes    No / No / stat only  unlink only        unlink, stat       unlink, rename,
-                                                                                        stat, utimes, fsck
+unlink/rename/stat/utimes    Yes / Yes / Yes /    unlink only        unlink, stat       unlink, rename,
+                             No                                                         stat, utimes, fsck
 Open files per process       4 file slots (2..5)  20 files           20 files           Many; dup/fcntl/
                              + console fds (0/1)  per process        per process        flock/select
 Seek/append/truncate         sys_lseek SET/CUR/   lseek; append via  lseek; append,     lseek, truncate,
                              END; open TRUNC and  offset; truncate    O_TRUNC            ftruncate, append
                              persistent O_APPEND
 Pipes / FIFOs                Sequential stages    Pipes yes / no     Pipes yes / no     Pipes/FIFOs yes
-                             via alternating 32 B rings; no FIFO
+                             via alternating      FIFOs no           FIFOs no           FIFOs yes
+                             16 B rings; no FIFO
 IPC beyond pipes             Signals/wait only    Signals, pipes     Signals, pipes     Sockets (UNIX/INET),
                                                                                         pipes, flock, signals
 Networking                   None (netd/SLIP      None in kernel     None in kernel     TCP/IP, UDP, ICMP,
                              are future slots)    (UUCP over serial) (UUCP over serial) ARP, SLIP, Ethernet,
                                                                                         sockets, Ethernet
 Devices                      UART console via     TTY, disk/tape,    TTY, disk/tape,    TTY, pty, disks,
-                             /dev/ttyS0 (+aliases) char devices       char devices       tapes, Ethernet/SLIP,
+                             /dev/ttyS0 (+aliases) char devices      char devices       tapes, Ethernet/SLIP,
                              16 GPIO /dev files,                                         ioctl/fcntl/select
-                             ttyS1 stub; no disk
+                             ttyS1 stub; media
+                             backend via rv32ftl
 TTY/termios/pty              Raw ttyS0 console;   Basic tty          Basic tty          Full tty/pty, ioctl,
-                             no termios/pty
-                                                                                        terminal line discipline
+                             no termios/pty                                          terminal line discipline
 Time/date                    Tick counter (mcycle   Time-of-day clock  Time-of-day clock  Time-of-day, alarms,
                              /SysTick); no RTC      alarms, sleep      alarms, sleep      sleep, timers, cron/at
 Sleep/alarm/time syscalls    No                   sleep/alarm/time   sleep/alarm/time   sleep/setitimer/
                                                                                         gettimeofday
 Kernel threads/daemons       None                 Kernel-only,        Kernel-only,       Kernel-only; user
-                                                  no kernel threads   no kernel threads daemons (init, cron)
+                                                   no kernel threads   no kernel threads  daemons (init, cron)
 Loadable/ELF binaries        No (static kernel +  a.out overlay      a.out              a.out, shared text
                              built-in applets)
 mmap/shared memory           No                   No                 No                 Shared text; no
                                                                                         mmap (PDP-11)
-Shell                        Tiny tokenizer;      Thompson sh:       Bourne sh: vars,   sh + csh: job control,
-                             22 applet names;     pipes, "", &       control flow, env  scripts, functions
-                             < > >> | sequential, background; no     redirection,       aliases, history
-                             ; separated; no &&/  job control        no job control     (csh), quoting
-                             vars/env/globs/quotes
-Shell redirection            < > >> and | in      < > >> | &         < > >> | &;        < > >> | &, ||, &&,
-                             sequence; diagnostics                                     here-docs, grouping
-                             only on raw console
+Shell                        Tiny tokenizer; 15   Thompson sh:       Bourne sh: vars,   sh + csh: job control,
+                             command names; < >   pipes, "", &        control flow, env  scripts, functions
+                             | sequential pipes;  background; no     redirection, no    aliases, history
+                             >> and ; are literal job control         job control        (csh)
+                             words; no vars/env/
+                             globs/quotes
+Shell redirection            < > and | in         < > >> | &         < > >> | &;        < > >> | &, ||, &&,
+                             sequential stages;                                          here-docs, grouping
+                             diagnostics raw
+                             console
 Job control (fg/bg/Ctrl-Z)   No (signals ready,   No                 No                 Yes (4BSD job control)
                              shell hooks pending)
-Utilities                    ls pwd cd echo cat   ed, cc, as, ld,    ed, cc, as, ld,    Full 4.3BSD userland:
-                             cp wc head tail stat ~V6 tool set       richer V7 tools    vi, cc, make, tar,
-                             ps kill rm mv rename touch clear od dd                        awk, sed, ftp, telnet,
-                             grep exit; no ed                                              sendmail, UUCP, etc.
-Editor                       None yet (ed is next) ed                 ed (and v7 tools)  ed, ex/vi, more
+Utilities                    echo cd pwd ls cat   ed, cc, as, ld,    ed, cc, as, ld,    Full 4.3BSD userland:
+                             cp rm mv/rename       ~V6 tool set       richer V7 tools    vi, cc, make, tar,
+                             mkdir rmdir mount                                         awk, sed, ftp, telnet,
+                             umount ps kill; no                                        sendmail, UUCP, etc.
+                             touch/wc/head/tail/
+                             tail/stat/od/dd/grep/exit
+Editor                       None yet (ed is next) ed                ed (and v7 tools)  ed, ex/vi, more
 C compiler/toolchain         Cross GCC 12.2 C99   PDP-11 cc/as/ld    PDP-11 cc/as/ld    cc, libc, ANSI patches
-                             -Os -flto; no libc                     (pre-ANSI)         in later 2.11 patches
+                             RV32EC+Zicsr, -flto; (pre-ANSI)         (pre-ANSI)         in later 2.11 patches
+                             no libc/libgcc
 Scripting/languages          None                 sh command files   sh scripts         sh/csh, awk, sed,
                                                                                         Fortran/C, no Perl
 Environment variables        No                   No                 Yes (environ)      Yes
@@ -110,10 +124,11 @@ Process priorities/nice      No                   Yes                Yes        
 Resource limits/quotas       Fixed slots/memory   Per-user limits    Per-user limits    setrlimit, disk quotas
 Init/login/getty             No (boots to shell)  init/getty/login   init/getty/login   init/getty/login,
                                                                                         rc files, cron/at
-Boot media                   QEMU -kernel ELF /   RL/RK/RP disks,   Disk/tape          Disk/tape, network
+Boot media                   QEMU -kernel ELF /   RL/RK/RP disks,    Disk/tape          Disk/tape, network
                              CH32 flash           tape
-Test harness                 150 QEMU checks +     Not standardized   Not standardized   Not standardized
-                             CH32 compile/link
+Test harness                 306 QEMU/GDB/CH32    Not standardized   Not standardized   Not standardized
+                             checks; CH32
+                             compile/link only
 
 Notes and interpretation
 ------------------------
@@ -127,24 +142,25 @@ Notes and interpretation
   process groups, sessions and core dumps are absent.
 - rv32nix process creation is function-pointer spawn inside the kernel image,
   with no fork/exec, argv/envp or loadable user binaries. Its filesystem is
-  a persistent, best-effort XS flash log: 16 x 64 B blocks (1 KiB media),
-  50 B max inline file, 7-character names, 30-ID namespace (live objects
-  bounded by free blocks), flat root plus synthetic /dev (gpio0..gpio15,
-  ttyS0/aliases, ttyS1 stub), flat rm and mv/rename, and no persistent
-  subdirs, mkdir/rmdir, links, permissions, mount or filesystem block
-  device yet. Chunked 511 B files and GC/relocation are deferred.
+  a persistent, best-effort V6-inspired record log: 64 B records (8 B header
+  + 56 B payload), 1 KiB internal media shared by /home and /etc, separate
+  /sd0 media (QEMU 4 KiB, CH32 1 KiB), 1024 B max files in 56 B chunks,
+  7-character names, 28-character paths, inode ids 1..63 per media,
+  persistent directories with mkdir/rmdir, rewrite/remove/rename, mount and
+  umount, plus synthetic read-only / and /dev (gpio0..gpio15, ttyS0 and
+  aliases, ttyS1 stub). No permissions, hard/symbolic links, timestamps,
+  caching or GC/compaction exist yet; deferred work includes GC/relocation,
+  editor, shell job control and preemption.
 - V6/V7/2.11BSD had full preemptive multitasking, kernel/user separation,
   persistent disk filesystems, TTY/disk drivers and large native toolchains
   well before 2.11BSD added 4.3BSD networking, job control, long filenames,
   shadow passwords and chroot. rv32nix is closer in spirit to a tiny V6-like
   userland/kernel subset sized for a 16 KiB flash / 2 KiB SRAM MCU.
-- Closest near-term rv32nix gaps versus V6: background jobs, redirection
-  append/here-docs, fork/exec-style spawning with argv, user signal
-  handlers, job control shell wiring, mkdir/unlink/rename, full 511 B files
-  with GC, and a real editor.
-- Biggest gaps versus V7: honest file hierarchy/links/permissions, larger
-  process/descriptor model, environment/scripts, richer userland.
+- Closest near-term rv32nix gaps versus V6/V7: background job wiring with
+  job control, append redirection and here-docs, fork/exec-style spawning
+  with argv/env, user signal handlers, shell quoting/control flow/scripts,
+  an editor, and filesystem GC/links/permissions/larger volumes.
 - Biggest gaps versus 2.11BSD: sockets/TCP-IP networking, multi-user
-  security, PTYs/termios, disk/tape drivers, full BSD userland, virtual
+  security, PTYs/termios, disk/tape drivers, full BSD userland, and virtual
   address-space separation. Future rv32nix targets (slattach/netd,
   persistent storage, ed, preemption) are tracked in TODO.md.

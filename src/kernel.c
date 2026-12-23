@@ -25,25 +25,22 @@ void panic(const char *msg)
 static int range_ok(const void *ptr, int len, uintptr_t lo, uintptr_t hi)
 {
     uintptr_t a = (uintptr_t)ptr;
-    if (len < 0 || a < lo || a > hi)
-        return 0;
-    return (uintptr_t)len <= hi - a;
+    return len >= 0 && a >= lo && a <= hi &&
+           (uintptr_t)len <= hi - a;
 }
 
 static int is_ro_ptr(const char *s, int len)
 {
-    if (range_ok(s, len, (uintptr_t)&_stext, (uintptr_t)&_etext))
-        return 1;
-    return range_ok(s, len, (uintptr_t)&uctx,
+    return range_ok(s, len, (uintptr_t)&_stext, (uintptr_t)&_etext) ||
+           range_ok(s, len, (uintptr_t)&uctx,
                     (uintptr_t)&uctx + sizeof(struct uctx));
 }
 
 static int is_rw_ptr(void *s, int len)
 {
-    uintptr_t globals = (uintptr_t)&uctx.input_buffer;
-    if (range_ok(s, len, globals, (uintptr_t)&uctx + sizeof(struct uctx)))
-        return 1;
-    return proc_stack_ok(s, len);
+    return range_ok(s, len, (uintptr_t)&uctx.input_buffer,
+                    (uintptr_t)&uctx + sizeof(struct uctx)) ||
+           proc_stack_ok(s, len);
 }
 
 static int str_ok(const char *s, int max)
@@ -65,17 +62,6 @@ size_t strlen(const char *s)
     while (s[n] != '\0')
         n++;
     return n;
-}
-int strcmp(const char *a, const char *b)
-{
-    const unsigned char *ua = (const unsigned char *)a;
-    const unsigned char *ub = (const unsigned char *)b;
-    while (*ua != '\0' && *ua == *ub)
-    {
-        ua++;
-        ub++;
-    }
-    return *ua - *ub;
 }
 
 static void trap_halt(uint32_t cause, uint32_t mepc, uint32_t mtval)
@@ -134,22 +120,11 @@ int sys_open(const char *path, int flags)
 {
     int id;
     uint8_t *open = 0;
-    uint16_t of;
+    uint8_t of;
     int slot;
     sched(0);
     if (!str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
-    id = rv32fs_find(proc_current()->cwd, path, RV32FS_FILE);
-    if (id == -ENOENT && (flags & SYS_O_CREATE) != 0 && path[0] != '/')
-        id = rv32fs_create(proc_current()->cwd, path);
-    if (id < 0)
-        return id;
-    if ((flags & SYS_O_TRUNC) != 0 && !rv32fs_is_dev(id))
-    {
-        int trc = rv32fs_truncate(id);
-        if (trc < 0)
-            return trc;
-    }
     for (slot = 0; slot < PROC_MAX_FDS; slot++)
     {
         uint8_t *cand = &kctx.open_state[kctx.current_pid][slot][0];
@@ -161,20 +136,28 @@ int sys_open(const char *path, int flags)
     }
     if (open == 0)
         return -ENOSPC;
+    id = rv32fs_find(proc_current()->cwd, path, RV32FS_FILE);
+    if (id == -ENOENT && (flags & SYS_O_CREATE) != 0)
+        id = rv32fs_create(proc_current()->cwd, path);
+    if (id < 0)
+        return id;
+    if ((flags & SYS_O_TRUNC) != 0 && !rv32fs_is_dev(id))
+    {
+        int trc = rv32fs_truncate(id);
+        if (trc < 0)
+            return trc;
+    }
     of = RV32FS_OPEN_VALID;
     if (rv32fs_is_dev(id))
     {
-        of = (uint16_t)(of | RV32FS_OPEN_DEVICE);
+        of = (uint8_t)(of | RV32FS_OPEN_DEVICE);
         if (id >= RV32FS_DEV_TTYS0)
-            of = (uint16_t)(of | RV32FS_OPEN_TTY);
-        rv32fs_open_set(open, (uint8_t)rv32fs_dev_pin(id), of);
+            of = (uint8_t)(of | RV32FS_OPEN_TTY);
+        id = rv32fs_dev_pin(id);
     }
-    else
-    {
-        if ((flags & SYS_O_APPEND) != 0)
-            of = (uint16_t)(of | RV32FS_OPEN_APPEND);
-        rv32fs_open_set(open, (uint8_t)id, of);
-    }
+    else if ((flags & SYS_O_APPEND) != 0)
+        of = (uint8_t)(of | RV32FS_OPEN_APPEND);
+    rv32fs_open_set(open, (uint16_t)id, of);
     return SYS_FD_FIRST + slot;
 }
 
@@ -240,7 +223,7 @@ int sys_remove(const char *path)
             uint8_t *open = proc_open_state(pid, slot);
             if (open != 0 && rv32fs_open_valid(open) &&
                     (rv32fs_open_flags(open) & RV32FS_OPEN_DEVICE) == 0 &&
-                    rv32fs_open_id(open) == (uint8_t)id)
+                    rv32fs_open_id(open) == (uint16_t)id)
                 return -EBUSY;
         }
     }
@@ -255,7 +238,7 @@ int sys_rename(const char *oldpath, const char *newpath)
     if (!str_ok(oldpath, SYS_PATH_LEN) || !str_ok(newpath, SYS_PATH_LEN))
         return -EFAULT;
     cwd = proc_current()->cwd;
-    id = rv32fs_find(cwd, oldpath, RV32FS_FILE);
+    id = rv32fs_find(cwd, oldpath, RV32FS_ANY);
     if (id < 0)
         return id;
     return rv32fs_rename_path(cwd, id, newpath);
@@ -282,20 +265,19 @@ __attribute__((noinline)) static int con_write(const char *buf, int len)
     return len;
 }
 
-__attribute__((noinline)) static int sys_write_file(uint8_t *open, const char *buf, int len)
+static int sys_write_file(uint8_t *open, const char *buf, int len)
 {
-    uint16_t flags = rv32fs_open_flags(open);
-    int rc = rv32fs_write_at((int)rv32fs_open_id(open),
-                             (flags & RV32FS_OPEN_APPEND) != 0 ?
-                             -1 : (int)rv32fs_open_offset(open), buf, len);
-    if (rc < 0)
-        return rc;
-    if ((flags & RV32FS_OPEN_APPEND) == 0)
-        rv32fs_open_set_offset(open, (uint16_t)(rv32fs_open_offset(open) + (uint16_t)rc));
+    int off = (rv32fs_open_flags(open) & RV32FS_OPEN_APPEND) != 0 ?
+              -1 : (int)rv32fs_open_offset(open);
+    int rc = rv32fs_write_at((int)rv32fs_open_id(open), off, buf, len);
+    if (rc >= 0 && (rv32fs_open_flags(open) & RV32FS_OPEN_APPEND) == 0)
+        rv32fs_open_set_offset(open,
+                               (uint16_t)(rv32fs_open_offset(open) +
+                                          (uint16_t)rc));
     return rc;
 }
 
-__attribute__((noinline)) static int sys_write_fd(int fd, const char *buf, int len)
+static int sys_write_fd(int fd, const char *buf, int len)
 {
     uint8_t *open = fd_open_state(fd);
     uint16_t flags;
@@ -338,7 +320,7 @@ __attribute__((noinline)) int sys_read(int fd, char *buf, int len)
 {
     uint8_t *open;
     uint16_t flags;
-    uint8_t id;
+    int id;
     sched(0);
     if (len == 0)
         return 0;
@@ -354,29 +336,30 @@ __attribute__((noinline)) int sys_read(int fd, char *buf, int len)
         if (open == 0)
             return -EBADF;
         flags = rv32fs_open_flags(open);
-        id = rv32fs_open_id(open);
+        id = (int)rv32fs_open_id(open);
         if ((flags & RV32FS_OPEN_DEVICE) != 0)
         {
             if ((flags & RV32FS_OPEN_TTY) != 0)
             {
-                if ((int)id >= 17)
+                if (id >= 17)
                     return -ENODEV;
                 return con_read(buf, len);
             }
             if (rv32fs_open_offset(open) != 0)
                 return 0;
-            buf[0] = (char)('0' + hal_gpio_read((int)id));
+            buf[0] = (char)('0' + hal_gpio_read(id));
             rv32fs_open_set_offset(open, 1);
             return 1;
         }
-        n = rv32fs_read(id, (int)rv32fs_open_offset(open), buf, len);
-        if (n > 0)
-            rv32fs_open_set_offset(open,
-                                   (uint16_t)(rv32fs_open_offset(open) + (uint16_t)n));
+        {
+            uint16_t off = rv32fs_open_offset(open);
+            n = rv32fs_read(id, (int)off, buf, len);
+            if (n > 0)
+                rv32fs_open_set_offset(open, (uint16_t)(off + (uint16_t)n));
+        }
         return n;
     }
 }
-
 
 int sys_stat(const char *path, struct sys_stat *st)
 {
@@ -400,14 +383,15 @@ int sys_ps_info(int index)
                  ((uint32_t)p->status << 16));
 }
 
-__attribute__((noinline)) int sys_readdir(const char *path, int index, char *name, int name_len, int *is_dir)
+int sys_readdir(const char *path, int index, char *name, int name_len, struct sys_stat *st)
 {
     struct proc *p = proc_current();
     int dir_inum;
     sched(0);
     if (name == 0 || name_len <= 0)
         return -EINVAL;
-    if (!is_rw_ptr(name, name_len) || (is_dir && !is_rw_ptr(is_dir, (int)sizeof(*is_dir))))
+    if (!is_rw_ptr(name, name_len) ||
+            (st != 0 && !is_rw_ptr(st, (int)sizeof(*st))))
         return -EFAULT;
     if (path != 0 && path[0] != '\0' && !str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
@@ -417,24 +401,21 @@ __attribute__((noinline)) int sys_readdir(const char *path, int index, char *nam
         dir_inum = rv32fs_find(proc_current()->cwd, path, RV32FS_DIR);
     if (dir_inum < 0)
         return dir_inum;
-    return rv32fs_readdir(dir_inum, index, name, name_len, is_dir);
+    return rv32fs_readdir(dir_inum, index, name, name_len, st);
 }
 
 int sys_chdir(const char *path)
 {
     struct proc *p = proc_current();
-    int id = RV32FS_ROOT_INUM;
+    int id = RV32FS_ROOT_NODE;
     sched(0);
     if (path != 0 && path[0] != '\0')
     {
         if (!str_ok(path, SYS_PATH_LEN))
             return -EFAULT;
-        if (strcmp(path, "..") != 0)
-        {
-            id = rv32fs_find(p->cwd, path, RV32FS_DIR);
-            if (id < 0)
-                return -ENOENT;
-        }
+        id = rv32fs_find(p->cwd, path, RV32FS_DIR);
+        if (id < 0)
+            return -ENOENT;
     }
     p->cwd = (uint8_t)id;
     return 0;
@@ -447,8 +428,39 @@ int sys_getcwd(char *buf, int len)
         return -EINVAL;
     if (!is_rw_ptr(buf, len))
         return -EFAULT;
-    rv32fs_dir_name(proc_current()->cwd, buf, len);
-    return 0;
+    return rv32fs_getcwd(proc_current()->cwd, buf, len);
+}
+
+int sys_mount(const char *path)
+{
+    sched(0);
+    if (path != 0 && !str_ok(path, SYS_PATH_LEN))
+        return -EFAULT;
+    return rv32fs_mount(path);
+}
+
+int sys_umount(const char *path)
+{
+    sched(0);
+    if (path != 0 && !str_ok(path, SYS_PATH_LEN))
+        return -EFAULT;
+    return rv32fs_umount(path);
+}
+
+int sys_mkdir(const char *path)
+{
+    sched(0);
+    if (!str_ok(path, SYS_PATH_LEN))
+        return -EFAULT;
+    return rv32fs_mkdir(proc_current()->cwd, path);
+}
+
+int sys_rmdir(const char *path)
+{
+    sched(0);
+    if (!str_ok(path, SYS_PATH_LEN))
+        return -EFAULT;
+    return rv32fs_rmdir(proc_current()->cwd, path);
 }
 
 int sys_spawn(void (*entry)(void))
@@ -487,7 +499,7 @@ int main(void)
     hal_init();
     if (rv32fs_init() != 0)
         panic("fs init failed");
-    proc_init(RV32FS_ROOT_INUM);
+    proc_init(RV32FS_ROOT_NODE);
     userland_run();
     return 0;
 }

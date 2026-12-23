@@ -3,59 +3,64 @@
 
 int applet_cat(int argc)
 {
-    uctx.tool.cat.number = 0;
-    uctx.tool.cat.start = 1;
-    uctx.tool.cat.line = 0;
-    uctx.tool.cat.new_line = 1;
+    struct cat_state *cat = &uctx.tool.cat;
+    cat->line = 0;
+    cat->number = 0;
+    cat->new_line = 1;
+    cat->start = 1;
     if (argc > 1 && scmp(u_arg(1), "-n") == 0)
     {
-        uctx.tool.cat.number = 1;
-        uctx.tool.cat.start = 2;
+        cat->number = 1;
+        cat->start = 2;
     }
-    uctx.tool.cat.stdin_mode = uctx.tool.cat.start >= argc ? 1 : 0;
-    if (uctx.tool.cat.stdin_mode != 0 && (int)uctx.in_fd == SYS_FD_STDIN)
+    cat->stdin_mode = cat->start >= argc;
+    if (cat->stdin_mode != 0 &&
+            (int)uctx.in_fd == SYS_FD_STDIN)
     {
         uusage(u_arg(0));
         return -1;
     }
     for (;;)
     {
-        uctx.tool.cat.fd = -1;
-        if (uctx.tool.cat.stdin_mode == 0)
+        cat->fd = -1;
+        cat->ch = '\n';
+        if (cat->stdin_mode == 0)
         {
-            uctx.tool.cat.fd = sys_open(u_arg(uctx.tool.cat.start), SYS_O_READ);
-            if (uctx.tool.cat.fd < 0)
+            cat->fd = sys_open(u_arg(cat->start),
+                               SYS_O_READ);
+            if (cat->fd < 0)
                 u_error(U_DIAG_NOT_FOUND);
         }
-        if (uctx.tool.cat.stdin_mode != 0 || uctx.tool.cat.fd >= 0)
+        if (cat->stdin_mode != 0 || cat->fd >= 0)
         {
-            uctx.tool.cat.ch = 0;
-            while (u_read_byte(uctx.tool.cat.fd, &uctx.tool.cat.ch) > 0)
+            while (u_read_byte(cat->fd, &cat->ch) > 0)
             {
-                if (uctx.tool.cat.number != 0 && uctx.tool.cat.new_line != 0)
+                if (cat->number != 0 &&
+                        cat->new_line != 0)
                 {
-                    uctx.tool.cat.line++;
-                    put_u16(uctx.tool.cat.line);
+                    cat->line++;
+                    put_u16((int)cat->line);
                     uout_write("\t", 1);
-                    uctx.tool.cat.new_line = 0;
+                    cat->new_line = 0;
                 }
-                uout_write(&uctx.tool.cat.ch, 1);
-                if (uctx.tool.cat.number != 0 && uctx.tool.cat.ch == '\n')
-                    uctx.tool.cat.new_line = 1;
+                uout_write(&cat->ch, 1);
+                if (cat->number != 0 &&
+                        cat->ch == '\n')
+                    cat->new_line = 1;
             }
-            if (uctx.tool.cat.ch != '\n')
+            if (cat->ch != '\n')
             {
                 unewline();
-                if (uctx.tool.cat.number != 0)
-                    uctx.tool.cat.new_line = 1;
+                if (cat->number != 0)
+                    cat->new_line = 1;
             }
-            if (uctx.tool.cat.fd >= 0)
-                sys_close(uctx.tool.cat.fd);
+            if (cat->fd >= 0)
+                sys_close(cat->fd);
         }
-        if (uctx.tool.cat.stdin_mode != 0)
+        if (cat->stdin_mode != 0)
             break;
-        uctx.tool.cat.start++;
-        if (uctx.tool.cat.start >= argc)
+        cat->start++;
+        if (cat->start >= argc)
             break;
     }
     return 0;

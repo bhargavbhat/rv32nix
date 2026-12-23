@@ -8,165 +8,226 @@ outer layers:
   core:     src/*.c, src/*.h (kernel, process, rv32fs, userland)
   ISA:      src/isa.h + selected src/isa/<isa>/ (CPU primitives, context
             switch, trap entry, startup assembly)
-  board:    src/board/<board>/ (HAL callbacks, memory-map linker script)
-Core C/H files contain no inline assembly. All assembly and inline asm lives
-under src/isa/ and src/board/. Build selection chooses one ISA and one board
-so unused backends are never compiled or linked.
+  board:    src/board/<board>/ (HAL callbacks, media descriptors, linker
+            script)
+Core C/H files contain no inline assembly. All assembly and inline asm
+lives under src/isa/ and src/board/. Build selection chooses one ISA and
+one board so unused backends are never compiled or linked.
 
 Canonical layout references
 ---------------------------
-- Memory map, context layout and measured sizes: docs/build.txt
-- Scheduler, signals, stacks and quantum: docs/process.txt
+- Memory map, context layout, measured sizes: docs/build.txt
+- Scheduler, signals, stacks and timer: docs/process.txt
 - Syscall/pointer-check/trap contracts: docs/kernel.txt
-- Filesystem API and limits: docs/rv32fs.txt (media seam: docs/rv32ftl.txt)
+- Filesystem API and limits: docs/rv32fs.txt (geometry:
+  docs/rv32fsgeom.txt; media seam: docs/rv32ftl.txt)
+- Userland/shell/applets: docs/userland.txt; GPIO/backend details:
+  docs/GPIO.txt
 This file is the canonical description of the ISA, board and linker seams.
 
 ISA seam (src/isa.h, src/isa/<isa>/)
 ------------------------------------
-src/isa.h includes "isa_impl.h" from the selected ISA directory, which must
-provide:
-  enum ISA_STACK_ALIGN          stack/context alignment requirement (bytes)
-  isa_read_sp()                 current stack pointer as uintptr_t
-  isa_read_cycle()              free-running cycle/tick counter (for QEMU
-                                timer jitter; may map to mcycle or equivalent)
-  isa_ctx_init(top, entry)      writes the initial saved context at stack_top
-                                and returns the number of 4-byte words used
-                                from the top to the initial saved sp
-  isa_ctx_switch(old_sp4, base, new_sp)
-                                save callee state, store sp offset/4 into
-                                *old_sp4, switch sp to new_sp, restore, ret
-  isa_proc_trampoline()         first-entry trampoline: call entry, then
-                                proc_exit(0) forever
-  isa_trap_cause()              raw trap/interrupt cause value
-  isa_trap_epc()                fault/interrupted instruction address
-  isa_trap_info_word()          optional extra fault info (0 on targets
-                                without it)
-  isa_trap_is_irq(cause)        nonzero if cause is an interrupt
-  isa_trap_code(cause)          interrupt code passed to HAL timer_irq()
-The RISC-V E/Zicsr implementation is src/isa/riscv/isa_impl.h, with startup,
-trap and context-switch assembly in start.s, trap.s and switch.s. Trap entry
-swaps to the dedicated interrupt stack, saves the interrupted context, calls
-the core trap_handler() with no arguments, restores and returns. The core
-trap_handler() reads cause/pc/info through the ISA helpers, offers timer IRQs
-to the HAL, and halts on faults. ISA trap/start files must preserve the
-linker symbol contract below.
+src/isa.h includes "isa_impl.h" from the selected ISA directory, which
+provides:
+  enum ISA_STACK_ALIGN               stack/context alignment (4 on RV32)
+  isa_read_sp()                      current sp as uintptr_t
+  isa_read_cycle()                   free-running cycle counter (mcycle)
+  isa_ctx_init(top, entry)           writes initial saved frame at
+                                     stack_top and returns 3 (words used
+                                     from top to initial sp)
+  isa_ctx_switch(old_sp4, stack_base, new_sp)
+                                     saves ra/s0/s1 on old stack, stores
+                                     old sp offset from stack_base / 4
+                                     into *old_sp4, switches to new_sp,
+                                     restores, returns
+  isa_proc_trampoline()              calls entry (s0), then proc_exit(0)
+  isa_trap_cause()                   raw mcause
+  isa_trap_epc()                     mepc
+  isa_trap_info_word()               mtval
+  isa_trap_is_irq(cause)             nonzero for interrupt (sign bit)
+  isa_trap_code(cause)               low 8 bits of cause for
+                                     hal->timer_irq()
+The RISC-V E/Zicsr implementation is src/isa/riscv/isa_impl.h, with
+startup, trap and context-switch assembly in start.s, trap.s and switch.s.
+trap_entry swaps sp with mscratch (_istack_top), reserves a 64 B frame,
+saves x1 and x3..x15 plus the interrupted sp in the frame, checks sp >=
+_istack_bottom (else trap_bad infinite loop), calls trap_handler() with no
+arguments, restores registers/frame, swaps sp back and executes mret.
+The core trap_handler() reads cause/pc/info via ISA helpers, offers timer
+IRQs to the HAL (if is_irq && kctx.hal->timer_irq(code) returns 1,
+increments irq_count and sets need_sched=1 and returns), otherwise calls
+trap_halt() printing "trap <cause> 0x<mepc> 0x<mtval>\r\n" and idles.
+ISA trap/start files must preserve the linker symbol contract below.
+switch.s also defines __riscv_save_0..2 / __riscv_restore_0..2 helper
+prologues used by -msave-restore builds; stack estimates account for the
+matching helper frame sizes.
 
 Stack contract
 --------------
-- Stack sizes and layout are in struct uctx (src/userland.h): shell stack
-  112 B, one background stack 64 B, input_buffer, arg_off, tool union and
-  two 32 B pipeline rings (320 B total).
-- `sp4` in struct proc is an offset from the owning stack base in 4-byte
-  words. Stack usage is not measured on target at all (no painting, no
-  watermark, no sched-entry check): QEMU tests estimate worst-case stack
-  statically from objdump frames + call graph and gate it at the shell
-  stack size. Runtime safety is the physical SRAM edges (shell stack at
-  SRAM base faults on overflow on CH32), the sp4 switch sanity panic, the
-  trap-entry istack underflow check, and linker asserts.
-  Stacks must therefore be 4-byte addressable and at most 1020 B; keep sizes
-  aligned to ISA_STACK_ALIGN (compile-time assert checks shell/bg sizes).
-- Stack grows downward on supported targets. On CH32 the shell stack starts
-  at SRAM base, so downward overflow faults; on QEMU there is no fault at
-  the window edge, so tests rely on the static stack estimate gate and
-  linker asserts.
-- Interrupt stack is separate (mscratch swap on RISC-V) and has a lower-bound
-  check in trap entry; core never runs on a process stack during a trap.
-- Userland pointers are validated by pointer checks, not hardware MMU:
-  read-only arguments = text/rodata or uctx; writable arguments = caller's
-  own stack slot (proc_stack_ok) or uctx globals starting at input_buffer;
-  K/kctx is never valid. Keep this rule when adding syscalls.
+- Stack sizes/layout are in struct uctx (src/userland.h): shell stack
+  264 B (SHELL_STACK_SIZE/4 = 66 words), one background stack 24 B
+  (PROC_STACK_SIZE/4 = 6 words), input_buffer[32], arg_off[5],
+  num_buf[4], parser/stream fields, padding, tool union 32 B and two
+  16 B pipeline rings; sizeof(struct uctx) == 408 B (static assert and
+  test layout checks).
+- sp4 in struct proc is a byte offset from the owning stack base in
+  4-byte words. Stack usage is not measured on target at all (no painting,
+  no watermark, no sched-entry check): QEMU/CH32 tests estimate worst-case
+  stack statically from objdump frames + call graph (including
+  save/restore helper frames) and gate both ELFs: main 168/264 B and trap
+  92/136 B currently. Runtime safety is the physical SRAM edges on CH32
+  (shell stack starts at SRAM base, downward overflow faults), linker
+  region asserts, the trap-entry istack lower-bound check, and static
+  gates.
+- Stacks must be 4-byte addressable and fit in uint8_t sp4 units
+  (<=255 words); static asserts check alignment and shell/bg sizes.
+- Stack grows downward on supported targets. On QEMU the 2 KB window is
+  not a hardware fault boundary; tests rely on static stack estimates and
+  linker asserts. Interrupt stack is separate (mscratch swap on RISC-V),
+  has a lower-bound check at trap entry, and core never runs on a process
+  stack during a trap.
+- Userland pointers are validated by code checks, not MMU: read-only
+  arguments = text/rodata [_stext,_etext) or entire uctx
+  [&uctx,&uctx+408); writable arguments = uctx from input_buffer to end
+  of uctx, or the current process's own stack slot via proc_stack_ok();
+  kctx/K are never valid. Keep these rules when adding syscalls.
 
 HAL / board seam (src/hal.h, src/hal_core.h, src/board/<board>/)
 ----------------------------------------------------------------
 src/hal.h is a pure interface (no kctx/kernel includes, no asm):
-  - constants: MAX_PINS, GPIO mode/level enums, HAL_QUANTUM_MS
-  - struct hal_ops: console_init, console_putc, console_getc, ticks,
-    quantum_ticks, timer_enable (may be NULL for poll-only), timer_irq(code),
-    gpio_configure, gpio_write, gpio_read, gpio_valid
-  - `extern const struct hal_ops hal_ops;`
-The selected board HAL file defines `const struct hal_ops hal_ops` using C99
-designated initializers and exports only that symbol. hal.c sets
-`kctx.hal = &hal_ops` and runs console_init + timer_enable once; there is no
-HAL_PLATFORM switch in core and both boards are never linked together.
-src/hal_core.h holds kctx-aware inline wrappers used by core code
-(hal_console_putc/getc, hal_ticks, GPIO wrappers, hal_gpio_valid).
-Board scratch state (QEMU packed nibble GPIO, CH32 tick/flag state) lives in
-`kctx.hal_state[2]` (8 B, board-defined layout); boards include kctx.h only
-for that state and board address helpers in hal.h.
+  - constants: HAL_QUANTUM_MS=1, MAX_PINS=16, GPIO_LOW/HIGH,
+    GPIO_INPUT/OUTPUT/INPUT_PULLUP
+  - struct hal_ops:
+      console_init(), console_putc(c), console_getc()
+      ticks(), quantum_ticks
+      timer_enable() (may be NULL for unused/unavailable timer)
+      timer_irq(code) (returns 1 if handled)
+      gpio_configure(pin,mode), gpio_write(pin,value), gpio_read(pin),
+      gpio_valid(pin)
+  - extern const struct hal_ops hal_ops;
+The selected board HAL file defines one `const struct hal_ops hal_ops`
+with C99 designated initializers and exports rv32fs_media/rv32sd_media
+media descriptors for FTL backends as needed. hal.c binds
+`kctx.hal = &hal_ops`, runs console_init(), and calls timer_enable() if
+non-NULL. There is no HAL_PLATFORM switch in core; Makefile picks one
+board C file and linker script.
+src/hal_core.h holds kctx-aware inline wrappers used by core code:
+hal_console_putc/getc, hal_gpio_configure/write/read/valid, hal_ticks;
+wrappers null-check kctx.hal and pin validity. Board scratch state lives
+in `kctx.hal_state[2]` (8 B, board-defined layout): QEMU packs 16 GPIO
+pins as nibbles in the 8 bytes at kctx offset 4; CH32 uses hal_state[0]
+as accumulated SysTick base ticks and hal_state[1] as started/irq flags.
 
 Ticks and timer interrupts
 --------------------------
-`ticks()` returns a free-running 32-bit counter modulo 2^32 (unsigned
-subtraction must wrap safely). `quantum_ticks` is the number of ticks in one
-HAL_QUANTUM_MS (1 ms) slice; the scheduler uses it only for poll-only boards.
-If timer_enable is non-NULL, core sets sched_quantum = 0 (IRQ-driven sentinel)
-and expects timer_enable + timer_irq: timer_irq(code) must identify/rearm the
-timer and return 1 if it handled the interrupt; core then increments
-irq_count and sets need_sched for the next sched() point.
-Hardware IRQ setup belongs in board HAL code or ISA trap entry, never core.
+HAL_QUANTUM_MS = 1 ms. hal_ops.timer_enable() if present programs the
+board timer interrupt; timer_irq(code) must identify/rearm the timer and
+return 1 if handled. Core trap_handler on handled IRQ increments
+irq_count and sets need_sched=1; current sched() switches at syscall/
+yield/blocking-read/exit points, not from inside the trap handler.
+  QEMU: CLINT mtimecmp = mtime + 10000 * HAL_QUANTUM_MS (10 MHz timer
+        1 ms), MTIP code 7; timer_irq rearms and returns 1; timer_enable
+        sets mie.MTIE and mstatus bit 3; ticks() returns mcycle;
+        quantum_ticks descriptor = 2200000.
+  CH32: SysTick clocked HCLK/8 (48 MHz/8 = 6 MHz), CMP=5999; PFIC IRQ 12;
+        timer_enable starts SysTick with interrupt + STRE, sets PFIC
+        IENR0 bit12, csrs mie.STIE and mstatus bit3; timer_irq adds 6000
+        to hal_state[0], clears SysTick SR and PFIC pending bit12;
+        ticks() = hal_state[0] + CNT; quantum_ticks = 6000. Compile/link
+        verified only, not hardware-run.
+Hardware IRQ register setup belongs in board HAL code or ISA trap entry,
+never core.
 
 Linker and startup symbol contract
----------------------------------
+----------------------------------
 Each board linker script must define and start.s must honor:
-  _text/_stext/_etext        code + rodata bounds for pointer/spawn checks
-  _sidata/_sdata/_edata      initialized data load/copy range
-  _bss_start/_bss_end        zeroed kernel .bss (contains kctx)
-  _proc_bss_start/_proc_bss_end  zeroed U region (.ubss contains uctx)
-  _kernel_start/_kernel_end  K region bounds (istack + kctx)
-  _proc_start/_proc_end      U region bounds (uctx)
-  _stack_bottom/_stack_top   shell stack base and top; start.s loads sp
-  _istack_bottom/_istack_top interrupt stack base/top; trap entry uses top
-  _gp                        RISC-V small-data base (within +/-2 KB of data)
-Current layout (both CH32 and QEMU's 2 KB window): U region 320 B at bottom
-(uctx), unlinked gap, K region 192 B at top (istack 96 B + kctx 96 B). start.s
-clears .bss and .proc_bss, loads sp/gp and trap state, sets ISA trap vector,
-then calls main(). The linker script asserts exact region/placement bounds;
-core static asserts check struct sizes/offsets and pointer size == 4. GP
-small-data relaxation is intentionally not enabled (gp is in RAM while
-rodata/text are in flash, causing out-of-range GPREL relocations).
+  _stext/_etext            code + rodata bounds (pointer/spawn checks)
+  _sidata/_sdata/_edata    initialized data load/copy range
+  _bss_start/_bss_end      zeroed kernel .bss (contains kctx)
+  _proc_bss_start/_proc_bss_end zeroed U region (.ubss contains uctx)
+  _kernel_start/_kernel_end K region bounds (istack + fs_media_cur + kctx)
+  _proc_start/_proc_end    U region bounds (uctx)
+  _stack_bottom/_stack_top shell stack base and top (_stack_bottom +
+                           264); start.s loads sp = _stack_top
+  _istack_bottom/_istack_top interrupt stack base/top (136 B; trap entry
+                           uses _istack_top via mscratch)
+  _storage_start/_storage_end internal 1 KiB media region
+  _sd_start/_sd_end        SD media region
+  _gp/__global_pointer$    RISC-V small-data base (proc_ram + 0x400)
+Current maps:
+  QEMU (qemu.ld): rom 64K @0x80000000; storage NOLOAD 1024 B @0x80010000;
+    sdstore NOLOAD 4096 B @0x80010400; proc_ram 408 B @0x80008000;
+    kernel_ram 256 B capacity @0x80008680 (linked use 232 B).
+  CH32 (ch32v003.ld): flash 14336 B @0x0000; sdstore NOLOAD 1024 B
+    @0x3800; storage NOLOAD 1024 B @0x3c00; proc_ram 408 B @0x20000000;
+    kernel_ram 256 B capacity @0x20000680 (linked use 232 B).
+start.s sets gp=_gp, sp=_stack_top, mscratch=_istack_top,
+mtvec=trap_entry, mie=0; copies .data from _sidata; clears .bss and
+.proc_bss; calls main(). Linker scripts assert exact media/page regions,
+region capacities (<=408 U, <=256 K), stack base at proc_ram origin,
+_bss_start == _istack_top, and on CH32 _etext <= 0x3800. Core static asserts
+check struct sizes/offsets and pointer size == 4. GP-relative relaxation
+is intentionally not enabled (gp is in RAM while rodata/text are in
+flash, which caused out-of-range GPREL relocations for hal_ops/strings).
 
 Build/board selection
 ---------------------
-Makefile variables select architecture and board:
+Makefile variables select ISA and board:
   make                       default: ISA=riscv BOARD=qemu-riscv32
+  make ch32                  make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
   make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
-  make ch32                  convenience CH32 build target
-  make test                  QEMU+CH32 stack/metrics suite (150 checks);
-                             build_ch32_metrics uses Makefile ch32 path in a
-                             temp BUILD_DIR
-FORMAT_SRCS uses wildcards over core, ISA and board C/H files. ISA flags,
-linker script and board HAL C file are selected per ISA/BOARD; adding ARM
-or MIPS means adding isa/<isa>/ and board/<board>/ plus a Makefile branch.
+  make test                  full 306-check QEMU+GDB/CH32 metrics/stack
+                             suite; builds temporary CH32 ELF
+ARCHFLAGS = -march=rv32ec_zicsr -mabi=ilp32e -msmall-data-limit=512 -mrelax
+OPTFLAGS  = QEMU: -Os -msave-restore -fno-expensive-optimizations
+            CH32: -Oz -fconserve-stack -msave-restore
+                  -fno-expensive-optimizations
+CFLAGS add strict C99 warnings (incl -Wstack-usage=96
+-Wframe-larger-than=96), -ffreestanding, -fno-builtin, -flto, section
+flags, include paths. LDFLAGS is a single -nostdlib link line with
+-Wl,--gc-sections -Wl,--relax -flto and no libc/libgcc/libm archives.
+FORMAT_SRCS wildcards core/ISA/board C/H files; .astylerc is Allman style
+with astyle. Adding an ISA or board means adding src/isa/<isa>/ and
+src/board/<board>/ plus a Makefile branch; keep core clean of macros,
+comments, inline asm and preprocessor conditionals.
 
 Porting checklist (ARM, MIPS, new board)
 ----------------------------------------
-1. Add src/isa/<isa>/isa_impl.h implementing the ISA seam; add ISA startup
-   and context/trap assembly (or C/asm) in that directory. Define
-   ISA_STACK_ALIGN and ensure 4-byte sp4 offsets can represent stack frames.
-2. Add src/board/<board>/ with a linker script honoring the symbol contract
-   and a HAL C file defining `hal_ops` (designated initializers) for console,
-   ticks, timer and GPIO (gpio_valid returns valid pin range; timer_irq uses
-   that ISA's IRQ codes). Board memory map must keep K and U sized/aligned and
-   separate the process stack region from kctx; update reserved offsets only
-   via static asserts and docs/build.
-3. Teach the Makefile one ISA/BOARD branch: compiler/arch flags, linker
-   script, board/ISA source lists, and any explicit freestanding runtime
-   (the RISC-V build currently links none). Do not add #define/#ifdef in
-   C/H; use include-path-selected headers.
+1. Add src/isa/<isa>/isa_impl.h implementing the ISA seam and startup/
+   trap/context-switch assembly in that directory. Define ISA_STACK_ALIGN
+   and ensure 4-byte sp4 offsets can represent stack frames.
+2. Add src/board/<board>/ with a linker script honoring the symbol
+   contract and a HAL C file defining hal_ops with C99 initializers plus
+   rv32fs_media (and rv32sd_media if applicable) descriptors; supply
+   console/ticks/timer/GPIO callbacks and valid-pin checks. Keep K/U
+   region sizes/aligned and media regions disjoint; update static
+   asserts/docs if layout changes.
+3. Teach the Makefile the ISA/BOARD branch: compiler/arch flags, linker
+   script, board/ISA source lists, and runtime if needed (RISC-V links no
+   library runtime today). Do not add #define/#ifdef in C/H; use
+   include-path-selected headers and enums.
 4. Verify: format/check-format; warning-free build; struct size/offset
-   asserts; region asserts; no inline asm outside src/isa and src/board; no
-   mul/div/rem instructions or libgcc/arithmetic symbols; no 64-bit or
-   floating-point types; run the QEMU suite (and a target test harness if
-   hardware/emulator available).
-5. Update docs/build.txt and docs/tests.txt if measured sizes or harness
-   details change; keep docs <=300-400 lines and avoid duplicated maps.
+   asserts; linker region asserts; no inline asm outside src/isa and
+   src/board; no mul/div/rem instructions or libgcc/arithmetic symbols; no
+   64-bit/float types; run the QEMU suite and static CH32 metrics/stack
+   gate (or hardware harness if available).
+5. Update docs/build.txt, docs/tests.txt, docs/porting.txt and other
+   module docs if sizes, offsets, harness details or behavior change;
+   keep docs clear and avoid duplicated maps.
 
 Test/tooling notes
 ------------------
 test/qemu_gdb.py is QEMU-specific and uses hardcoded kctx field offsets
-(procs@24 stride7, irq_count@20, open_state@38, GpioProbe nibble-packed
-hal_state@4); keep C offset asserts in kctx.h synchronized. CH32 build is
-compile/link-only today (no hardware run). QEMU's 2 KB window is a layout
-convention, not a hardware fault boundary; CH32 SRAM edges are physical.
-Soft flash gate is 10 KiB; current CH32 build (14060 B) overruns it by 3820 B
-under the 15,360 B hard cap (1300 B margin, 1 KiB storage reserve).
+consistent with kctx.h static asserts:
+  procs@16 stride 8 B; open_state@32 (3 B per slot); irq_count@12;
+  GpioProbe hal_state@4 nibble-packed; proc pending@19/blocked@20/
+  state@21/status@22 within slot.
+test/test_rv32nix.py scratch/harness notes: gdbstub polls 0.05 s; avoid
+multi-call storage scratch probes touching FS media (use shell scenarios
+for FS limits). CH32 is compile/link-verified only, not run on hardware;
+QEMU's memory window is a layout convention, not a hardware fault
+boundary. Current gates: text <= 12288 B both targets (QEMU 11956 B,
+CH32 12092 B; margins 332 B and 196 B), linked SRAM == 640 B both (U 408,
+K used 232: istack 136 + fs_media_cur 4 + kctx 92; .bss 96), static stack
+est main 168/264 B and trap 92/136 B. CH32 flash region is 14336 B
+(0x3800) with 1 KiB sdstore + 1 KiB storage; 2 KiB storage reserved.

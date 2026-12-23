@@ -4,20 +4,26 @@ GPIO PINS AND TESTS
 Overview
 --------
 GPIO is accessed through the abstract pin range 0..15 (MAX_PINS = 16).
-Userland never touches GPIO registers directly: each pin appears as a device
-file /dev/gpioN (N = 0..15) via generated device names in rv32fs.c, handled
-by kernel syscalls and the active HAL backend.
+Userland never touches GPIO registers directly: each pin appears as a
+device file /dev/gpioN (N = 0..15) via generated device names in rv32fs.c,
+handled by kernel syscalls and the active HAL backend.
 
 Shell usage:
-  echo 1 > gpio2        configure pin output and drive HIGH (in /dev)
-  echo 0 > gpio2        configure pin output and drive LOW
-  echo 1 > /dev/gpio13  absolute path form
-  cat gpio2             read status: output latch value 0/1
-  cat < gpio2           same read via input redirection
-  cat /dev/gpio7        read input level for an input-configured pin
-The kernel sys_write on a device fd calls hal_gpio_configure(pin, GPIO_OUTPUT)
-and hal_gpio_write(pin, HIGH if first byte is '1' else LOW). sys_read returns
-ASCII '0' or '1' from hal_gpio_read(pin).
+  echo 1 > /dev/gpio2     configure pin output and drive HIGH
+  echo 0 > /dev/gpio2     configure pin output and drive LOW
+  cat /dev/gpio2          read status: output latch value 0/1
+  echo 1 > /dev/gpio13    absolute path form
+  cat < /dev/gpio2        input redirection read
+  cat /dev/gpio7          read input level for an input-configured pin
+  (Relative names like `echo 1 > gpio2` work after `cd /dev`; the tests
+  use absolute /dev/... paths.)
+The kernel sys_write on a device fd at offset 0 calls
+hal_gpio_configure(pin, GPIO_OUTPUT); if the first byte is '1' it calls
+hal_gpio_write(pin, GPIO_HIGH) else GPIO_LOW and marks offset 1; later
+writes ignore data and return len. sys_read at offset 0 returns one ASCII
+'0' or '1' from hal_gpio_read(pin) and marks offset 1; further reads
+return 0. /dev/gpio0..15 share the same kernel device path; CH32 pin15 is
+unmapped/invalid and skipped from /dev listings.
 
 Abstract pin modes (hal.h)
 --------------------------
@@ -25,13 +31,18 @@ COMMON:
   GPIO_LOW = 0, GPIO_HIGH = 1
   GPIO_INPUT = 0, GPIO_OUTPUT = 1, GPIO_INPUT_PULLUP = 2
   MAX_PINS = 16
+hal_ops callbacks: gpio_configure(pin,mode), gpio_write(pin,value),
+gpio_read(pin), gpio_valid(pin). hal_gpio_valid_pin(pin) checks 0..15 and
+the HAL gpio wrappers in hal_core.h also check kctx.hal and gpio_valid
+before dispatching.
 
 WCH CH32V003 backend pin map
------------------------------
+----------------------------
 src/board/ch32v003/hal_ch32v003.c maps abstract pins in ch32_pin_loc():
-pins 0..1 -> GPIOA bits 1..2, pins 2..9 -> GPIOC bits 0..7, pins 10..14 ->
-GPIOD bits 0..4, pin 15 returns 0 (no-op). The abstract pin numbers map
-to physical port bits as follows:
+pins 0..1 -> GPIOA bits 1..2 (PA1,PA2), pins 2..9 -> GPIOC bits 0..7
+(PC0..PC7), pins 10..14 -> GPIOD bits 0..4 (PD0..PD4), pin 15 returns 0
+(unmapped/invalid; ch32_gpio_valid returns false and config/write/read
+no-op). Physical port bit map:
 
   abstract pin   CH32V003 port/bit   notes
   ------------   -----------------   --------------------------------------
@@ -50,7 +61,7 @@ to physical port bits as follows:
      12          PD2                 normal GPIO
      13          PD3                 normal GPIO
      14          PD4                 normal GPIO
-     15          none ({0,0})        unmapped: configure/write/read no-ops
+     15          none ({0,0})        unmapped: invalid/configure/write/read no-op
   (PD5 and PD6 are reserved for USART1 console TX/RX; do not use for GPIO.)
   Pin numbers are abstract HAL numbering, not physical IC package pin numbers;
   adjust ch32_pin_loc for the carrier board in use.
@@ -71,14 +82,14 @@ CH32V003 port bases and register behavior:
     GPIO_INPUT_PULLUP -> IN_PULLUPDOWN    = 8 (BSHR writes 1 to enable pull-up)
     GPIO_OUTPUT       -> OUT_PP_50MHZ     = 3
   (AF_PP_50MHZ = 11 exists in constants and is used for USART1 PD5 TX.)
-  ch32_gpio_configure enables clocks, clears/sets the 4-bit nibble at shift
-  (bit % 8) * 4 in CFGLR (bit < 8) or CFGHR (bit >= 8).
+  ch32_gpio_configure enables clocks elsewhere, clears/sets the 4-bit
+  nibble at shift (bit % 8) * 4 in CFGLR (bit < 8) or CFGHR (bit >= 8);
+  pull-up mode also writes BSHR set for that pin.
   ch32_gpio_write writes BSHR with 1<<bit (high) or 1<<(16+bit) (low).
-  ch32_gpio_read returns (INDR >> bit) & 1; for output pins the hardware latch
-  is reflected through INDR on real hardware; QEMU backend mirrors readback
-  selection explicitly (see below).
-  CH32 backend has no PWM/TIM2 support; only console, GPIO and SysTick ticks.
-  It is compile/link-verified against ch32v003.ld, not hardware-run.
+  ch32_gpio_read returns (INDR >> bit) & 1.
+  CH32 backend has no PWM/TIM2 support; only console, GPIO and SysTick
+  ticks. It is compile/link-verified against ch32v003.ld, not
+  hardware-run.
 
 QEMU virt backend GPIO stub
 ---------------------------
@@ -93,43 +104,45 @@ GpioProbe reads/writes the packed byte per pin over the gdbstub.
 
 QEMU GPIO register semantics:
   qemu_gpio_configure(pin, mode): store bits0-1 = mode; if mode ==
-    INPUT_PULLUP sets IN bit (bit3) to HIGH (models pull-up).
-  qemu_gpio_write(pin, value): store OUT bit (bit2) = 0/1.
+    INPUT_PULLUP sets IN bit (bit3) HIGH (models pull-up); other bits
+    preserved.
+  qemu_gpio_write(pin, value): set/clear OUT bit (bit2) preserving others.
   qemu_gpio_read(pin): if MODE == OUTPUT returns OUT latch; otherwise
     returns IN level (bit3). Tests inject external input by writing IN.
   Reset state: all bytes zero (MODE=input, OUT=0, IN=0).
-
-All 16 pins (gpio0..gpio15) exist under /dev in QEMU and use the same
-abstract pin numbering as CH32 (up to MAX_PINS). hal_ops.gpio_valid reports
-valid pins; fs_readdir skips invalid pins (CH32 pin15 is unmapped). QEMU does not reserve pins
-for UART; its console is a separate NS16550A device.
+All 16 pins (gpio0..gpio15) are valid on QEMU and use the same abstract
+pin numbering as CH32 (up to MAX_PINS). QEMU does not reserve pins for
+UART; its console is a separate NS16550A UART.
 
 Testing GPIO in QEMU
 --------------------
-make test runs test/test_rv32nix.py (150 checks total). GPIO checks combine
+make test runs test/test_rv32nix.py (306 checks total). GPIO checks combine
 shell redirection tests with external register verification through the
 QEMU gdbstub probe (test/qemu_gdb.py).
 
 Shell-level GPIO/redirection checks:
-  echo 1 > gpio2              -> prompt returns, no stdout
-  cat gpio2                   -> "1"
-  echo 0 > gpio2
-  cat gpio2                   -> "0"
-  cat < gpio2                 -> "0"          (input redirection)
-  echo 1 > gpio15
-  cat gpio15                  -> "1"
-  echo 1 > /dev/gpio13        -> absolute device path
-  cat /dev/gpio13             -> "1"
-  cat < /dev/gpio13           -> "1"
+  echo 1 > /dev/gpio2   -> prompt returns, no stdout
+  cat /dev/gpio2        -> "1\r\n"
   echo 0 > /dev/gpio2
-  cat /dev/gpio2              -> "0"
-  cat /dev/gpio7              -> external input '1' injected via gdbstub
-  cat < /dev/gpio7            -> external input '0' after gdb write
-Error/usage checks cover missing device paths and bad redirection syntax.
+  cat /dev/gpio2        -> "0\r\n"
+  cat < /dev/gpio2      -> "0\r\n"          (input redirection)
+  echo 1 > /dev/gpio15
+  cat /dev/gpio15       -> "1\r\n"
+  echo 1 > /dev/gpio13  -> absolute device path
+  cat /dev/gpio13       -> "1\r\n"
+  cat < /dev/gpio13     -> "1\r\n"
+  echo 0 > /dev/gpio2
+  cat /dev/gpio2        -> "0\r\n"
+  cat /dev/gpio7        -> external input '1' injected via gdbstub
+  cat < /dev/gpio7      -> external input '0' after gdb write
+Error/usage checks cover missing device paths, bad redirection syntax,
+and `ls /dev` listing valid device names.
 
-gdbstub register checks (GpioProbe, MODE=0 OUT=1 IN=2):
+gdbstub register checks (GpioProbe, nibble bits: MODE bits0-1, OUT bit2,
+IN bit3):
   qemu gpio store reset state:
     pin2 MODE/OUT/IN = 0, pin13 MODE/OUT = 0
+    pin15 MODE/OUT = 0, pin7 MODE/OUT/IN = 0
   qemu gpio2 registers after echo 1:
     pin2 MODE=1, OUT=1, IN=0; pin3 MODE=0, OUT=0 (pin isolation)
   qemu gpio2 registers after echo 0:
@@ -139,27 +152,34 @@ gdbstub register checks (GpioProbe, MODE=0 OUT=1 IN=2):
   qemu gpio13/2 registers via absolute paths:
     pin13 MODE=1, OUT=1; pin15 OUT=1; pin2 OUT=0
   qemu gpio7 external input high/low:
-    test pauses vCPU via gdbstub, writes pin7 MODE=0, IN=1 (then IN=0), resumes
-    vCPU, runs cat via shell, checks output "1"/"0"
-  qemu gpio7 input registers:
+    test pauses vCPU via gdbstub, writes pin7 MODE=0, IN=1 (then IN=0),
+    resumes vCPU, runs cat via shell, checks output "1"/"0"
+  qemu gpio7 input registers after cleanup:
     pin7 MODE=0, OUT=0, IN=0 confirms injected input cleanup
 
 GpioProbe address calculation:
-  address = kctx + 4 + pin/2 (packed nibble in hal_state, shifted by 4 for
+  address = kctx + 4 + pin/2 (packed nibble in hal_state, high nibble for
   odd pins); fields extracted in Python. kctx symbol address is looked up
-  from build/rv32nix.elf with
-  riscv64-unknown-elf-nm. The gdbstub client consumes QEMU's initial stop
-reply on connect, sends `c` to resume, pauses with Ctrl-C (0x03), uses
-`m<addr>,4`/`M<addr>,4:<hex>` packets for memory access, and resumes with `c`.
+  from build/rv32nix.elf with riscv64-unknown-elf-nm. The gdbstub client
+  consumes QEMU's initial stop reply on connect, sends `c` to resume,
+  pauses with Ctrl-C (0x03), uses `m<addr>,4`/`M<addr>,4:<hex>` packets
+  for memory access, and resumes with `c`.
 
 Coverage summary
 ----------------
 - Established: abstract pin map, /dev device file access, echo `>` write
   (high/low, output mode), cat readback for output latch, cat `<` input
-  redirection, absolute and relative device paths, pin isolation across
+  redirection, absolute device paths, pin isolation across
   gpio2/gpio13/gpio15, external input reads for input-mode pin7, and
   reset/idle register state.
 - Not covered in QEMU: pull-up behavior programmed through
-  GPIO_INPUT_PULLUP from shell (no shell applet configures input mode; probe
-  can inject MODE/IN directly), CH32 hardware electrical levels, interrupts
-  or port remapping, and physical carrier pin mapping.
+  GPIO_INPUT_PULLUP from shell (no shell applet configures input mode; the
+  probe can inject MODE/IN directly), CH32 hardware electrical levels,
+  interrupts or port remapping, and physical carrier pin mapping.
+
+Current sizing reference (see docs/build.txt)
+--------------------------------------------
+QEMU flash/text 11956 B, CH32 flash/text 12092 B (<=12288 B gate), linked
+SRAM 640 B (U 408, K 232 used of 256 capacity incl 136 B istack + 4 B
+fs_media_cur + 92 B kctx; .bss 96 B). Static stack estimates main 168/264 B
+and trap 92/136 B on both targets.

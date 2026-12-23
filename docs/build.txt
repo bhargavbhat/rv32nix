@@ -4,7 +4,7 @@ BUILD, TEST AND FORMATTING GUIDE
 Toolchain requirements
 ----------------------
 - riscv64-unknown-elf-gcc / binutils (tested GCC 12.2.0)
-  Provides riscv64-unknown-elf-gcc, objcopy, nm, objdump, readelf.
+  Provides riscv64-unknown-elf-gcc, objcopy, nm, objdump, readelf, size, strip.
 - qemu-system-riscv32 (tested QEMU 7.2.22)
 - python3 (standard library only; test runner and gdbstub client)
 - Artistic Style astyle 3.1 (formatting rules check and make format)
@@ -15,9 +15,10 @@ Target architecture and flags
 Makefile uses:
   CROSS      = riscv64-unknown-elf-
   ARCHFLAGS  = -march=rv32ec_zicsr -mabi=ilp32e -msmall-data-limit=512 -mrelax
-  OPTFLAGS   = -Os (QEMU) / -Oz -fconserve-stack (CH32)
-  BOARD_CFLAGS = empty (CH32 -msave-restore disabled: helper frames break the
-                 112 B shell / 96 B trap stack budgets)
+  OPTFLAGS   = -Os -msave-restore -fno-expensive-optimizations (QEMU)
+               -Oz -fconserve-stack -msave-restore
+               -fno-expensive-optimizations (CH32)
+  BOARD_CFLAGS = empty on both boards
   CFLAGS     = $(ARCHFLAGS) -std=c99 -pedantic $(OPTFLAGS) $(BOARD_CFLAGS)
                -ffreestanding -fno-builtin -fno-ident -fno-stack-protector
                -fno-common -fno-pic -fno-pie -fno-asynchronous-unwind-tables
@@ -33,39 +34,34 @@ Makefile uses:
                -Wframe-larger-than=96
   LDFLAGS    = -nostdlib $(OPTFLAGS) -Wl,-m,elf32lriscv -Wl,--gc-sections
                -Wl,--relax -flto
-  Link line passes only objects and $(LDFLAGS); no libgcc/libc/libm archive.
-The kernel emits no M/A/F/D instructions. It does emit compressed (C)
-instructions matching CH32V003 QingKe RV32EC; E extension means only x0..x15.
-GP-relative relaxation is not enabled (gp sits in RAM while rodata/text are
-in flash; adding __global_pointer$ causes R_RISCV_GPREL_I range failures for
-hal_ops/string literals on QEMU). The default ELF keeps symbols for QEMU/gdb
-tests; `make release` writes a stripped rv32nix.stripped.elf, the .bin is a
-stripped raw image, and release outputs are checked for absence of
-symtab/comment/eh_frame/debug sections. Compressed instructions and checks
-are verified by the test suite.
+The link line passes only objects and $(LDFLAGS); no libgcc/libc/libm archive
+is linked. The kernel emits no M/A/F/D instructions, no 64-bit or
+floating-point types, and no mul/div/rem instructions or arithmetic helper
+calls. It emits compressed (C) RV32EC instructions; E restricts registers to
+x0..x15 and Zicsr supplies CSR access. CH32 and QEMU both use the same
+compressed core and -msave-restore helper prologues.
 
-No runtime library is linked: -nostdlib is passed once at link time, no
-libgcc/libc/libm archive is included, source uses no libc/math calls, and
-the resulting ELF has no dynamic section or undefined symbols. The code uses
-no 64-bit or floating-point types and emits no mul/div/rem instructions or
-arithmetic helper calls; -ffreestanding -fno-builtin plus the integer-only
-C code keep the link self-contained.
+GP-relative relaxation is intentionally not enabled: gp sits in RAM while
+rodata/text are in flash, so adding small-data GP relaxation causes
+R_RISCV_GPREL_I range failures for hal_ops and string literals on QEMU.
+start.s still initializes gp and the linker defines __global_pointer$. The
+default ELF keeps symbols for QEMU/gdb tests; `make release` writes a
+stripped build/rv32nix.stripped.elf, and the .bin target is a stripped raw
+image. Compressed instructions and link hygiene are verified by the tests.
 
 Source layout
 -------------
 src/                 config.h, kernel.c, process.c, userland.c, uhelp.c, hal.c,
                      rv32fs.c, applets.h, uapi.h, and headers (rv32nix.h,
-                     syscall.h, rv32fs.h, rv32fs_geom.h, rv32ftl.h, process.h,
-                     hal.h, hal_core.h, userland.h, kctx.h, isa.h)
-src/applets/         ls.c pwd.c cd.c echo.c cat.c cp.c wc.c head.c tail.c
-                     stat.c ps.c kill.c rm.c mv.c touch.c clear.c od.c dd.c
-                     grep.c exit.c
+                     syscall.h, rv32fs.h, rv32ftl.h, process.h, hal.h,
+                     hal_core.h, userland.h, kctx.h, isa.h)
+src/applets/         cat.c cp.c kill.c ls.c mkdir.c mount.c mv.c ps.c rm.c
+                     rmdir.c umount.c; echo/cd/pwd builtins live in userland.c
 src/isa/riscv/       isa_impl.h, start.s, trap.s, switch.s
 src/board/qemu-riscv32/  hal_qemu.c, qemu.ld
 src/board/ch32v003/  hal_ch32v003.c, ch32v003.ld
-docs/porting.txt     ISA/board/linker porting contract
+docs/                module, build and comparison documentation (.txt)
 test/                test_rv32nix.py, qemu_gdb.py
-docs/                module and build documentation (.txt)
 build/               generated artifacts (.o, rv32nix.elf, rv32nix.bin)
 .astylerc            Artistic Style rules
 
@@ -74,126 +70,137 @@ Build targets
 make
   Default `all`: compiles all objects into build/ and links
   build/rv32nix.elf against src/board/qemu-riscv32/qemu.ld; objcopy creates
-  build/rv32nix.bin. Build output is warning-free under -Werror.
-
+  build/rv32nix.bin. Build is warning-free under -Werror.
+make ch32
+  Convenience target for make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all.
 make run
   Launches QEMU virt with RV32EC CPU model and stdio serial:
     qemu-system-riscv32 -machine virt -cpu
       rv32,e=true,i=false,h=false,m=false,a=false,c=true,f=false,d=false,v=false
       -display none -bios none -kernel build/rv32nix.elf
       -chardev stdio,id=ser0 -serial chardev:ser0
-  Interact with shell prompt root@rv32nix:<cwd># (ls, pwd, cd, echo, cat,
-  cp, wc, head, tail, stat, ps, kill, rm, mv/rename, touch, clear, od/hexdump,
-  dd, grep, exit; operators < > >> | ; must be whitespace-separated and
-  run sequentially).
-
+  Interactive shell prompt: root@rv32nix:<cwd># . Supported commands are
+  echo, cd, pwd (builtins) and ls, cat, cp, rm, mv/rename, mkdir, rmdir,
+  mount, umount, ps, kill. Operators are <, > and | only (space-separated).
 make test
-  Builds if needed, then runs python3 test/test_rv32nix.py.
-  Requires /tmp writable; unix serial socket path /tmp/rv32nixtest. Launches
-  QEMU with unix serial socket and TCP gdbstub on ephemeral localhost port.
-  It passes 150 checks in a few seconds on the development VM. Exit status 0
-  only if all pass. If a previous run was killed, ensure no stale
-  qemu-system-riscv32 remains holding the socket.
-
+  Builds if needed, then runs python3 test/test_rv32nix.py. Requires /tmp
+  writable; unix serial socket path is /tmp/rv32nix-test-<pid>-<port> and
+  QEMU exposes a TCP gdbstub on an ephemeral localhost port. The suite also
+  builds a temporary CH32V003 ELF and checks metrics/stack bounds for both
+  targets. Latest run: 306/306 checks pass.
 make stack
   Compiles C units without LTO into build/stack with -fstack-usage and
   prints resulting .su reports.
-
 make analyze
   Optional GCC -fanalyzer build in build/analyze.
-
 make size
   Prints ELF/BIN sizes with size.
-
 make release
   Strips the ELF and writes build/rv32nix.stripped.elf (no .comment/.note).
-
 make clean
   Removes build/ recursively.
 
 Formatting rules and astyle check
 ---------------------------------
-.astylerc (Artistic Style 3.1) defines project style:
-  style=allman, indent=spaces=4, convert-tabs, pad-oper, pad-comma,
-  pad-header, unpad-paren, align-pointer=name, align-reference=name,
-  break-one-line-headers, suffix=none.
-Source files contain no comments by design; module docs live in docs/*.txt.
-Formatting applies to C/H files in FORMAT_SRCS:
-  src/*.c src/*.h src/isa/*/*.c src/isa/*/*.h
-  src/board/qemu-riscv32/*.c src/board/ch32v003/*.c
-Run `make check-format` (astyle --dry-run; fails if "Formatted" appears) and
-`make format` to apply. Preferred sequence after edits:
+.astylerc (Artistic Style 3.1): style=allman, indent=spaces=4, convert-tabs,
+pad-oper, pad-comma, pad-header, unpad-paren, align-pointer=name,
+align-reference=name, break-one-line-headers, suffix=none.
+Core C/H files contain no comments, no #define and no #ifdef/#ifndef;
+module documentation lives in docs/*.txt. Formatting applies to FORMAT_SRCS:
+  src/*.c src/*.h src/applets/*.c
+  src/isa/*/*.c src/isa/*/*.h src/board/*/*.c
+Run `make format && make check-format` after edits. Preferred sequence:
   make format && make check-format
   make clean && make -j4 all
-  python3 test/test_rv32nix.py
+  make test
 
 CH32V003 reference target and board selection
 ---------------------------------------------
 Makefile selects one ISA and board; unused backends are not compiled/linked.
-Board HAL file exports single `hal_ops` symbol (designated initializers);
-there is no HAL_PLATFORM switch in core.
-  make                                      (default QEMU/RISC-V)
-  make BOARD=ch32v003 BUILD_DIR=build/ch32 all
-  make ch32                                 convenience CH32 target
-CH32 uses src/board/ch32v003; see docs/porting.txt. CH32 backend is
-compile/link-verified only, not run on hardware.
+Each board HAL file defines one `const struct hal_ops hal_ops` with C99
+designated initializers; there is no HAL_PLATFORM switch in core.
+  make                                      default QEMU/RISC-V
+  make ch32                                CH32V003 build
+  make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
+CH32 is compile/link-verified only, not run on hardware.
 
-Latest measured sizes (printed by make test memory report):
-  QEMU  flash 13952 B, static SRAM 416 B; CH32 flash 14060 B, static 416 B.
-  Static SRAM 416 B counts uctx (320 B) + kctx (96 B) NOBITS; the 96 B
-  istack is an additional NOLOAD section -> total linked RAM 512 B.
-  Stack usage is estimated statically by the test harness (objdump frames +
-  call graph + tail-call edges, including __riscv_save/restore prologue
-  handling; roots main and trap_entry): main 108/112 B, trap 92/96 B on both
-  QEMU and CH32. No on-target stack sampling/painting/arena check exists.
-  Region overflow is a linker error. Two process slots: pid 0 shell/fg
-  (112 B stack), pid 1 background (64 B stack). Flash hard cap is 15,360 B
-  firmware region (1 KiB storage reserved at 0x3c00); CH32 stays 1300 B under
-  hard cap and overruns the 10 KiB soft gate by 3820 B. Media is 16 x 64 B.
+Latest measured metrics (printed by make test)
+----------------------------------------------
+  QEMU ELF: flash/text 11956 B (data 0), linked SRAM 640 B
+            (.ubss 408, .bss 96, .istack 136)
+  CH32 ELF: flash/text 12092 B (data 0), linked SRAM 640 B
+            (.ubss 408, .bss 96, .istack 136)
+  Gates: .text <= 12288 B (12 KiB) on both targets; linked SRAM == 640 B
+  on both targets. Margins: QEMU flash 332 B, CH32 flash 196 B.
+  Regions: U 408/408 B, K 232/256 B reserved (linked kernel_ram used 232 B:
+           136 B istack + 4 B fs_media_cur + 92 B kctx).
+  Stack estimates (static objdump call graph, including __riscv_save/restore
+  prologues; roots main and trap_entry):
+    main shell stack: 168 / 264 B on QEMU and CH32
+    trap stack:        92 / 136 B on QEMU and CH32
+  No on-target stack sampling/painting exists; runtime safety relies on the
+  physical SRAM edges, sp4 sanity/panic paths, trap-entry istack underflow
+  check, and linker asserts.
+  Two process slots: pid 0 shell (264 B stack), pid 1 background (24 B stack).
+  Internal persistent media: 1 KiB (16 x 64 B records) shared by /home and
+  /etc; SD media: QEMU 4 KiB (64 x 64 B records), CH32 1 KiB (16 x 64 B).
+  Max file size 1024 B; max name 7 chars; max path 28 chars; CFG_MAX_MOUNTS 8.
 
-Memory map (QEMU virt, 2 KB window 0x80004000..0x80004800)
----------------------------------------------------------
-0x80000000  .text (rom)            13952 B _stext.._etext
-0x80004000  U region (proc_ram) 320/320 B   _proc_start.._proc_end
-  uctx (320 B, .ubss, _stack_bottom):
-  +0x000 shell_stack 112 (pid 0; _stack_top = +0x070)
-  +0x070 bg_stack 64 (pid 1)
-  +0x0b0 input_buffer 26; +0x0ca arg_off[5]; +0x0cf num_buf[4]
-  +0x0d3 input_len, esc, in_fd, out_fd, in_ring, out_ring (6)
-  +0x0d9 ring_pos[2], ring_len[2], cmd_argc, cmd_stage, cmd_delim (7)
-  +0x0e0 tool union 32; +0x100 pipe_ring[2][32] 64
-0x80004140  gap 1344 B unlinked (to 0x80004680; linker free_ram starts at
-            0x80004180; also istack underflow area)
-0x80004680  K region (kernel_ram) 192/192 B  _kernel_start.._kernel_end
-  +0x000 istack 96 (_istack_bottom.._istack_top = 0x800046e0)
-  +0x060 kctx 96 B at 0x800046e0 (.bss, ends 0x80004740):
-       +0x00 hal ptr; +0x04 hal_state[2] 8 (QEMU packed nibbles GPIO,
-       CH32 tick/flag); +0x0c last_cycle; +0x10 quantum; +0x14 irq_count;
-       +0x18 procs[2] 14 (7 B PCB); +0x26 open_state[2][4][2] 16;
-       +0x36 need_sched, current_pid; +0x38 fs_work 40
+Memory map (QEMU virt, 2 KB + media windows)
+--------------------------------------------
+0x80000000  .text (rom)            11956 B, _stext.._etext (0x80002eb4)
+0x80008000  U region (proc_ram) 408/408 B   _proc_start.._proc_end
+  uctx (408 B, .ubss, _stack_bottom = 0x80008000):
+  +0x000 shell_stack 264 (pid 0; _stack_top = +0x108 = 0x80008108)
+  +0x108 bg_stack[1][6] 24 (pid 1, base 0x80008108)
+  +0x120 input_buffer 32; +0x140 arg_off[5] 5
+  +0x145 num_buf[4] 4; +0x149 input_len, esc, in_fd, out_fd, in_ring,
+        out_ring (6, through 0x14e)
+  +0x14f ring_pos[2], ring_len[2], cmd_argc, cmd_stage, cmd_delim (7)
+  +0x156 padding 2
+  +0x158 tool union 32 B; +0x178 pipe_ring[2][16] 32 B; ends +0x198
+0x80008400  _gp / __global_pointer$ (relaxation not used)
+0x80008680  K region (kernel_ram, 256 B capacity) _kernel_start.._kernel_end
+  +0x000 istack 136 B (_istack_bottom.._istack_top = 0x80008708)
+  +0x088 _bss_start = 0x80008708: fs_media_cur 4 B
+  +0x08c kctx 92 B at 0x8000870c..0x80008768:
+        +0x00 hal ptr; +0x04 hal_state[2] 8 (QEMU packed GPIO nibbles,
+        CH32 tick/flag state); +0x0c irq_count 4; +0x10 procs[2] 16 (8 B
+        PCB each: cwd@0, sp4@2, pending@3, blocked@4, state@5, status@6,
+        parent@7); +0x20 open_state[2][4][3] 24 (3 B per fd); +0x38
+        need_sched, current_pid, fs_mounted, pad0; +0x3c fs_work 20; +0x50
+        fs_seq[2] 8; +0x58 fs_cursor[2] 2; +0x5c end; ends 0x80008768.
+  0x80008768..0x80008780 spare within kernel_ram.
+0x80010000  storage NOLOAD 1024 B (0x80010000..0x80010400) rv32fs_media
+0x80010400  sdstore NOLOAD 4096 B (0x80010400..0x80011400) rv32sd_media
+uint32_t fs_media_cur lives in .bss before kctx: .bss = 4 + 92 = 96 B.
 
 Memory map (CH32V003, flash 0x00000000 / SRAM 0x20000000..0x20000800)
 --------------------------------------------------------------------
-0x00000000  flash .text            14060 B (of 15360 B firmware region;
-                                    storage 1024 B reserved at 0x3c00)
-0x20000000  U region 320/320 B     uctx (shell 112 + bg 64 + state/tool/rings)
-0x20000140  gap 1344 B unlinked (to 0x20000680; also istack underflow area)
-0x20000680  K region 192/192 B     istack 96 (0x680..0x6e0) +
-                                   kctx 96 (0x6e0..0x740)
+0x00000000  .text 12092 B, _stext.._etext (0x00002f3c) inside 14336 B
+            flash code region 0x0000..0x3800
+0x00003800  sdstore NOLOAD 1024 B (0x3800..0x3c00) rv32sd_media
+0x00003c00  storage NOLOAD 1024 B (0x3c00..0x4000) rv32fs_media
+0x20000000  U region 408/408 B: uctx 0x20000000..0x20000198
+            (shell stack 0x20000000..0x20000108, bg stack at 0x20000108)
+0x20000680  K region 256 B capacity: istack 0x20000680..0x20000708
+            (136 B), fs_media_cur 0x20000708 (4 B), kctx 0x2000070c..0x20000768
+            (92 B); linked kernel usage 232 B.
 CH32 backend is compile/link-verified only, not run on hardware. Hardfault
-boundaries are physical on CH32; QEMU RAM is larger, tests use asserts/sp
-checks. 8-10 KiB firmware target needs applet profiles or deeper compaction.
+boundaries are physical on CH32; QEMU SRAM is larger, and tests use static
+checks and gdbstub probes.
 
 Quick start
 -----------
   make
   make test
   make run
+  make ch32
   make check-format
   make format
   make clean
 
 Repository hygiene
 ------------------
-.gitignore excludes build artifacts (*.o, *.elf, *.bin, /build/) and internal
+.gitignore excludes build artifacts (*.o, *.elf, *.bin, /build/) and
 Markdown notes (*.md). Release docs are README.txt and docs/*.txt.

@@ -249,13 +249,14 @@ enum
     CH32_FLASH_PG = 1u,
     CH32_FLASH_STRT = (1u << 6),
     CH32_FLASH_BSY = 1u,
-    CH32_FLASH_STORAGE_BASE = 0x00003c00
+    CH32_FLASH_STORAGE_BASE = 0x00003800
 };
 
 static const uint32_t CH32_FLASH_KEY1 = 0x45670123u;
 static const uint32_t CH32_FLASH_KEY2 = 0xCDEF89ABu;
 
 extern char _storage_start;
+extern char _sd_start;
 
 static volatile uint32_t *ch32_flash_word(uint32_t index)
 {
@@ -277,49 +278,48 @@ static __attribute__((always_inline)) inline void ch32_flash_unlock(void)
     *ch32_flash_word(CH32_FLASH_MODEKEYR) = CH32_FLASH_KEY2;
 }
 
-static __attribute__((always_inline)) inline void ch32_flash_lock(void)
+static __attribute__((noinline)) void ch32_flash_start(void)
 {
+    ch32_flash_unlock();
+    ch32_flash_wait();
+}
+
+static __attribute__((noinline)) void ch32_flash_end(uint32_t bit)
+{
+    ch32_flash_wait();
+    *ch32_flash_word(CH32_FLASH_CTLR) &= ~bit;
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_LOCK_BITS;
 }
 
-static uint32_t ch32_storage_addr(uint32_t offset)
+static uint32_t ch32_storage_addr(const void *context, uint32_t offset)
 {
-    return (uint32_t)(uintptr_t)&_storage_start + offset;
+    return (uint32_t)(uintptr_t)context + offset;
 }
 
 static int ch32_storage_read16(const void *context, uint32_t offset, uint16_t *value)
 {
-    (void)context;
-    *value = *(volatile uint16_t *)(uintptr_t)ch32_storage_addr(offset);
+    *value = *(volatile uint16_t *)(uintptr_t)ch32_storage_addr(context, offset);
     return RV32FTL_OK;
 }
 
 static int ch32_storage_program16(const void *context, uint32_t offset, uint16_t value)
 {
-    uint32_t addr = ch32_storage_addr(offset);
-    (void)context;
-    ch32_flash_unlock();
-    ch32_flash_wait();
+    uint32_t addr = ch32_storage_addr(context, offset);
+    ch32_flash_start();
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_PG;
     *(volatile uint16_t *)(uintptr_t)addr = value;
-    ch32_flash_wait();
-    *ch32_flash_word(CH32_FLASH_CTLR) &= ~((uint32_t)CH32_FLASH_PG);
-    ch32_flash_lock();
+    ch32_flash_end(CH32_FLASH_PG);
     return RV32FTL_OK;
 }
 
 static int ch32_storage_erase(const void *context, uint32_t erase_index)
 {
-    uint32_t addr = ch32_storage_addr(erase_index << 6);
-    (void)context;
-    ch32_flash_unlock();
-    ch32_flash_wait();
+    uint32_t addr = ch32_storage_addr(context, erase_index << 6);
+    ch32_flash_start();
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_PAGE_ER;
     *ch32_flash_word(CH32_FLASH_ADDR) = addr;
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_STRT;
-    ch32_flash_wait();
-    *ch32_flash_word(CH32_FLASH_CTLR) &= ~((uint32_t)CH32_FLASH_PAGE_ER);
-    ch32_flash_lock();
+    ch32_flash_end(CH32_FLASH_PAGE_ER);
     return RV32FTL_OK;
 }
 
@@ -327,19 +327,26 @@ const struct rv32ftl_media rv32fs_media =
 {
     .volume_bytes = 1024u,
     .record_size = 64u,
-    .erase_size = 64u,
     .program_unit = 2u,
     .record_shift = 6u,
-    .erase_shift = 6u,
     .erased_byte = 0xFFu,
-    .flags = 0u,
-    .context = 0,
+    .context = &_storage_start,
     .init = 0,
     .read16 = ch32_storage_read16,
     .program16 = ch32_storage_program16,
     .erase_block = ch32_storage_erase,
-    .sync = 0,
-    .is_bad = 0,
-    .mark_bad = 0,
-    .ecc_status = 0
+};
+
+const struct rv32ftl_media rv32sd_media =
+{
+    .volume_bytes = 1024u,
+    .record_size = 64u,
+    .program_unit = 2u,
+    .record_shift = 6u,
+    .erased_byte = 0xFFu,
+    .context = &_sd_start,
+    .init = 0,
+    .read16 = ch32_storage_read16,
+    .program16 = ch32_storage_program16,
+    .erase_block = ch32_storage_erase,
 };

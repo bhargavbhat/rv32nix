@@ -34,9 +34,9 @@ endif
 
 ifeq ($(OPTFLAGS),)
 ifeq ($(BOARD),ch32v003)
-OPTFLAGS := -Oz -fconserve-stack
+OPTFLAGS := -Oz -fconserve-stack -msave-restore -fno-expensive-optimizations
 else
-OPTFLAGS := -Os
+OPTFLAGS := -Os -msave-restore -fno-expensive-optimizations
 endif
 endif
 
@@ -110,7 +110,7 @@ $(BUILD_DIR)/board_hal.o: $(BOARD_CSRC) $(SRC_DIR)/rv32ftl.h $(SRC_DIR)/config.h
 
 $(BUILD_DIR)/kernel.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
 	$(SRC_DIR)/config.h $(SRC_DIR)/kctx.h $(SRC_DIR)/isa.h $(ISA_DIR)/isa_impl.h \
-	$(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32fs_geom.h $(SRC_DIR)/rv32ftl.h \
+	$(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32ftl.h \
 	$(SRC_DIR)/userland.h $(SRC_DIR)/process.h $(SRC_DIR)/syscall.h
 $(BUILD_DIR)/applet_%.o: $(SRC_DIR)/applets/%.c $(SRC_DIR)/applets.h $(SRC_DIR)/uapi.h \
 		$(SRC_DIR)/userland.h $(SRC_DIR)/syscall.h $(SRC_DIR)/config.h | $(BUILD_DIR)
@@ -120,9 +120,9 @@ $(BUILD_DIR)/userland.o: $(SRC_DIR)/userland.h $(SRC_DIR)/uapi.h $(SRC_DIR)/appl
 		$(SRC_DIR)/syscall.h $(SRC_DIR)/config.h
 $(BUILD_DIR)/uhelp.o: $(SRC_DIR)/userland.h $(SRC_DIR)/uapi.h $(SRC_DIR)/syscall.h $(SRC_DIR)/config.h
 $(BUILD_DIR)/rv32fs.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
-	$(SRC_DIR)/config.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32fs_geom.h $(SRC_DIR)/rv32ftl.h $(SRC_DIR)/syscall.h
+	$(SRC_DIR)/config.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32ftl.h $(SRC_DIR)/syscall.h
 $(BUILD_DIR)/process.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
-	$(SRC_DIR)/config.h $(SRC_DIR)/kctx.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32fs_geom.h $(SRC_DIR)/rv32ftl.h \
+	$(SRC_DIR)/config.h $(SRC_DIR)/kctx.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32ftl.h \
 	$(SRC_DIR)/isa.h $(ISA_DIR)/isa_impl.h $(SRC_DIR)/process.h $(SRC_DIR)/syscall.h
 $(BUILD_DIR)/hal.o: $(SRC_DIR)/hal.h $(SRC_DIR)/kctx.h $(SRC_DIR)/config.h
 

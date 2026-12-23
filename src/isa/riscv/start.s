@@ -1,13 +1,16 @@
     .section .text.start
     .globl _start
 _start:
+    .option push
+    .option norelax
+    la gp, _gp
+    .option pop
     la sp, _stack_top
     la t0, _istack_top
     csrw mscratch, t0
     la t0, trap_entry
     csrw mtvec, t0
     csrw mie, zero
-    la gp, _gp
     la t0, _sidata
     la t1, _sdata
     la t2, _edata

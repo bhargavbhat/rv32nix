@@ -1,143 +1,115 @@
-rv32ftl - MEDIA SEAM AND RECORD STORAGE PRIMITIVES
-==================================================
+rv32ftl - MEDIA SEAM AND RECORD STORAGE
+=======================================
 
 Overview
 --------
-rv32ftl is the hardware-independent storage layer below rv32fs. It exposes a
-const media descriptor with separate logical record and physical erase sizes
-and validates/bounds-checks all accesses. It contains no filesystem names,
-inodes, paths, or liveness policy; GC/liveness is driven by the filesystem
-so that no callback recursion or persistent state is needed.
+rv32ftl is the hardware-independent storage seam below rv32fs. Boards
+supply const media descriptors (rv32fs_media, rv32sd_media) implementing
+read16/program16/erase_block plus optional init over their memory-mapped
+or driver-backed storage. There is no separate rv32ftl.c: the tiny FTL
+validation/access wrappers are folded into rv32fs.c as static helpers
+(fs_rd16, fs_prog16, fs_erase) selected through the single file-scope
+static pointer fs_media_cur (4 B in .bss; set per mount/media). The layer
+contains no filesystem names, inodes, paths, caches, or GC policy.
 
 Files
 -----
-  src/rv32ftl.h    media descriptor, error codes, flags (the board seam)
-  (folded)         validation/bounds helpers now live as static functions
-                   in src/rv32fs.c; there is no separate rv32ftl.c and no
-                   other caller. Boards still only supply the descriptor.
+src/rv32ftl.h      struct rv32ftl_media, error enum, extern media symbols
+src/rv32fs.c       static fs_media_cur and fs_rd16/fs_prog16/fs_erase
+                   wrappers; calls media callbacks for every record access
+src/board/*/hal_*  const rv32fs_media / rv32sd_media descriptors and
+                   backend read16/program16/erase/init callbacks
 
 Media descriptor
 ----------------
-struct rv32ftl_media fields:
-  volume_bytes   total addressable storage bytes
-  record_size    logical FTL record unit (64 on XS)
-  erase_size     physical erase/allocation unit (64 on CH32)
-  program_unit   minimum aligned program write unit (2 on CH32)
-  record_shift   log2(record_size)
-  erase_shift    log2(erase_size)
-  erased_byte    erased flash value (0xFF)
-  flags          READ_ONLY, NO_ERASE, OVERWRITE, NEEDS_SYNC,
-                 BUFFERED_WRITE
-  context        board-private pointer passed to callbacks
-  callbacks:
-    init(ctx)
-    read16(ctx, offset, &value)
-    program16(ctx, offset, value)
-    erase_block(ctx, erase_index)
-    sync(ctx)
-    is_bad(ctx, erase_index)
-    mark_bad(ctx, erase_index)
-    ecc_status(ctx)
-Optional callbacks may be NULL and mean no-op/unsupported.
+struct rv32ftl_media fields (src/rv32ftl.h):
+  uint32_t volume_bytes;   total addressable bytes (1024 or 4096)
+  uint16_t record_size;    logical record unit (64)
+  uint16_t program_unit;   minimum aligned program unit (2 bytes)
+  uint16_t record_shift;   log2(record_size) (6)
+  uint8_t  erased_byte;    erased flash value (0xFF)
+  const void *context;     board-private pointer (e.g. &_storage_start)
+  int (*init)(const void *context);          optional; NULL = no init
+  int (*read16)(const void *context, uint32_t offset, uint16_t *value);
+  int (*program16)(const void *context, uint32_t offset, uint16_t value);
+  int (*erase_block)(const void *context, uint32_t erase_index); optional
 
-Geometry rules
---------------
-rv32ftl_validate checks:
-- non-null descriptor, read16/program16/erase_block callbacks present
-- record_shift/erase_shift < 31
-- record_size == 1 << record_shift
-- erase_size == 1 << erase_shift
-- volume_bytes nonzero and a multiple of erase_size
-- erase_size is a multiple of record_size
-- program_unit nonzero and divides erase_size
-This lets the same core support:
-- CH32 64 B record and 64 B erase page (one record per erase page)
-- SPI NOR 64..2048 B records inside 4 KiB sectors
-- NAND records grouped inside an erase block (backend reliability layer
-  provides ECC/OOB/bad-block remapping)
-- EEPROM/block media with erase callback treated as no-op/overwrite
+Error codes (enum in rv32ftl.h):
+  RV32FTL_OK = 0
+  RV32FTL_ERR_IO = -1
+  RV32FTL_ERR_RANGE = -2
+  RV32FTL_ERR_READ_ONLY = -3
+  RV32FTL_ERR_GEOMETRY = -4
+  RV32FTL_ERR_FULL = -5
+Current callbacks return RV32FTL_OK/negative; rv32fs maps read/program
+failures to -EIO and allocation exhaustion to -ENOSPC.
 
-API behavior
-------------
-rv32ftl_init(media)
-  Validate descriptor; call media->init if supplied.
-
-rv32ftl_record_count(media)
-  volume_bytes / record_size via shift.
-
-rv32ftl_erase_count(media)
-  volume_bytes / erase_size via shift.
-
-rv32ftl_record_offset(media, record)
-  record << record_shift.
-
-rv32ftl_erase_offset(media, erase_index)
-  erase_index << erase_shift.
-
-rv32ftl_read16(media, offset, value)
-  Range-checked aligned half-word read; returns RV32FTL_ERR_RANGE on OOB or
-  callback error.
-
-rv32ftl_program16(media, offset, value)
-  Range-checked aligned half-word program; rejects READ_ONLY and misaligned
-  offsets; returns callback status.
-
-rv32ftl_erase(media, erase_index)
-  Reject out-of-range and READ_ONLY; if NO_ERASE or callback NULL, succeeds
-  as a no-op; otherwise calls erase_block.
-
-rv32ftl_range_erased(media, offset, length)
-  Returns 1 if every half-word equals erased_byte repeated, 0 if any differ,
-  or negative on error. Offset/length must be even.
-
-rv32ftl_block_erased(media, erase_index)
-  Range-erased check over one erase_size block.
-
-rv32ftl_sync(media)
-  Calls optional sync callback; NULL is success.
-
-rv32ftl_bad_block(media, erase_index)
-  Calls optional is_bad callback; NULL means good.
-
-Error codes
------------
-RV32FTL_OK           0
-RV32FTL_ERR_IO      -1
-RV32FTL_ERR_RANGE   -2
-RV32FTL_ERR_READ_ONLY -3
-RV32FTL_ERR_GEOMETRY -4
-RV32FTL_ERR_FULL    -5
+Geometry rules and current helper behavior
+------------------------------------------
+v1 runtime assumes 64 B records with power-of-two record counts and
+2-byte program units (all record offsets/sizes use shifts by 6 / header
+layout 8+56 bytes). The descriptor retains record_size, program_unit,
+record_shift, erased_byte and erase_block for portability/future media,
+but fs_rd16/fs_prog16/fs_erase do not re-validate every geometry field on
+each call; init checks only that read16 and program16 are non-null (and
+calls init if present). Before any media access, fs_enter sets
+fs_media_cur to &rv32fs_media or &rv32sd_media based on the mount's media
+field; fs_init_media selects the descriptor explicitly, requires
+read16/program16 non-null, calls optional init, and scans the volume.
+fs_erase treats a NULL erase_block as success (no-op / overwrite media).
+Chunk/page index arithmetic: records = volume_bytes >> 6; record offset =
+record_index << 6; erase_block argument is page index; boards erase one
+64 B page at offset erase_index << 6. `erased_byte` is 0xFF and blank
+detection uses 0xFFFF half-word reads.
 
 Media backends
 --------------
-CH32V003 (src/board/ch32v003/hal_ch32v003.c):
-- storage reserved at 0x00003c00..0x00004000 (1,024 B, 16 x 64 B pages)
-- flash flash-locked/unlocked through raw CTLR/KEYR/MODEKEYR registers
-- read16 reads memory-mapped flash; program16 uses half-word PG programming;
-  erase uses fast 64-byte PAGE_ER; wait on BSY between operations
-- linker flash region is capped at 15,360 B and asserts storage placement
-
 QEMU (src/board/qemu-riscv32/hal_qemu.c):
-- NOLOAD storage region at 0x80010000, size 1,024 B
-- init fills all bytes with 0xFF on boot
-- read/program/erase directly manipulate the storage region
+  rv32fs_media: volume_bytes=1024, record_size=64, program_unit=2,
+    record_shift=6, erased_byte=0xFF, context=&_storage_start;
+    .init=qemu_storage_init fills 1024 bytes 0xFF at boot; read16 returns
+    little-endian pair from byte array; program16 writes two bytes;
+    erase_block fills the 64 B page at erase_index<<6 with 0xFF.
+  rv32sd_media: volume_bytes=4096, same geometry/callbacks,
+    context=&_sd_start, .init=qemu_sd_init fills 4096 bytes 0xFF.
+  Linker (qemu.ld): NOLOAD storage 1024 B @0x80010000..0x80010400 and
+  sdstore 4096 B @0x80010400..0x80011400; asserts exact boundaries.
+  Because init refills with 0xFF on every boot, QEMU filesystem contents
+  are re-formatted each QEMU run (not host-persistent).
 
-Future media:
-- EEPROM: NO_ERASE|OVERWRITE; erase is no-op; backend handles byte/word
-  programming and wear; records still use a spare block for relocation.
-- SPI NOR: erase_size >= record_size; backend supplies sector erase and
-  page-program constraints; grouped-record GC needed in FS when
-  erase_size != record_size.
-- SD/eMMC: erase/TRIM no-op; backend buffers sectors/RMW and calls sync for
-  flush; core never assumes direct CPU write into a card sector.
-- raw NAND: reliability layer must present logical erase blocks with ECC,
-  OOB handling, bad-block remap/reserve and page buffering. Core uses
-  record_size/erase_size and optional hooks; no BBT is kept in core SRAM.
+CH32V003 (src/board/ch32v003/hal_ch32v003.c):
+  rv32fs_media: volume_bytes=1024, context=&_storage_start (0x3c00),
+    init=NULL, read16 reads memory-mapped flash half-word at context+offset,
+    program16 unlocks flash keys, sets CTLR.PG, writes half-word to target,
+    waits BSY, clears PG/locks; erase_block sets CTLR.PAGE_ER, writes
+    FLASH_ADDR=context+(erase_index<<6), sets CTLR.STRT, waits BSY and
+    locks (64 B page erase).
+  rv32sd_media: volume_bytes=1024, context=&_sd_start (0x3800), same
+    callbacks/init=NULL.
+  Linker (ch32v003.ld): flash region 14336 B (0x0000..0x3800); sdstore
+    NOLOAD 1024 B @0x3800..0x3c00; storage NOLOAD 1024 B @0x3c00..0x4000;
+    asserts _etext <= 0x3800 and exact media boundaries. Blank erased
+    flash formats on first boot; subsequent boots scan existing records.
+  CH32 backend is compile/link-verified only, not run on hardware.
 
-Zero-SRAM behavior
-------------------
-The folded FTL helpers have no static mutable variables, no caches, no page
-buffers, and no lookup tables. All state is scalar and in the caller's
-fs_work workspace. Media descriptors are const data in flash/rodata. The
-filesystem selects the statically defined rv32fs_media descriptor for the
-target board.
+Zero-cache / SRAM behavior
+--------------------------
+The FTL seam keeps no static mutable state of its own; rv32fs has one
+static pointer fs_media_cur (4 B in .bss) and keeps all scan/record
+workspace in kctx.fs_work (20 B), fs_seq[2] (8 B), fs_cursor[2] (2 B).
+There are no sector buffers, caches, page copies, or lookup tables on the
+stack or in SRAM. Media descriptors are const/rodata in flash. Current
+linked footprint is 640 B total SRAM including U region 408 B, istack
+136 B, .bss 96 B (fs_media_cur 4 + kctx 92); see docs/build.txt.
+
+Porting notes / future media
+----------------------------
+A new board implements the callbacks for its storage and defines
+rv32fs_media (and optionally rv32sd_media) with context pointing at its
+storage; no core C changes. Future EEPROM/SPI NOR/SD/NAND backends can
+use the descriptor fields (erase_block, program_unit, erased_byte) and
+provide their own buffering/sync as needed; v1 FS assumes 64 B records
+and erases per record page, with performance/wear improvements (GC,
+sequence relocation) deferred. Flash program callbacks must tolerate
+erased-before-program semantics because fs_emit erases stale pages before
+reusing them.

@@ -21,8 +21,8 @@ static __attribute__((always_inline)) inline int ulen(const char *s)
 
 int scmp(const char *a, const char *b);
 char *u_arg(int index);
-const char *u_after(const char *s, const char *prefix);
 void u_error(enum u_diag diag);
+void u_error_path(int rc);
 void uusage(const char *cmd);
 int uin_read(char *buf, int len);
 int uout_write(const char *buf, int len);
@@ -31,6 +31,4 @@ void uputs(const char *s);
 int unewline(void);
 void uspace(void);
 void put_u16(int v);
-int atoi_small(const char *s);
-int u_parse_range(int argc, char *mode, uint16_t *count, int *start);
-int u_copy_paths(const char *inpath, const char *outpath, int limit);
+int u_copy_paths(const char *inpath, const char *outpath);

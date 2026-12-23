@@ -25,8 +25,8 @@ typedef char proc_slots_ok[((MAX_PROCS - 1) <= BG_STACK_COUNT &&
 
 struct proc
 {
+    uint16_t cwd;
     uint8_t sp4;
-    uint8_t cwd;
     uint8_t pending;
     uint8_t blocked;
     uint8_t state;
