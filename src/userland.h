@@ -28,32 +28,7 @@ union tool_mem
     {
         char name[NAME_LEN];
         struct sys_stat st;
-        uint8_t index;
-        uint8_t long_mode;
-        uint8_t path_arg;
     } ls;
-    struct cat_state
-    {
-        int fd;
-        uint16_t line;
-        uint8_t start;
-        uint8_t number;
-        uint8_t stdin_mode;
-        uint8_t new_line;
-        char ch;
-    } cat;
-    struct
-    {
-        int in_fd;
-        int out_fd;
-        int rc;
-        char ch;
-    } copy;
-    struct
-    {
-        int index;
-        int info;
-    } ps;
 };
 
 struct uctx
@@ -67,8 +42,6 @@ struct uctx
     uint8_t esc;
     uint8_t in_fd;
     uint8_t out_fd;
-    uint8_t in_ring;
-    uint8_t out_ring;
     uint8_t ring_pos[2];
     uint8_t ring_len[2];
     uint8_t cmd_argc;
@@ -78,7 +51,7 @@ struct uctx
     uint8_t pipe_ring[2][PIPE_BYTES];
 };
 
-typedef char uctx_size_ok[(sizeof(struct uctx) == 408) ? 1 : -1];
+typedef char uctx_size_ok[(sizeof(struct uctx) == 356) ? 1 : -1];
 
 extern struct uctx uctx;
 

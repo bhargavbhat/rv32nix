@@ -4,17 +4,18 @@ import subprocess
 
 
 class GdbClient:
-    def __init__(self, port):
+    def __init__(self, port, auto_continue=True):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
         self.sock.settimeout(5)
-        self.halted = False
+        self.halted = not auto_continue
         try:
             self.sock.settimeout(1.0)
             self._recv()
         except (socket.timeout, EOFError):
             pass
         self.sock.settimeout(5)
-        self._send(b"c")
+        if auto_continue:
+            self._send(b"c")
 
     def _send(self, data: bytes):
         checksum = sum(data) & 0xFF
@@ -47,6 +48,25 @@ class GdbClient:
             self._send(b"c")
             self.halted = False
 
+    def continue_until_stop(self):
+        self._send(b"c")
+        self.halted = False
+        reply = self._recv()
+        self.halted = True
+        return reply
+
+    def set_breakpoint(self, addr: int, kind: int = 2):
+        self._send(f"Z0,{addr:x},{kind}".encode())
+        reply = self._recv()
+        if reply != b"OK":
+            raise RuntimeError(f"gdb breakpoint set failed: {reply!r}")
+
+    def remove_breakpoint(self, addr: int, kind: int = 2):
+        self._send(f"z0,{addr:x},{kind}".encode())
+        reply = self._recv()
+        if reply != b"OK":
+            raise RuntimeError(f"gdb breakpoint clear failed: {reply!r}")
+
     def read32(self, addr: int) -> int:
         self.pause()
         self._send(f"m{addr:x},4".encode())
@@ -62,12 +82,26 @@ class GdbClient:
         if reply != b"OK":
             raise RuntimeError(f"gdb write failed: {reply!r}")
 
-    def write_bytes(self, addr: int, data: bytes):
+    def write_bytes(self, addr: int, data: bytes, chunk: int = 256):
         self.pause()
-        self._send(f"M{addr:x},{len(data):x}:{data.hex()}".encode())
-        reply = self._recv()
-        if reply != b"OK":
-            raise RuntimeError(f"gdb write failed: {reply!r}")
+        cur = addr
+        remaining = len(data)
+        pos = 0
+        while remaining > 0:
+            n = min(chunk, remaining)
+            part = data[pos:pos + n]
+            self._send(f"M{cur:x},{n:x}:{part.hex()}".encode())
+            reply = self._recv()
+            if reply != b"OK":
+                raise RuntimeError(f"gdb write failed: {reply!r}")
+            cur += n
+            pos += n
+            remaining -= n
+
+    def get_regs(self) -> bytes:
+        self.pause()
+        self._send(b"g")
+        return bytes.fromhex(self._recv().decode())
 
     def read_bytes(self, addr: int, length: int, chunk: int = 512) -> bytes:
         self.pause()

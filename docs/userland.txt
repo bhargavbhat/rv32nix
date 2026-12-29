@@ -111,6 +111,9 @@ the console is empty):
   - Printable ASCII (32..126): store and echo one char while
     input_len < INPUT_LEN-1 (31); further chars are silently ignored.
   - Tab (9) and all other control bytes are ignored (not editable input).
+    Kernel con_read intercepts Ctrl+C (3) and Ctrl+Z (0x1a) for fg_pid and
+    converts them to SIGINT/SIGTSTP via proc_kill, so they never reach the
+    shell line buffer.
 The shell does not exit; there is no exit applet or command. The prompt
 is printed after every accepted line; diagnostics use raw console stdout.
 

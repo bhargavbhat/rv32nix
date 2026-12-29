@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include "syscall.h"
 
+struct rv32ftl_media;
+
 enum
 {
     RV32FS_ANY = -1,
@@ -77,17 +79,16 @@ struct fs_dirent
 
 struct rv32fs_work
 {
-    uint32_t seq;
+    uint16_t key;
     uint16_t phys;
+    uint16_t seq;
     uint8_t len;
-    uint8_t kind;
-    uint8_t id;
-    uint8_t idx;
     uint8_t mount;
     union
     {
         struct fs_inode inode;
         struct fs_dirent entry;
+        uint32_t word;
     } u;
 };
 
@@ -96,6 +97,7 @@ int rv32fs_node_local(int node);
 int rv32fs_make_node(int mount, int local);
 int rv32fs_is_dev(int node);
 int rv32fs_dev_pin(int node);
+int rv32fs_geom_chk(const struct rv32ftl_media *media);
 int rv32fs_init(void);
 int rv32fs_mount(const char *path);
 int rv32fs_umount(const char *path);
@@ -121,7 +123,7 @@ static __attribute__((always_inline)) inline void rv32fs_open_clear(uint8_t *ope
     open[2] = 0;
 }
 
-static __attribute__((always_inline)) inline void rv32fs_open_set(uint8_t *open, uint16_t id, uint8_t flags)
+static inline void rv32fs_open_set(uint8_t *open, uint16_t id, uint8_t flags)
 {
     open[0] = 0;
     open[1] = (uint8_t)(id & 0xFFu);
@@ -129,7 +131,7 @@ static __attribute__((always_inline)) inline void rv32fs_open_set(uint8_t *open,
                         ((id >> 8) != 0 ? RV32FS_OPEN_ID_HI : 0));
 }
 
-static __attribute__((always_inline)) inline int rv32fs_open_valid(const uint8_t *open)
+static inline int rv32fs_open_valid(const uint8_t *open)
 {
     return (open[2] & RV32FS_OPEN_VALID) != 0;
 }
@@ -145,13 +147,13 @@ static __attribute__((always_inline)) inline uint8_t rv32fs_open_flags(const uin
     return (uint8_t)(open[2] & 0x38u);
 }
 
-static __attribute__((always_inline)) inline uint16_t rv32fs_open_offset(const uint8_t *open)
+static inline uint16_t rv32fs_open_offset(const uint8_t *open)
 {
     return (uint16_t)((uint16_t)open[0] |
                       ((uint16_t)(open[2] & 0x07u) << 8));
 }
 
-static __attribute__((always_inline)) inline void rv32fs_open_set_offset(uint8_t *open, uint16_t offset)
+static inline void rv32fs_open_set_offset(uint8_t *open, uint16_t offset)
 {
     open[0] = (uint8_t)(offset & 0xFFu);
     open[2] = (uint8_t)((open[2] & 0xF8u) | ((offset >> 8) & 0x07u));

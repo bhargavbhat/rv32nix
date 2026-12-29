@@ -3,19 +3,31 @@
     .globl trap_entry
 trap_entry:
     csrrw sp, mscratch, sp
-    addi sp, sp, -64
-    .irp r, 1,3,4,5,6,7,8,9,10,11,12,13,14,15
-    sw x\r, \r*4(sp)
-    .endr
-    addi x5, sp, 64
-    sw x5, 8(sp)
+    addi sp, sp, -40
+    sw x1, 0(sp)
+    sw x5, 4(sp)
+    sw x6, 8(sp)
+    sw x7, 12(sp)
+    sw x10, 16(sp)
+    sw x11, 20(sp)
+    sw x12, 24(sp)
+    sw x13, 28(sp)
+    sw x14, 32(sp)
+    sw x15, 36(sp)
     la x5, _istack_bottom
     bltu sp, x5, trap_bad
     call trap_handler
-    .irp r, 1,3,4,5,6,7,8,9,10,11,12,13,14,15
-    lw x\r, \r*4(sp)
-    .endr
-    addi sp, sp, 64
+    lw x1, 0(sp)
+    lw x5, 4(sp)
+    lw x6, 8(sp)
+    lw x7, 12(sp)
+    lw x10, 16(sp)
+    lw x11, 20(sp)
+    lw x12, 24(sp)
+    lw x13, 28(sp)
+    lw x14, 32(sp)
+    lw x15, 36(sp)
+    addi sp, sp, 40
     csrrw sp, mscratch, sp
     mret
 trap_bad:

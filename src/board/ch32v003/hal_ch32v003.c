@@ -173,7 +173,7 @@ static uint32_t ch32_pin_loc(int pin)
 
 static int ch32_gpio_valid(int pin)
 {
-    return hal_gpio_valid_pin(pin) && ch32_pin_loc(pin) != 0;
+    return hal_gpio_valid_pin(pin) && pin < 15;
 }
 static void ch32_gpio_configure(int pin, int mode)
 {
@@ -287,8 +287,8 @@ static __attribute__((noinline)) void ch32_flash_start(void)
 static __attribute__((noinline)) void ch32_flash_end(uint32_t bit)
 {
     ch32_flash_wait();
-    *ch32_flash_word(CH32_FLASH_CTLR) &= ~bit;
-    *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_LOCK_BITS;
+    *ch32_flash_word(CH32_FLASH_CTLR) =
+        (*ch32_flash_word(CH32_FLASH_CTLR) & ~bit) | CH32_FLASH_LOCK_BITS;
 }
 
 static uint32_t ch32_storage_addr(const void *context, uint32_t offset)
@@ -302,9 +302,22 @@ static int ch32_storage_read16(const void *context, uint32_t offset, uint16_t *v
     return RV32FTL_OK;
 }
 
+static __attribute__((noinline, noipa)) uint32_t ch32_flash_target(
+    const void *context, uint32_t offset, uint32_t len)
+{
+    if (((uintptr_t)context & ~(uintptr_t)0x400u) !=
+            (uintptr_t)&_sd_start)
+        return 0;
+    if (len > 1024u || offset >= 1024u || (offset & (len - 1u)) != 0)
+        return 0;
+    return (uint32_t)((uintptr_t)context + offset);
+}
+
 static int ch32_storage_program16(const void *context, uint32_t offset, uint16_t value)
 {
-    uint32_t addr = ch32_storage_addr(context, offset);
+    uint32_t addr = ch32_flash_target(context, offset, 2u);
+    if (addr == 0)
+        return RV32FTL_ERR_RANGE;
     ch32_flash_start();
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_PG;
     *(volatile uint16_t *)(uintptr_t)addr = value;
@@ -314,7 +327,12 @@ static int ch32_storage_program16(const void *context, uint32_t offset, uint16_t
 
 static int ch32_storage_erase(const void *context, uint32_t erase_index)
 {
-    uint32_t addr = ch32_storage_addr(context, erase_index << 6);
+    uint32_t addr;
+    if (erase_index >= 16u)
+        return RV32FTL_ERR_RANGE;
+    addr = ch32_flash_target(context, erase_index << 6, 64u);
+    if (addr == 0)
+        return RV32FTL_ERR_RANGE;
     ch32_flash_start();
     *ch32_flash_word(CH32_FLASH_CTLR) |= CH32_FLASH_PAGE_ER;
     *ch32_flash_word(CH32_FLASH_ADDR) = addr;
@@ -330,6 +348,7 @@ const struct rv32ftl_media rv32fs_media =
     .program_unit = 2u,
     .record_shift = 6u,
     .erased_byte = 0xFFu,
+    .rww = RV32FTL_RWW_NONE,
     .context = &_storage_start,
     .init = 0,
     .read16 = ch32_storage_read16,
@@ -344,6 +363,7 @@ const struct rv32ftl_media rv32sd_media =
     .program_unit = 2u,
     .record_shift = 6u,
     .erased_byte = 0xFFu,
+    .rww = RV32FTL_RWW_NONE,
     .context = &_sd_start,
     .init = 0,
     .read16 = ch32_storage_read16,

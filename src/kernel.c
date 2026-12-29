@@ -110,7 +110,7 @@ static uint8_t *fd_open_state(int fd)
     uint8_t *open;
     if (fd < SYS_FD_FIRST || fd >= SYS_FD_FIRST + PROC_MAX_FDS)
         return 0;
-    open = proc_open_state(proc_current_pid(), fd - SYS_FD_FIRST);
+    open = proc_open_state((int)kctx.current_pid, fd - SYS_FD_FIRST);
     if (open == 0 || rv32fs_open_valid(open) == 0)
         return 0;
     return open;
@@ -119,26 +119,26 @@ static uint8_t *fd_open_state(int fd)
 int sys_open(const char *path, int flags)
 {
     int id;
-    uint8_t *open = 0;
+    int cwd;
+    uint8_t *open;
     uint8_t of;
     int slot;
-    sched(0);
+    sched0();
     if (!str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
+    open = proc_open_state((int)kctx.current_pid, 0);
     for (slot = 0; slot < PROC_MAX_FDS; slot++)
     {
-        uint8_t *cand = &kctx.open_state[kctx.current_pid][slot][0];
-        if (rv32fs_open_valid(cand) == 0)
-        {
-            open = cand;
+        if (rv32fs_open_valid(open) == 0)
             break;
-        }
+        open += RV32FS_OPEN_BYTES;
     }
-    if (open == 0)
+    if (slot == PROC_MAX_FDS)
         return -ENOSPC;
-    id = rv32fs_find(proc_current()->cwd, path, RV32FS_FILE);
+    cwd = proc_current()->cwd;
+    id = rv32fs_find(cwd, path, RV32FS_FILE);
     if (id == -ENOENT && (flags & SYS_O_CREATE) != 0)
-        id = rv32fs_create(proc_current()->cwd, path);
+        id = rv32fs_create(cwd, path);
     if (id < 0)
         return id;
     if ((flags & SYS_O_TRUNC) != 0 && !rv32fs_is_dev(id))
@@ -164,7 +164,7 @@ int sys_open(const char *path, int flags)
 int sys_close(int fd)
 {
     uint8_t *open;
-    sched(0);
+    sched0();
     open = fd_open_state(fd);
     if (open == 0)
         return -EBADF;
@@ -178,7 +178,7 @@ int sys_lseek(int fd, int offset, int whence)
     int base = 0;
     int target;
     uint16_t flags;
-    sched(0);
+    sched0();
     open = fd_open_state(fd);
     if (open == 0)
         return -EBADF;
@@ -210,7 +210,7 @@ int sys_remove(const char *path)
     int id;
     int pid;
     int slot;
-    sched(0);
+    sched0();
     if (!str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
     id = rv32fs_find(proc_current()->cwd, path, RV32FS_FILE);
@@ -218,13 +218,14 @@ int sys_remove(const char *path)
         return id;
     for (pid = 0; pid < MAX_PROCS; pid++)
     {
+        uint8_t *open = proc_open_state(pid, 0);
         for (slot = 0; slot < PROC_MAX_FDS; slot++)
         {
-            uint8_t *open = proc_open_state(pid, slot);
-            if (open != 0 && rv32fs_open_valid(open) &&
+            if (rv32fs_open_valid(open) &&
                     (rv32fs_open_flags(open) & RV32FS_OPEN_DEVICE) == 0 &&
                     rv32fs_open_id(open) == (uint16_t)id)
                 return -EBUSY;
+            open += RV32FS_OPEN_BYTES;
         }
     }
     return rv32fs_remove(id);
@@ -234,7 +235,7 @@ int sys_rename(const char *oldpath, const char *newpath)
 {
     int id;
     int cwd;
-    sched(0);
+    sched0();
     if (!str_ok(oldpath, SYS_PATH_LEN) || !str_ok(newpath, SYS_PATH_LEN))
         return -EFAULT;
     cwd = proc_current()->cwd;
@@ -246,13 +247,28 @@ int sys_rename(const char *oldpath, const char *newpath)
 
 __attribute__((noinline)) static int con_read(char *buf, int len)
 {
-    int i;
-    for (i = 0; i < len; i++)
+    int i = 0;
+    while (i < len)
     {
         int c;
-        while ((c = hal_console_getc()) < 0)
+        if (kctx.current_pid != kctx.fg_pid)
+        {
             sched(1);
-        buf[i] = (char)c;
+            continue;
+        }
+        c = hal_console_getc();
+        if (c < 0)
+        {
+            sched(1);
+            continue;
+        }
+        if (c == 3 || c == 26)
+        {
+            (void)proc_kill((int)kctx.fg_pid, c == 3 ? SIGINT : SIGTSTP);
+            sched(1);
+            continue;
+        }
+        buf[i++] = (char)c;
     }
     return len;
 }
@@ -306,7 +322,7 @@ static int sys_write_fd(int fd, const char *buf, int len)
 
 int sys_write(int fd, const char *buf, int len)
 {
-    sched(0);
+    sched0();
     if (len < 0 || (buf == 0 && len > 0))
         return -EINVAL;
     if (len > 0 && !is_ro_ptr(buf, len))
@@ -316,12 +332,12 @@ int sys_write(int fd, const char *buf, int len)
     return sys_write_fd(fd, buf, len);
 }
 
-__attribute__((noinline)) int sys_read(int fd, char *buf, int len)
+__attribute__((noinline, noipa)) int sys_read(int fd, char *buf, int len)
 {
     uint8_t *open;
     uint16_t flags;
     int id;
-    sched(0);
+    sched0();
     if (len == 0)
         return 0;
     if (len < 0 || buf == 0)
@@ -363,7 +379,7 @@ __attribute__((noinline)) int sys_read(int fd, char *buf, int len)
 
 int sys_stat(const char *path, struct sys_stat *st)
 {
-    sched(0);
+    sched0();
     if (st == 0 || path == 0 || path[0] == '\0')
         return -EINVAL;
     if (!is_rw_ptr(st, (int)sizeof(*st)) || !str_ok(path, SYS_PATH_LEN))
@@ -374,7 +390,7 @@ int sys_stat(const char *path, struct sys_stat *st)
 int sys_ps_info(int index)
 {
     struct proc *p;
-    sched(0);
+    sched0();
     if (index < 0 || index >= MAX_PROCS)
         return -EINVAL;
     p = &kctx.procs[index];
@@ -385,9 +401,9 @@ int sys_ps_info(int index)
 
 int sys_readdir(const char *path, int index, char *name, int name_len, struct sys_stat *st)
 {
-    struct proc *p = proc_current();
+    int cwd = proc_current()->cwd;
     int dir_inum;
-    sched(0);
+    sched0();
     if (name == 0 || name_len <= 0)
         return -EINVAL;
     if (!is_rw_ptr(name, name_len) ||
@@ -396,9 +412,9 @@ int sys_readdir(const char *path, int index, char *name, int name_len, struct sy
     if (path != 0 && path[0] != '\0' && !str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
     if (path == 0 || path[0] == '\0')
-        dir_inum = p->cwd;
+        dir_inum = cwd;
     else
-        dir_inum = rv32fs_find(proc_current()->cwd, path, RV32FS_DIR);
+        dir_inum = rv32fs_find(cwd, path, RV32FS_DIR);
     if (dir_inum < 0)
         return dir_inum;
     return rv32fs_readdir(dir_inum, index, name, name_len, st);
@@ -406,24 +422,23 @@ int sys_readdir(const char *path, int index, char *name, int name_len, struct sy
 
 int sys_chdir(const char *path)
 {
-    struct proc *p = proc_current();
     int id = RV32FS_ROOT_NODE;
-    sched(0);
+    sched0();
     if (path != 0 && path[0] != '\0')
     {
         if (!str_ok(path, SYS_PATH_LEN))
             return -EFAULT;
-        id = rv32fs_find(p->cwd, path, RV32FS_DIR);
+        id = rv32fs_find(proc_current()->cwd, path, RV32FS_DIR);
         if (id < 0)
             return -ENOENT;
     }
-    p->cwd = (uint8_t)id;
+    proc_current()->cwd = (uint16_t)id;
     return 0;
 }
 
 int sys_getcwd(char *buf, int len)
 {
-    sched(0);
+    sched0();
     if (buf == 0 || len <= 0)
         return -EINVAL;
     if (!is_rw_ptr(buf, len))
@@ -433,7 +448,7 @@ int sys_getcwd(char *buf, int len)
 
 int sys_mount(const char *path)
 {
-    sched(0);
+    sched0();
     if (path != 0 && !str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
     return rv32fs_mount(path);
@@ -441,7 +456,7 @@ int sys_mount(const char *path)
 
 int sys_umount(const char *path)
 {
-    sched(0);
+    sched0();
     if (path != 0 && !str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
     return rv32fs_umount(path);
@@ -449,7 +464,7 @@ int sys_umount(const char *path)
 
 int sys_mkdir(const char *path)
 {
-    sched(0);
+    sched0();
     if (!str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
     return rv32fs_mkdir(proc_current()->cwd, path);
@@ -457,7 +472,7 @@ int sys_mkdir(const char *path)
 
 int sys_rmdir(const char *path)
 {
-    sched(0);
+    sched0();
     if (!str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
     return rv32fs_rmdir(proc_current()->cwd, path);
@@ -466,7 +481,7 @@ int sys_rmdir(const char *path)
 int sys_spawn(void (*entry)(void))
 {
     uintptr_t e = (uintptr_t)entry;
-    sched(0);
+    sched0();
     if (e < (uintptr_t)&_stext || e >= (uintptr_t)&_etext)
         return -EFAULT;
     return proc_spawn(entry);
@@ -474,7 +489,7 @@ int sys_spawn(void (*entry)(void))
 
 int sys_kill(int pid, int sig)
 {
-    sched(0);
+    sched0();
     return proc_kill(pid, sig);
 }
 
@@ -490,7 +505,7 @@ void sys_exit(int status)
 
 int sys_wait(int pid)
 {
-    sched(0);
+    sched0();
     return proc_wait(pid);
 }
 

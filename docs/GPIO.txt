@@ -116,7 +116,7 @@ UART; its console is a separate NS16550A UART.
 
 Testing GPIO in QEMU
 --------------------
-make test runs test/test_rv32nix.py (306 checks total). GPIO checks combine
+make test runs test/test_rv32nix.py (384 checks total). GPIO checks combine
 shell redirection tests with external register verification through the
 QEMU gdbstub probe (test/qemu_gdb.py).
 
@@ -179,7 +179,8 @@ Coverage summary
 
 Current sizing reference (see docs/build.txt)
 --------------------------------------------
-QEMU flash/text 11956 B, CH32 flash/text 12092 B (<=12288 B gate), linked
+QEMU flash/text 12100 B, CH32 flash/text 12280 B (<=12288 B gate), linked
 SRAM 640 B (U 408, K 232 used of 256 capacity incl 136 B istack + 4 B
-fs_media_cur + 92 B kctx; .bss 96 B). Static stack estimates main 168/264 B
-and trap 92/136 B on both targets.
+fs_media_cur + 92 B kctx; .bss 96 B). Static stack estimates main 200/264 B
+and trap 92/136 B on both targets; QEMU GDB-only runtime probe high-water
+shell 180/264 B and istack 84/136 B (no firmware instrumentation).

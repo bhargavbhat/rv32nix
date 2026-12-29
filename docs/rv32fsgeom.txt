@@ -10,6 +10,10 @@ geometry shared by internal and SD media:
 
   64 B record = 8 B header + 56 B payload
   media volume = power-of-two count of 64 B records/erase blocks
+  validated at startup by rv32fs_geom_chk(): descriptor non-null,
+  read16/program16 non-null, record_size=64, program_unit=2, record_shift=6,
+  erased_byte=0xFF, rww=RV32FTL_RWW_SAFE or RV32FTL_RWW_NONE, and
+  volume_bytes power of two in 128..8192.
 
 Per-record header (little-endian half-words)
 --------------------------------------------
@@ -28,26 +32,38 @@ Kinds:
   0 invalid (also erased 0xFF first byte fails commit check)
 
 Lookup key = (kind << 14) | (id << 8) | idx (16-bit).
-A record is valid if header word 0 low byte == 0xA5 and kind != 0.
-fs_scan walks every 64 B slot in the active media, selects valid records
-with matching key and maximum 16-bit seq (strict '>' keeps earlier slot on
-ties). Sequence values increment per emitted record per media and wrap
-modulo 65536; no relocation/GC exists in v1.
+fs_page() classifies a page as 0 invalid, 1 valid or 2 blank:
+  - out-of-range page or read error -> 0.
+  - Blank (2) requires all four header half-words and all 28 payload
+    half-words to be 0xFFFF; any partially blank page -> 0.
+  - Nonblank valid requires header word 0 low byte == 0xA5; word 0 high
+    byte (kind<<6|id) exactly 0x40 (SUPER kind=1 id=0) or >= 0x80
+    (INODE kind=2 / DATA kind=3, id 0..63); word 1 high byte == 0;
+    reserved word 3 == 0xFFFF; nonzero idx only for DATA and idx < record
+    count. Anything else -> 0.
+fs_scan walks every 64 B slot in the active media, accepts only state 1
+valid records with matching key and maximum 16-bit seq (strict '>' keeps
+earlier slot on ties). Sequence values increment per emitted record per
+media and wrap modulo 65536; no relocation/GC exists in v1.
 
 Payload layouts
 ---------------
 SUPER:
   payload[0..3] = 'V','F','S','1'; remaining payload bytes 0.
-  Startup only checks that at least one valid SUPER record exists when
-  media is non-empty; payload contents are not validated.
+  fs_super_ok() validates exact little-endian payload word 0x31534656
+  ("VFS1") during startup; a kind=1 record with wrong payload does not
+  count as a valid SUPER and nonblank media without one fails startup.
 
 INODE (6 bytes at payload offset 0):
   +0 uint16 size    file length 0..1024 (0 for directories)
   +2 uint8 type     1 FILE, 2 DIR
   +3 uint8 parent   parent dir inode local id (mount root parent = self)
-  +4 uint8 blocks   reserved; stays 0 in current build
-  +5 uint8 spare    0
+  +4 uint8 blocks   reserved; must be 0
+  +5 uint8 spare    must be 0
   Remaining payload bytes are 0 on creation and preserved on rewrite.
+  fs_load_inode() validates parent 1..63, type 1 or 2, blocks==0,
+  spare==0, file size <=1024 and directory size ==0; malformed metadata
+  returns -EIO.
 
 DATA for a file:
   payload[0..55] = file bytes at circular file offset idx*56.
@@ -65,7 +81,8 @@ DATA for a directory:
   slot with meta==0 across chunks (creating a new DATA record when the
   next chunk index does not exist). Deletion zeroes the 8 B slot in place
   via a new record for that chunk. Directory size stays 0; emptiness is
-  detected by scanning for any meta != 0.
+  detected by scanning for any meta != 0. Nonzero dirent metadata with
+  bit 7 set or id bits (meta & 0x3F) == 0 is rejected with -EIO.
 
 Chunk arithmetic and limits
 ---------------------------
@@ -92,10 +109,13 @@ Media volumes (records = volume_bytes >> 6; cursor mask = records-1)
 Writing, commit and erase ordering
 ----------------------------------
 fs_emit(oldpage, patch, src):
-  1. Scan from kctx.fs_cursor[which] across all records round-robin.
-     Occupied slot: low byte of header word 0 == 0xA5. Non-empty invalid
-     slot (word != 0xFFFF): erase its 64 B page before programming; blank
-     0xFFFF slot needs no erase. If all slots occupied: -ENOSPC.
+  1. Scan from kctx.fs_cursor[which] across all records round-robin,
+     classifying each slot with fs_page():
+       - state 1 valid: occupied, skip;
+       - state 2 blank (all 0xFFFF): reuse directly, no erase;
+       - state 0 invalid/torn/stale: erase its 64 B page before
+         programming; erase failure returns -EIO.
+     If all slots are valid: -ENOSPC.
   2. Increment per-media 16-bit sequence.
   3. Program payload (28 half-words, merging patch bytes from src and
      unpatched bytes read from oldpage when oldpage exists), then header
@@ -103,10 +123,11 @@ fs_emit(oldpage, patch, src):
      Header bytes 6..7 are left unprogrammed (0xFFFF on erased media).
   4. Erase oldpage (if any) after the new committed record exists; erase
      failure is ignored (best effort).
-fs_erase_objects(kind,id) scans all records and erases matching valid
-records (used by truncate/remove/rmdir/free). Record deletion/updates do
-not compact; obsolete pages are reclaimed only when the round-robin
-allocator reuses them. There is no CRC, journal, cache, or GC.
+fs_erase_objects(kind,id) scans all records and erases only state 1 valid
+matching records (used by truncate/remove/rmdir/free); invalid/blank pages
+are left alone. Record deletion/updates do not compact; obsolete pages are
+reclaimed only when the round-robin allocator reuses them. There is no
+CRC, journal, cache, or GC.
 
 Open-state geometry (kernel RAM, not on media)
 ----------------------------------------------
@@ -117,7 +138,11 @@ Open-state geometry (kernel RAM, not on media)
 Current implementation note
 ---------------------------
 All features above are active in v1 (multi-chunk 1024 B files, persistent
-directories, mounts, rename/remove/rmdir, truncated writes). Larger
-volumes need only a valid media descriptor with power-of-two record count
-and 64 B-sized records; larger records, compressed headers, sequence
-relocation/wear leveling and GC are deferred.
+directories, mounts, rename/remove/rmdir, truncated writes). Startup
+requires descriptors to pass rv32fs_geom_chk() (volume 128..8192 B,
+power-of-two record count, 64 B records, 2 B program unit, erased 0xFF,
+rww SAFE/NONE) and validates SUPER "VFS1", root inodes (DIR, parent=self,
+size 0), record headers/blank pages, inode fields and dirent metadata;
+nonblank media without a valid SUPER/root is not reformatted. Larger
+records, compressed headers, sequence relocation/wear leveling, CRC and GC
+are deferred.

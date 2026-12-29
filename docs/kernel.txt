@@ -26,8 +26,10 @@ Boot flow
 ---------
 main():
   1. hal_init()        bind kctx.hal = &hal_ops; console_init; timer_enable
-  2. rv32fs_init()     format/init internal 1 KiB media and SD media, then
-                       mark root, home, etc and sd0 mounted
+  2. rv32fs_init()     validate media geometry (rv32fs_geom_chk) and
+                       records/SUPER/root inodes, format/init internal
+                       1 KiB media and SD media, then mark root, home, etc
+                       and sd0 mounted
   3. panic("fs init failed") if rv32fs_init fails
   4. proc_init(RV32FS_ROOT_NODE)
   5. userland_run()    print prompt and run the shell loop
@@ -117,7 +119,11 @@ int sys_lseek(int fd, int offset, int whence)
 int sys_read(int fd, char *buf, int len)
   sched(0); len==0 returns 0; negative len or null buf -> -EINVAL;
   validates writable range with is_rw_ptr(buf, len) -> -EFAULT. fd 0 reads
-  one console byte (blocking/yielding). fd 2..5 must be valid:
+  one console byte (blocking/yielding). con_read only consumes terminal
+  input when current_pid == kctx.fg_pid; a non-foreground caller schedules
+  instead. Ctrl+C (0x03) and Ctrl+Z (0x1a) map to proc_kill(fg_pid, SIGINT)
+  and proc_kill(fg_pid, SIGTSTP) then schedule, without storing the byte.
+  fd 2..5 must be valid:
   - TTY devices: ttyS1 pin>=17 -> -ENODEV; others con_read(buf, len).
   - GPIO devices: one ASCII '0'/'1' byte at offset 0, then 0.
   - files: rv32fs_read(id, offset, buf, len); advances offset by bytes read.
@@ -221,8 +227,8 @@ kctx fields (offsets asserted in kctx.h):
   GPIO nibbles, CH32 tick/flag state); +0x0c irq_count; +0x10 procs[2]
   (16 B, 8 B per PCB: cwd@0, sp4@2, pending@3, blocked@4, state@5,
   status@6, parent@7); +0x20 open_state[2][4][3] 24 B; +0x38 need_sched,
-  current_pid, fs_mounted, pad0; +0x3c fs_work 20 B (seq32, phys16, len,
-  kind, id, idx, mount, union inode6/dirent8); +0x50 fs_seq[2] 8 B;
+  current_pid, fs_mounted, fg_pid; +0x3c fs_work 20 B (seq32, phys16, len,
+  kind, id, idx, mount, union inode6/dirent8/word4); +0x50 fs_seq[2] 8 B;
   +0x58 fs_cursor[2] 2 B; pad to 92 B.
 Userland stacks/state are in struct uctx (408 B); see process.txt and
 userland.txt. Linker regions are exact/asserted: U region 408 B, K region

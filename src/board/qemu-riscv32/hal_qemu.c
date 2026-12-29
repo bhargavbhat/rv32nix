@@ -139,7 +139,7 @@ static uint8_t *qemu_media_bytes(const void *context)
     return (uint8_t *)(uintptr_t)context;
 }
 
-static int qemu_media_init(const void *context, uint32_t size)
+__attribute__((noinline)) static int qemu_media_init(const void *context, uint32_t size)
 {
     uint32_t i;
     uint8_t *p = qemu_media_bytes(context);
@@ -190,6 +190,7 @@ const struct rv32ftl_media rv32fs_media =
     .program_unit = 2u,
     .record_shift = 6u,
     .erased_byte = 0xFFu,
+    .rww = RV32FTL_RWW_SAFE,
     .context = &_storage_start,
     .init = qemu_storage_init,
     .read16 = qemu_storage_read16,
@@ -204,6 +205,7 @@ const struct rv32ftl_media rv32sd_media =
     .program_unit = 2u,
     .record_shift = 6u,
     .erased_byte = 0xFFu,
+    .rww = RV32FTL_RWW_SAFE,
     .context = &_sd_start,
     .init = qemu_sd_init,
     .read16 = qemu_storage_read16,

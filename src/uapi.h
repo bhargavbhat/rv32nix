@@ -11,14 +11,7 @@ enum u_diag
     U_DIAG_INVALID_OP
 };
 
-static __attribute__((always_inline)) inline int ulen(const char *s)
-{
-    int n = 0;
-    while (s[n] != '\0')
-        n++;
-    return n;
-}
-
+int ulen(const char *s);
 int scmp(const char *a, const char *b);
 char *u_arg(int index);
 void u_error(enum u_diag diag);

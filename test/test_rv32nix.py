@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ PROMPT = "root@rv32nix:/# "
 CC = "riscv64-unknown-elf-gcc"
 
 results = []
+_ch32_cache = None
 
 
 def check(name, ok, detail=""):
@@ -76,24 +78,102 @@ def elf_metrics(elf):
 
 
 def build_ch32_metrics():
+    global _ch32_cache
+    if _ch32_cache is not None:
+        return _ch32_cache
     tmp = tempfile.mkdtemp(prefix="rv32nix-ch32-")
     try:
         subprocess.run(
             ["make", "-s", "-C", ROOT, "BOARD=ch32v003", "BUILD_DIR=" + tmp, "all"],
             check=True, capture_output=True, text=True)
         elf = os.path.join(tmp, "rv32nix.elf")
+        with open(elf, "rb") as handle:
+            elf_bytes = handle.read()
         metrics = elf_metrics(elf)
         stack = stack_estimate(elf)
+        disasm = subprocess.check_output(
+            ["riscv64-unknown-elf-objdump", "-d", "--no-show-raw-insn", elf],
+            text=True)
         metrics.update({
             "elf": elf,
+            "elf_bytes": elf_bytes,
+            "disasm": disasm,
             "stack_est": stack[0],
             "stack_chain": stack[1],
             "trap_est": stack[2],
             "trap_chain": stack[3],
         })
+        _ch32_cache = metrics
         return metrics
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def elf32_vaddr_bytes(elf_data, vaddr, size):
+    e_shoff = struct.unpack_from("<I", elf_data, 0x20)[0]
+    e_shentsize = struct.unpack_from("<H", elf_data, 0x2E)[0]
+    e_shnum = struct.unpack_from("<H", elf_data, 0x30)[0]
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_type = struct.unpack_from("<I", elf_data, off + 4)[0]
+        sh_addr = struct.unpack_from("<I", elf_data, off + 12)[0]
+        sh_offset = struct.unpack_from("<I", elf_data, off + 16)[0]
+        sh_size = struct.unpack_from("<I", elf_data, off + 20)[0]
+        if sh_type == 1 and sh_addr <= vaddr and vaddr + size <= sh_addr + sh_size:
+            start = sh_offset + (vaddr - sh_addr)
+            data = elf_data[start:start + size]
+            if len(data) == size:
+                return data
+    raise RuntimeError(f"vaddr range not in ELF file: {vaddr:#x}+{size}")
+
+
+def disasm_function(disasm, name):
+    match = re.search(
+        rf"^[0-9a-f]+ <{re.escape(name)}>:\n(.*?)(?=^[0-9a-f]+ <|\Z)",
+        disasm, re.M | re.S)
+    if not match:
+        raise RuntimeError(f"function not in disassembly: {name}")
+    return match.group(1)
+
+
+def unpack_media(data):
+    fields = struct.unpack("<IHHHBBIIIII", data)
+    return {
+        "volume_bytes": fields[0],
+        "record_size": fields[1],
+        "program_unit": fields[2],
+        "record_shift": fields[3],
+        "erased_byte": fields[4],
+        "rww": fields[5],
+        "context": fields[6],
+        "init": fields[7],
+        "read16": fields[8],
+        "program16": fields[9],
+        "erase_block": fields[10],
+    }
+
+
+def pack_media(**over):
+    media = {
+        "volume_bytes": 1024,
+        "record_size": 64,
+        "program_unit": 2,
+        "record_shift": 6,
+        "erased_byte": 0xFF,
+        "rww": 1,
+        "context": 0x1000,
+        "init": 0x2000,
+        "read16": 0x3000,
+        "program16": 0x4000,
+        "erase_block": 0x5000,
+    }
+    media.update(over)
+    return struct.pack(
+        "<IHHHBBIIIII",
+        media["volume_bytes"], media["record_size"], media["program_unit"],
+        media["record_shift"], media["erased_byte"], media["rww"],
+        media["context"], media["init"], media["read16"],
+        media["program16"], media["erase_block"])
 
 
 def stack_estimate(elf):
@@ -329,6 +409,12 @@ class Asm:
     def call(self, target):
         self.jal(1, target - self.pc())
 
+    def irq_off(self):
+        self.emit((0x300 << 20) | (8 << 15) | (7 << 12) | 0x73)
+
+    def irq_on(self):
+        self.emit((0x300 << 20) | (8 << 15) | (6 << 12) | 0x73)
+
     def end_loop(self):
         loop_pc = self.pc()
         self.jal(0, 0)
@@ -358,7 +444,23 @@ def find_any_symbol(elf, prefix):
     return matches[0][1]
 
 
-def run_scratch(gdb, prog, nwords):
+def guest_write(gdb, addr, data):
+    gdb.pause()
+    try:
+        gdb.write_bytes(addr, data)
+    finally:
+        gdb.resume()
+
+
+def guest_read(gdb, addr, length):
+    gdb.pause()
+    try:
+        return gdb.read_bytes(addr, length)
+    finally:
+        gdb.resume()
+
+
+def launch_scratch(gdb, prog, nwords, stack=SCRATCH_STACK, resume=True):
     gdb.pause()
     gdb._send(b"g")
     saved = bytes.fromhex(gdb._recv().decode())
@@ -367,16 +469,24 @@ def run_scratch(gdb, prog, nwords):
     for i in range(nwords):
         gdb.write32(MAILBOX + 4 * i, 0xDEADBEEF)
     regs = bytearray(saved)
-    regs[8:12] = SCRATCH_STACK.to_bytes(4, "little")
+    regs[8:12] = stack.to_bytes(4, "little")
     regs[32:36] = MAILBOX.to_bytes(4, "little")
     regs[128:132] = SCRATCH.to_bytes(4, "little")
     gdb._send(b"G" + regs.hex().encode())
     if gdb._recv() != b"OK":
         raise RuntimeError("gdb register set failed")
+    if not resume:
+        gdb.halted = True
+        return saved
     gdb.halted = False
     gdb._send(b"c")
+    return saved
+
+
+def wait_scratch(gdb, prog, saved, nwords, timeout=5.0, resume=True):
     done = False
-    for _ in range(100):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
         time.sleep(0.05)
         gdb.pause()
         gdb._send(b"g")
@@ -394,9 +504,31 @@ def run_scratch(gdb, prog, nwords):
     gdb._send(b"G" + saved.hex().encode())
     if gdb._recv() != b"OK":
         raise RuntimeError("gdb register restore failed")
+    if not resume:
+        gdb.halted = True
+        return [signed32(v) for v in vals]
     gdb.halted = False
     gdb._send(b"c")
     return [signed32(v) for v in vals]
+
+
+def run_scratch(gdb, prog, nwords, stack=SCRATCH_STACK, resume=True):
+    saved = launch_scratch(gdb, prog, nwords, stack)
+    return wait_scratch(gdb, prog, saved, nwords, resume=resume)
+
+
+def run_prog(gdb, prog, nwords, stack=SCRATCH_STACK, resume=True):
+    prog.loop_pc = prog.end_loop()
+    return run_scratch(gdb, prog, nwords, stack, resume=resume)
+
+
+def abort_scratch(gdb, saved):
+    gdb.pause()
+    gdb._send(b"G" + saved.hex().encode())
+    if gdb._recv() != b"OK":
+        raise RuntimeError("gdb register restore failed")
+    gdb.halted = False
+    gdb._send(b"c")
 
 
 def add_call(prog, func, args, slot, mailbox=MAILBOX):
@@ -406,17 +538,33 @@ def add_call(prog, func, args, slot, mailbox=MAILBOX):
     prog.sw(10, 8, 4 * slot)
 
 
+def call1(gdb, fn, *args, resume=True):
+    prog = Asm()
+    add_call(prog, fn, args, 0)
+    return run_prog(gdb, prog, 1, resume=resume)[0]
+
+
+def call1_irq_safe(gdb, fn, *args, resume=True):
+    prog = Asm()
+    prog.irq_off()
+    add_call(prog, fn, args, 0)
+    prog.irq_on()
+    return run_prog(gdb, prog, 1, resume=resume)[0]
+
+
 class QemuSession:
-    def __init__(self, elf=ELF):
+    def __init__(self, elf=ELF, paused=False):
         self.sock_path = f"/tmp/rv32nix-test-{os.getpid()}-{free_port()}"
         self.gdb_port = free_port()
+        cmd = ["qemu-system-riscv32", "-machine", "virt", "-cpu", CPU,
+               "-display", "none", "-bios", "none", "-kernel", elf,
+               "-chardev", f"socket,id=ser0,path={self.sock_path},server=on,wait=on",
+               "-serial", "chardev:ser0",
+               "-gdb", f"tcp:127.0.0.1:{self.gdb_port}"]
+        if paused:
+            cmd.insert(1, "-S")
         self.proc = subprocess.Popen(
-            ["qemu-system-riscv32", "-machine", "virt", "-cpu", CPU,
-             "-display", "none", "-bios", "none", "-kernel", elf,
-             "-chardev", f"socket,id=ser0,path={self.sock_path},server=on,wait=on",
-             "-serial", "chardev:ser0",
-             "-gdb", f"tcp:127.0.0.1:{self.gdb_port}"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.ser = Serial()
         self.gdb = None
         try:
@@ -431,10 +579,10 @@ class QemuSession:
             self.close()
             raise
 
-    def connect_gdb(self):
+    def connect_gdb(self, auto_continue=True):
         for _ in range(100):
             try:
-                self.gdb = GdbClient(self.gdb_port)
+                self.gdb = GdbClient(self.gdb_port, auto_continue)
                 return self.gdb
             except OSError:
                 time.sleep(0.05)
@@ -512,7 +660,8 @@ def boot_session():
 
 
 def test_pointer_validation(gdb, kctx_addr, uctx_addr):
-    uctx_size = 408
+    uctx_size = 356
+    path_buf = uctx_addr + 260
     stext = find_symbol(ELF, "_stext")
     etext = find_symbol(ELF, "_etext")
     is_ro = find_any_symbol(ELF, "is_ro_ptr")
@@ -534,8 +683,8 @@ def test_pointer_validation(gdb, kctx_addr, uctx_addr):
 
     ro_values = [
         0, stext, stext + 1, etext - 1, etext, uctx_addr,
-        uctx_addr + 287, uctx_addr + 288, uctx_addr + 407,
-        uctx_addr + 408, uctx_addr + 409, kctx_addr,
+        uctx_addr + 259, uctx_addr + 260, uctx_addr + 355,
+        uctx_addr + 356, uctx_addr + 357, kctx_addr,
         kctx_addr + 4, SCRATCH,
     ]
     ro_expect = [0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0]
@@ -544,9 +693,9 @@ def test_pointer_validation(gdb, kctx_addr, uctx_addr):
           f"values={ro_values}")
 
     rw_values = [
-        0, stext, etext - 1, uctx_addr, uctx_addr + 263,
-        uctx_addr + 264, uctx_addr + 287, uctx_addr + 288,
-        uctx_addr + 407, uctx_addr + 408, kctx_addr, SCRATCH,
+        0, stext, etext - 1, uctx_addr, uctx_addr + 235,
+        uctx_addr + 236, uctx_addr + 259, uctx_addr + 260,
+        uctx_addr + 355, uctx_addr + 356, kctx_addr, SCRATCH,
     ]
     rw_expect = [0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0]
     check("is_rw_ptr accepts shell stack and input buffer only",
@@ -556,11 +705,11 @@ def test_pointer_validation(gdb, kctx_addr, uctx_addr):
     def str_check(data):
         gdb.pause()
         try:
-            gdb.write_bytes(uctx_addr + 288, data)
+            gdb.write_bytes(path_buf, data)
         finally:
             gdb.resume()
         prog = Asm()
-        prog.li(10, uctx_addr + 288)
+        prog.li(10, path_buf)
         prog.call(str_ok)
         prog.sw(10, 8, 0)
         return run_prog(prog, 1)[0]
@@ -571,11 +720,11 @@ def test_pointer_validation(gdb, kctx_addr, uctx_addr):
 
     gdb.pause()
     try:
-        gdb.write_bytes(uctx_addr + 288, b"abc\0")
+        gdb.write_bytes(path_buf, b"abc\0")
     finally:
         gdb.resume()
     prog = Asm()
-    bad_ptrs = [0, kctx_addr, etext, uctx_addr + 408, uctx_addr + 407]
+    bad_ptrs = [0, kctx_addr, etext, uctx_addr + 356, uctx_addr + 355]
     for i, addr in enumerate(bad_ptrs):
         prog.li(10, addr)
         prog.call(str_ok)
@@ -585,6 +734,7 @@ def test_pointer_validation(gdb, kctx_addr, uctx_addr):
 
 
 def test_syscall_validation(gdb, kctx_addr, uctx_addr):
+    path_buf = uctx_addr + 260
     sys_open = find_symbol(ELF, "sys_open")
     sys_write = find_symbol(ELF, "sys_write")
     sys_read = find_any_symbol(ELF, "sys_read")
@@ -601,7 +751,7 @@ def test_syscall_validation(gdb, kctx_addr, uctx_addr):
     def write_buf(data):
         gdb.pause()
         try:
-            gdb.write_bytes(uctx_addr + 288, data)
+            gdb.write_bytes(path_buf, data)
         finally:
             gdb.resume()
 
@@ -611,36 +761,352 @@ def test_syscall_validation(gdb, kctx_addr, uctx_addr):
           call1(sys_open, [kctx_addr, 0]) == -14)
     write_buf(b"a" * 29 + b"\0")
     check("sys_open rejects overlong path",
-          call1(sys_open, [uctx_addr + 288, 0]) == -14)
+          call1(sys_open, [path_buf, 0]) == -14)
     write_buf(b"/home/nope\0")
     check("sys_open reports missing path",
-          call1(sys_open, [uctx_addr + 288, 0]) == -2)
+          call1(sys_open, [path_buf, 0]) == -2)
 
     write_buf(b"x\0")
     check("sys_write accepts zero length", call1(sys_write, [1, 0, 0]) == 0)
     check("sys_write rejects null buffer",
           call1(sys_write, [1, 0, 1]) == -22)
     check("sys_write rejects negative length",
-          call1(sys_write, [1, uctx_addr + 288, -1]) == -22)
+          call1(sys_write, [1, path_buf, -1]) == -22)
     check("sys_write rejects non-readable buffer",
           call1(sys_write, [1, kctx_addr, 1]) == -14)
     check("sys_write rejects unopened fd with valid buffer",
-          call1(sys_write, [99, uctx_addr + 288, 1]) == -9)
+          call1(sys_write, [99, path_buf, 1]) == -9)
     check("sys_write rejects closed fd 2",
-          call1(sys_write, [2, uctx_addr + 288, 1]) == -9)
+          call1(sys_write, [2, path_buf, 1]) == -9)
 
-    check("sys_read rejects invalid destination",
-          call1(sys_read, [0, 0]) == -14)
+    check("sys_read rejects null destination",
+          call1(sys_read, [0, 0, 1]) == -22)
     check("sys_read rejects kernel destination",
-          call1(sys_read, [0, kctx_addr]) == -14)
+          call1(sys_read, [0, kctx_addr, 1]) == -14)
     check("sys_read rejects end-of-uctx destination",
-          call1(sys_read, [0, uctx_addr + 408]) == -14)
+          call1(sys_read, [0, uctx_addr + 356, 1]) == -14)
     check("sys_read rejects unopened fd with valid buffer",
-          call1(sys_read, [99, uctx_addr + 288]) == -9)
+          call1(sys_read, [99, path_buf, 1]) == -9)
     check("sys_read rejects stdout fd",
-          call1(sys_read, [1, uctx_addr + 288]) == -9)
+          call1(sys_read, [1, path_buf, 1]) == -9)
     check("sys_read rejects closed fd 2",
-          call1(sys_read, [2, uctx_addr + 288]) == -9)
+          call1(sys_read, [2, path_buf, 1]) == -9)
+
+
+def test_fs_geometry(gdb):
+    geom_addr = 0x8000D000
+    geom_fn = find_any_symbol(ELF, "rv32fs_geom_chk")
+
+    def call_geom(blob):
+        guest_write(gdb, geom_addr, blob)
+        return call1(gdb, geom_fn, geom_addr)
+
+    check("rv32fs_geom_chk rejects null media",
+          call1(gdb, geom_fn, 0) == -22)
+    check("rv32fs_geom_chk accepts valid SAFE media",
+          call_geom(pack_media(rww=1)) == 0)
+    check("rv32fs_geom_chk accepts valid NONE media",
+          call_geom(pack_media(rww=2)) == 0)
+    check("rv32fs_geom_chk accepts optional callbacks null",
+          call_geom(pack_media(init=0, erase_block=0, rww=2)) == 0)
+    check("rv32fs_geom_chk accepts volume boundaries",
+          call_geom(pack_media(volume_bytes=128)) == 0 and
+          call_geom(pack_media(volume_bytes=8192)) == 0)
+    invalid = [
+        ("null read16", {"read16": 0}),
+        ("null program16", {"program16": 0}),
+        ("record_size 32", {"record_size": 32}),
+        ("record_size 128", {"record_size": 128}),
+        ("program_unit 1", {"program_unit": 1}),
+        ("program_unit 4", {"program_unit": 4}),
+        ("record_shift 5", {"record_shift": 5}),
+        ("record_shift 7", {"record_shift": 7}),
+        ("erased_byte 0x00", {"erased_byte": 0x00}),
+        ("erased_byte 0xFE", {"erased_byte": 0xFE}),
+        ("rww unknown", {"rww": 0}),
+        ("rww 3", {"rww": 3}),
+        ("rww 255", {"rww": 255}),
+        ("volume zero", {"volume_bytes": 0}),
+        ("volume 64", {"volume_bytes": 64}),
+        ("volume 96", {"volume_bytes": 96}),
+        ("volume 192", {"volume_bytes": 192}),
+        ("volume 1088", {"volume_bytes": 1088}),
+        ("volume 16384", {"volume_bytes": 16384}),
+        ("volume max uint32", {"volume_bytes": 0xFFFFFFFF}),
+    ]
+    bad = [name for name, over in invalid
+           if call_geom(pack_media(**over)) != -22]
+    check("rv32fs_geom_chk rejects invalid media descriptors",
+          not bad, ", ".join(bad))
+    fs_media = unpack_media(guest_read(
+        gdb, find_symbol(ELF, "rv32fs_media"), 32))
+    sd_media = unpack_media(guest_read(
+        gdb, find_symbol(ELF, "rv32sd_media"), 32))
+    check("QEMU media descriptors declare SAFE rww and valid geometry",
+          fs_media["rww"] == 1 and sd_media["rww"] == 1 and
+          fs_media["volume_bytes"] == 1024 and
+          sd_media["volume_bytes"] == 4096 and
+          fs_media["record_size"] == 64 and
+          fs_media["program_unit"] == 2 and
+          fs_media["record_shift"] == 6 and
+          fs_media["erased_byte"] == 0xFF and
+          sd_media["record_size"] == 64 and
+          fs_media["init"] != 0 and sd_media["init"] != 0 and
+          fs_media["read16"] != 0 and fs_media["program16"] != 0 and
+          fs_media["erase_block"] != 0,
+          f"fs={fs_media} sd={sd_media}")
+
+
+def test_fs_validation(gdb, kctx_addr):
+    storage = find_symbol(ELF, "_storage_start")
+    sd = find_symbol(ELF, "_sd_start")
+    fs_mount_addr = kctx_addr + 63
+    fs_media_dev = find_symbol(ELF, "rv32fs_media")
+    sd_media_dev = find_symbol(ELF, "rv32sd_media")
+    fs_page_fn = find_any_symbol(ELF, "fs_page")
+    fs_load_fn = find_any_symbol(ELF, "fs_load_inode")
+    fs_find_fn = find_any_symbol(ELF, "fs_dir_find")
+    fs_init_fn = find_any_symbol(ELF, "fs_init_media")
+    fs_rd16_fn = find_any_symbol(ELF, "fs_rd16")
+    fs_prog16_fn = find_any_symbol(ELF, "fs_prog16")
+    fs_erase_fn = find_any_symbol(ELF, "fs_erase")
+    name_addr = 0x8000D100
+    out_addr = 0x8000D200
+
+    orig_kctx = guest_read(gdb, kctx_addr, 80)
+    orig_st = guest_read(gdb, storage, 1024)
+    orig_sd = guest_read(gdb, sd, 4096)
+    orig_init0 = guest_read(gdb, fs_media_dev + 16, 4)
+    orig_init1 = guest_read(gdb, sd_media_dev + 16, 4)
+
+    def call1_fn(fn, *args):
+        prog = Asm()
+        for reg, value in zip((10, 11, 12), args):
+            prog.li(reg, value)
+        prog.call(fn)
+        prog.sw(10, 8, 0)
+        return run_prog(gdb, prog, 1)[0]
+
+    def restore_common():
+        guest_write(gdb, kctx_addr, orig_kctx)
+        guest_write(gdb, storage, orig_st[:192])
+        guest_write(gdb, storage + 960, orig_st[960:])
+
+    def restore_all():
+        restore_common()
+        guest_write(gdb, storage, orig_st)
+        guest_write(gdb, sd, orig_sd)
+
+    def make_page(kind, inode_id, idx, seq, payload=b"",
+                  commit=0xA5, reserved=0xFFFF, word1_hi=0):
+        h0 = commit | ((((kind << 6) | inode_id) & 0xFF) << 8)
+        h1 = (idx & 0xFF) | ((word1_hi & 0xFF) << 8)
+        hdr = struct.pack("<4H", h0, h1, seq & 0xFFFF, reserved)
+        return hdr + payload.ljust(56, b"\x00")
+
+    def inode_payload(size, inode_type, parent, blocks=0, spare=0):
+        return struct.pack("<HBBBB", size, inode_type, parent,
+                           blocks, spare).ljust(56, b"\x00")
+
+    def write_page(page, data, base=storage):
+        guest_write(gdb, base + page * 64, data)
+
+    def set_internal():
+        guest_write(gdb, fs_mount_addr, bytes([1]))
+
+    def scan_media(which, roots):
+        return call1_fn(fs_init_fn, which, roots)
+
+    try:
+        guest_write(gdb, fs_media_dev + 16, bytes(4))
+        guest_write(gdb, sd_media_dev + 16, bytes(4))
+
+        set_internal()
+        check("fs_rd16 rejects unaligned/out-of-range seam offsets",
+              call1_fn(fs_rd16_fn, 1023, out_addr) == -2 and
+              call1_fn(fs_rd16_fn, 1024, out_addr) == -2 and
+              call1_fn(fs_rd16_fn, 1022, out_addr) == 0 and
+              guest_read(gdb, out_addr, 2) == orig_st[1022:1024])
+        r1 = call1_fn(fs_prog16_fn, 1, 0x1234)
+        r2 = call1_fn(fs_prog16_fn, 1023, 0x1234)
+        r3 = call1_fn(fs_prog16_fn, 1024, 0x1234)
+        same = guest_read(gdb, storage, 1024) == orig_st
+        check("fs_prog16 rejects odd/out-of-range seam offsets",
+              r1 == -2 and r2 == -2 and r3 == -2 and same,
+              f"r={r1},{r2},{r3} same={same}")
+        check("fs_prog16 accepts aligned in-range seam offset",
+              call1_fn(fs_prog16_fn, 1022,
+                       int.from_bytes(orig_st[1022:1024], "little")) == 0)
+        er = call1_fn(fs_erase_fn, 16)
+        esame = guest_read(gdb, storage, 1024) == orig_st
+        check("fs_erase rejects out-of-range seam page",
+              er == -2 and esame, f"r={er} same={esame}")
+        check("fs_page reads blank page as state 2",
+              call1_fn(fs_page_fn, 15) == 2)
+        write_page(15, make_page(2, 40, 0, 7,
+                                 inode_payload(0, 1, 1)))
+        check("fs_page accepts valid INODE record",
+              call1_fn(fs_page_fn, 15) == 1)
+        write_page(15, make_page(3, 40, 15, 1, b"\x00" * 56))
+        check("fs_page accepts valid DATA record",
+              call1_fn(fs_page_fn, 15) == 1)
+        page_cases = [
+            ("bad commit", make_page(2, 40, 0, 1, b"", commit=0xA4)),
+            ("reserved word1 high byte",
+             make_page(2, 40, 0, 1, b"", word1_hi=1)),
+            ("reserved word3 zero",
+             make_page(2, 40, 0, 1, b"", reserved=0)),
+            ("reserved word3 altered",
+             make_page(2, 40, 0, 1, b"", reserved=0xFFFE)),
+            ("kind zero", make_page(0, 3, 0, 1, b"")),
+            ("SUPER nonzero id", make_page(1, 1, 0, 1, b"")),
+            ("non-DATA nonzero idx", make_page(2, 40, 1, 1, b"")),
+            ("DATA idx out of range", make_page(3, 40, 16, 1, b"")),
+            ("partial blank payload",
+             b"\xFF" * 8 + bytes([0]) + b"\xFF" * 55),
+        ]
+        bad = []
+        for name, data in page_cases:
+            write_page(15, data)
+            if call1_fn(fs_page_fn, 15) != 0:
+                bad.append(name)
+        check("fs_page rejects malformed nonblank records",
+              not bad, ", ".join(bad))
+        check("fs_page rejects out-of-range page",
+              call1_fn(fs_page_fn, 16) == 0)
+        restore_common()
+
+        set_internal()
+        inode_cases = [
+            ("valid file", inode_payload(1024, 1, 1), 0),
+            ("valid dir", inode_payload(0, 2, 1), 0),
+            ("file too large", inode_payload(1025, 1, 1), -5),
+            ("dir nonzero size", inode_payload(1, 2, 1), -5),
+            ("type zero", inode_payload(0, 0, 1), -5),
+            ("type 3", inode_payload(0, 3, 1), -5),
+            ("parent zero", inode_payload(0, 1, 0), -5),
+            ("parent 64", inode_payload(0, 1, 64), -5),
+            ("blocks nonzero", inode_payload(0, 1, 1, blocks=1), -5),
+            ("spare nonzero", inode_payload(0, 1, 1, spare=1), -5),
+        ]
+        bad = []
+        for name, payload, expected in inode_cases:
+            write_page(15, make_page(2, 40, 0, 1, payload))
+            got = call1_fn(fs_load_fn, 40)
+            if got != expected:
+                bad.append(f"{name}={got}")
+        check("fs_load_inode validates metadata fields",
+              not bad, ", ".join(bad))
+        write_page(15, b"\xFF" * 64)
+        check("fs_load_inode reports missing inode",
+              call1_fn(fs_load_fn, 40) == -2)
+        restore_common()
+
+        guest_write(gdb, name_addr, b"abc\x00")
+        for name, meta in [("bit7", 0x80), ("zero id", 0x40)]:
+            payload = b"abc\x00\x00\x00\x00" + bytes([meta]) + bytes(48)
+            write_page(15, make_page(3, 1, 0, 1, payload))
+            check(f"fs_dir_find rejects malformed dirent {name}",
+                  call1_fn(fs_find_fn, 1, name_addr, -1) == -5)
+        valid_payload = b"abc\x00\x00\x00\x00" + bytes([0x41]) + bytes(48)
+        write_page(15, make_page(3, 1, 0, 1, valid_payload))
+        check("fs_dir_find accepts valid nonempty dirent",
+              call1_fn(fs_find_fn, 1, name_addr, -1) == 1 and
+              call1_fn(fs_find_fn, 1, name_addr, 0) == 0x41)
+        restore_common()
+
+        check("fs_init_media accepts existing internal media",
+              scan_media(0, 2) == 0)
+        check("fs_init_media preserves existing media bytes",
+              guest_read(gdb, storage, 1024) == orig_st)
+        restore_common()
+        check("fs_init_media accepts existing SD media",
+              scan_media(1, 1) == 0)
+        check("fs_init_media preserves existing SD bytes",
+              guest_read(gdb, sd, 4096) == orig_sd)
+
+        restore_common()
+        bad_super = bytearray(orig_st)
+        bad_super[8:12] = b"BAD!"
+        guest_write(gdb, storage, bytes(bad_super))
+        check("fs_init_media rejects bad SUPER payload",
+              scan_media(0, 2) == -5 and
+              guest_read(gdb, storage, 1024) == bytes(bad_super))
+
+        restore_common()
+        write_page(0, b"\xFF" * 64)
+        missing_super = bytearray(orig_st)
+        missing_super[0:64] = b"\xFF" * 64
+        check("fs_init_media rejects nonblank media without SUPER",
+              scan_media(0, 2) == -5 and
+              guest_read(gdb, storage, 1024) == bytes(missing_super))
+
+        restore_common()
+        write_page(1, b"\xFF" * 64)
+        missing_root = bytearray(orig_st)
+        missing_root[64:128] = b"\xFF" * 64
+        check("fs_init_media rejects missing root inode",
+              scan_media(0, 2) == -5 and
+              guest_read(gdb, storage, 1024) == bytes(missing_root))
+
+        restore_common()
+        bad_root = bytearray(orig_st)
+        bad_root[64 + 8 + 2] = 1
+        guest_write(gdb, storage, bytes(bad_root))
+        check("fs_init_media rejects root inode wrong type",
+              scan_media(0, 2) == -5)
+
+        restore_common()
+        bad_root = bytearray(orig_st)
+        bad_root[64 + 8 + 3] = 2
+        guest_write(gdb, storage, bytes(bad_root))
+        check("fs_init_media rejects root inode wrong parent",
+              scan_media(0, 2) == -5)
+
+        restore_common()
+        bad_root = bytearray(orig_st)
+        bad_root[64 + 8] = 1
+        guest_write(gdb, storage, bytes(bad_root))
+        check("fs_init_media rejects root dir nonzero size",
+              scan_media(0, 2) == -5)
+
+        restore_common()
+        write_page(15, make_page(0, 3, 0, 1, b"", commit=0))
+        stray = bytearray(orig_st)
+        stray[960:1024] = make_page(0, 3, 0, 1, b"", commit=0)
+        check("fs_init_media ignores stray invalid page",
+              scan_media(0, 2) == 0 and
+              guest_read(gdb, storage, 1024) == bytes(stray))
+        restore_common()
+
+        guest_write(gdb, storage, b"\xFF" * 1024)
+        check("fs_init_media formats blank internal media",
+              scan_media(0, 2) == 0)
+        page0 = guest_read(gdb, storage, 12)
+        check("blank internal format writes SUPER VFS1",
+              page0[0] == 0xA5 and page0[8:12] == b"VFS1")
+        check("formatted internal media mounts again",
+              scan_media(0, 2) == 0)
+        restore_all()
+
+        guest_write(gdb, storage, b"\xFF" * 1024)
+        guest_write(gdb, storage + 1000, b"\x00")
+        check("fs_init_media rejects partially blank media",
+              scan_media(0, 2) == -5 and
+              guest_read(gdb, storage, 1024) ==
+              b"\xFF" * 1000 + b"\x00" + b"\xFF" * 23)
+        restore_all()
+
+        guest_write(gdb, sd, b"\xFF" * 4096)
+        check("fs_init_media formats blank SD media",
+              scan_media(1, 1) == 0)
+        sd0 = guest_read(gdb, sd, 12)
+        check("blank SD format writes SUPER VFS1",
+              sd0[0] == 0xA5 and sd0[8:12] == b"VFS1")
+    finally:
+        restore_all()
+        guest_write(gdb, fs_media_dev + 16, orig_init0)
+        guest_write(gdb, sd_media_dev + 16, orig_init1)
 
 
 def test_main_session():
@@ -665,46 +1131,43 @@ def test_main_session():
         kernel_end, _ = find_symbol_info(ELF, "_kernel_end")
         bss_start, _ = find_symbol_info(ELF, "_bss_start")
         bss_end, _ = find_symbol_info(ELF, "_bss_end")
-        fs_media_cur, _ = find_symbol_info(ELF, "fs_media_cur")
-
         check("context struct sizes",
-              kctx_size == 92 and uctx_size == 408,
+              kctx_size == 80 and uctx_size == 356,
               f"kctx={kctx_size} uctx={uctx_size}")
         check("proc/stack/uctx layout boundaries",
               uctx_addr == proc_start == stack_bottom and
-              stack_bottom + 264 == stack_top and
+              stack_bottom + 236 == stack_top and
               stack_top < proc_end and
-              proc_end - proc_start == 408 and
+              proc_end - proc_start == 356 and
               uctx_addr + uctx_size == proc_end,
               f"U {proc_start:#x}..{proc_end:#x} top={stack_top:#x}")
         check("kernel/istack/bss layout boundaries",
               kernel_start == istack_bottom and
-              istack_top - istack_bottom == 136 and
+              istack_top - istack_bottom == 76 and
               bss_start == istack_top and
-              fs_media_cur == bss_start and
-              kctx_addr == bss_start + 4 and
+              kctx_addr == bss_start and
               kctx_addr + kctx_size == kernel_end and
               bss_end == kernel_end and
-              kernel_end - kernel_start == 232,
+              kernel_end - kernel_start == 156,
               f"K {kernel_start:#x}..{kernel_end:#x} "
               f"kctx={kctx_addr:#x} bss={bss_start:#x}")
 
-        procs_addr = kctx_addr + 16
-        open_state_addr = kctx_addr + 32
-        irq_count_addr = kctx_addr + 12
+        procs_addr = kctx_addr + 12
+        open_state_addr = procs_addr + 8
+        irq_count_addr = kctx_addr + 78
         gdb.pause()
         try:
-            slot_states = [gdb.read_bytes(procs_addr + pid * 8 + 5, 1)[0]
+            slot_states = [gdb.read_bytes(procs_addr + pid * 20 + 5, 1)[0]
                            for pid in range(2)]
         finally:
             gdb.resume()
         check("process slots initialized",
               slot_states == [2, 0], f"states={slot_states}")
 
-        def gdb_read8(addr):
+        def gdb_read16(addr):
             gdb.pause()
             try:
-                return gdb.read_bytes(addr, 1)[0]
+                return int.from_bytes(gdb.read_bytes(addr, 2), "little")
             finally:
                 gdb.resume()
 
@@ -773,11 +1236,13 @@ def test_main_session():
 
         test_pointer_validation(gdb, kctx_addr, uctx_addr)
         test_syscall_validation(gdb, kctx_addr, uctx_addr)
+        test_fs_geometry(gdb)
+        test_fs_validation(gdb, kctx_addr)
 
         sh("setup fd exhaustion file", "echo abc > /home/a", "")
         gdb.pause()
         try:
-            gdb.write_bytes(uctx_addr + 288, b"/home/a\0")
+            gdb.write_bytes(uctx_addr + 260, b"/home/a\0")
             gdb.write_bytes(open_state_addr,
                             bytes([0, 1, 0x80]) * 4)
         finally:
@@ -794,14 +1259,14 @@ def test_main_session():
             return run_scratch(gdb, prog, 1)[0]
 
         check("sys_open fd exhaustion prevents truncation",
-              call_open(uctx_addr + 288, 4) == -28)
+              call_open(uctx_addr + 260, 4) == -28)
         gdb.pause()
         try:
-            gdb.write_bytes(uctx_addr + 288, b"/home/leak\0")
+            gdb.write_bytes(uctx_addr + 260, b"/home/leak\0")
         finally:
             gdb.resume()
         check("sys_open fd exhaustion prevents create",
-              call_open(uctx_addr + 288, 3) == -28)
+              call_open(uctx_addr + 260, 3) == -28)
         gdb.pause()
         try:
             gdb.write_bytes(open_state_addr, bytes(12))
@@ -815,11 +1280,11 @@ def test_main_session():
         sh("setup open file", "echo hold > /home/hold", "")
         gdb.pause()
         try:
-            gdb.write_bytes(uctx_addr + 288, b"/home/hold\0")
+            gdb.write_bytes(uctx_addr + 260, b"/home/hold\0")
         finally:
             gdb.resume()
         check("direct sys_open opens held file",
-              call_open(uctx_addr + 288, 0) == 2)
+              call_open(uctx_addr + 260, 0) == 2)
         sh("rm open file reports busy", "rm /home/hold", "busy\r\n")
         sh("cat open file still reads", "cat /home/hold", "hold\r\n")
         sh("mv open file allowed", "mv /home/hold /home/h2", "")
@@ -833,7 +1298,7 @@ def test_main_session():
         sh("rm works after fd cleared", "rm /home/h2", "")
         sh("removed file gone", "cat /home/h2", "not found\r\n")
 
-        irq_count = gdb_read8(irq_count_addr)
+        irq_count = gdb_read16(irq_count_addr)
         check("timer IRQ flag fires", irq_count > 0,
               f"irq_count={irq_count}")
 
@@ -870,6 +1335,311 @@ def test_main_session():
         check("signal TERM kills shell process",
               pending == 0 and state == 4 and status == 128 + 4,
               f"pending={pending} state={state} status={status}")
+    finally:
+        if gdb is not None:
+            try:
+                gdb.close()
+            except Exception:
+                pass
+        s.close()
+
+
+_runtime_probe_cache = None
+
+
+def test_runtime_probes():
+    global _runtime_probe_cache
+    s = boot_session()
+    gdb = None
+    try:
+        sh, _raw, _state = make_shell(s)
+        gdb = s.connect_gdb()
+        shell_bottom, _ = find_symbol_info(ELF, "_stack_bottom")
+        shell_top, _ = find_symbol_info(ELF, "_stack_top")
+        istack_bottom, _ = find_symbol_info(ELF, "_istack_bottom")
+        istack_top, _ = find_symbol_info(ELF, "_istack_top")
+
+        def sp_from_regs(regs):
+            return int.from_bytes(regs[8:12], "little")
+
+        marker = 0xA5
+        gdb.pause()
+        try:
+            sp0 = sp_from_regs(gdb.get_regs())
+            check("runtime probe starts on shell stack",
+                  shell_bottom < sp0 <= shell_top,
+                  f"sp={sp0:#x} stack={shell_bottom:#x}..{shell_top:#x}")
+            if not (shell_bottom < sp0 <= shell_top):
+                return
+            gdb.write_bytes(shell_bottom, bytes([marker]) * (sp0 - shell_bottom))
+            gdb.write_bytes(istack_bottom,
+                            bytes([marker]) * (istack_top - istack_bottom))
+        finally:
+            gdb.resume()
+
+        sh("probe workload ls long", "ls -l /dev", LS_DEV_LONG)
+        sh("probe workload write file", "echo probe > /home/p", "")
+        sh("probe workload read file", "cat /home/p", "probe\r\n")
+        sh("probe workload pipeline", "echo hi | cat -n | cat", "1\thi\r\n")
+        sh("probe workload ps", "ps", "0 R\r\n1 U\r\n")
+        sh("probe workload ls home", "ls /home", "p  \r\n")
+        sh("probe workload rm file", "rm /home/p", "")
+        sh("probe workload mkdir", "mkdir /home/d", "")
+        sh("probe workload gpio", "echo 1 > /dev/gpio2", "")
+        sh("probe workload gpio read", "cat /dev/gpio2", "1\r\n")
+        sh("probe workload rmdir", "rmdir /home/d", "")
+        time.sleep(0.05)
+
+        gdb.pause()
+        try:
+            sp1 = sp_from_regs(gdb.get_regs())
+            shell_data = gdb.read_bytes(shell_bottom, sp0 - shell_bottom)
+            istack_data = gdb.read_bytes(istack_bottom,
+                                         istack_top - istack_bottom)
+        finally:
+            gdb.resume()
+
+        lowest_shell = None
+        for index, byte in enumerate(shell_data):
+            if byte != marker:
+                lowest_shell = shell_bottom + index
+                break
+        deepest_shell = lowest_shell if lowest_shell is not None else sp0
+        shell_high = shell_top - deepest_shell
+        lowest_istack = None
+        for index, byte in enumerate(istack_data):
+            if byte != marker:
+                lowest_istack = istack_bottom + index
+                break
+        istack_high = 0 if lowest_istack is None else istack_top - lowest_istack
+
+        check("runtime shell stack high-water fits 236 B stack",
+              0 < shell_high <= 236 and marker in shell_data,
+              f"high={shell_high} sp0={sp0:#x} sp1={sp1:#x} "
+              f"deepest={deepest_shell:#x}")
+        check("runtime interrupt stack high-water fits 76 B stack",
+              40 <= istack_high <= 76,
+              f"high={istack_high} deepest={lowest_istack}")
+        _runtime_probe_cache = {
+            "shell_high": shell_high,
+            "shell_sp0": sp0,
+            "shell_sp1": sp1,
+            "shell_deepest": deepest_shell,
+            "istack_high": istack_high,
+            "istack_deepest": lowest_istack,
+        }
+        print(f"  Runtime QEMU probe: shell stack {shell_high}/236 B, "
+              f"istack {istack_high}/76 B")
+    finally:
+        if gdb is not None:
+            try:
+                gdb.close()
+            except Exception:
+                pass
+        s.close()
+
+
+def test_scheduler_session():
+    s = boot_session()
+    gdb = None
+    try:
+        sh, _raw, _state = make_shell(s)
+        gdb = s.connect_gdb()
+        kctx_addr = find_symbol(ELF, "kctx")
+        procs_addr = kctx_addr + 12
+        proc_set_state_fn = find_any_symbol(ELF, "proc_set_state")
+        sched_fn = find_symbol(ELF, "sched")
+        proc_kill_fn = find_symbol(ELF, "proc_kill")
+        con_read_fn = find_any_symbol(ELF, "con_read")
+        buf_addr = 0x8000D200
+        orig_kctx = guest_read(gdb, kctx_addr, 80)
+        proc_names = ("cwd", "sp4", "pending", "blocked", "state", "status",
+                      "parent")
+
+        def proc_bytes(pid, **over):
+            base = 12 + pid * 20
+            vals = list(struct.unpack_from("<HBBBBBB", orig_kctx, base))
+            for key, value in over.items():
+                vals[proc_names.index(key)] = value
+            return struct.pack("<HBBBBBB", *vals) + orig_kctx[base + 8:base + 20]
+
+        def make_kctx(p0, p1, current, fg, need_sched=0):
+            data = bytearray(orig_kctx)
+            data[12:32] = p0
+            data[32:52] = p1
+            data[52] = need_sched
+            data[53] = current
+            data[55] = fg
+            return bytes(data)
+
+        def make_prog(fn, args, irq_safe=False):
+            prog = Asm()
+            for reg, value in zip((10, 11, 12), args):
+                prog.li(reg, value)
+            if irq_safe:
+                prog.irq_off()
+            prog.call(fn)
+            if irq_safe:
+                prog.irq_on()
+            prog.loop_pc = prog.end_loop()
+            return prog
+
+        def reg_word(regs, reg):
+            return int.from_bytes(regs[reg * 4:reg * 4 + 4], "little")
+
+        def restore_after_scratch(saved, patched):
+            gdb.write_bytes(kctx_addr, orig_kctx)
+            gdb.remove_breakpoint(patched)
+            gdb._send(b"G" + saved.hex().encode())
+            if gdb._recv() != b"OK":
+                raise RuntimeError("gdb register restore failed")
+            gdb.halted = False
+            gdb._send(b"c")
+
+        def normal_call(patched, fn, args):
+            gdb.pause()
+            gdb.write_bytes(kctx_addr, patched)
+            prog = make_prog(fn, args, irq_safe=True)
+            saved = launch_scratch(gdb, prog, 1, resume=False)
+            gdb.resume()
+            vals = wait_scratch(gdb, prog, saved, 1, resume=False)
+            after = gdb.read_bytes(kctx_addr, 80)
+            gdb.write_bytes(kctx_addr, orig_kctx)
+            gdb.resume()
+            return signed32(vals[0]), after
+
+        def breakpoint_call(patched, fn, args, bp_addr, serial_byte=None):
+            gdb.pause()
+            gdb.write_bytes(kctx_addr, patched)
+            prog = make_prog(fn, args)
+            saved = launch_scratch(gdb, prog, 1, resume=False)
+            if serial_byte is not None:
+                s.ser.sock.sendall(bytes([serial_byte]))
+                time.sleep(0.05)
+            gdb.set_breakpoint(bp_addr)
+            try:
+                gdb.continue_until_stop()
+                return saved, gdb.get_regs()
+            except Exception:
+                restore_after_scratch(saved, bp_addr)
+                raise
+
+        def restore_breakpoint(saved, regs, bp_addr):
+            after = gdb.read_bytes(kctx_addr, 80)
+            gdb.write_bytes(kctx_addr, orig_kctx)
+            gdb.remove_breakpoint(bp_addr)
+            gdb._send(b"G" + saved.hex().encode())
+            if gdb._recv() != b"OK":
+                raise RuntimeError("gdb register restore failed")
+            gdb.halted = False
+            gdb._send(b"c")
+            return after, regs
+
+        p0_run = proc_bytes(0, pending=0, blocked=0, state=2, status=0,
+                            parent=0xFF)
+        p1_unused = proc_bytes(1, pending=0, blocked=0, state=0, status=0,
+                               parent=0xFF)
+
+        masked = make_kctx(
+            proc_bytes(0, pending=0x10, blocked=0x10, state=2, status=0,
+                       parent=0xFF),
+            p1_unused, 0, 0)
+        _, after = normal_call(masked, sched_fn, [0])
+        check("blocked TERM leaves process running",
+              after[12 + 5] == 2 and after[12 + 3] == 0x10 and
+              after[12 + 4] == 0x10,
+              f"state={after[12 + 5]} pending={after[12 + 3]:#x} "
+              f"blocked={after[12 + 4]:#x}")
+
+        for label, signo, blocked, state, status in [
+                ("SIGKILL bypasses blocked mask", 0x08, 0xFF, 4, 131),
+                ("pending TERM exits current", 0x10, 0, 4, 132),
+                ("pending TSTP stops current", 0x20, 0, 3, 5)]:
+            patched = make_kctx(
+                proc_bytes(0, pending=signo, blocked=blocked, state=2,
+                           status=0, parent=0xFF),
+                p1_unused, 0, 0)
+            saved, regs = breakpoint_call(patched, sched_fn, [0],
+                                          proc_set_state_fn)
+            after, regs = restore_breakpoint(saved, regs, proc_set_state_fn)
+            ok = (reg_word(regs, 32) == proc_set_state_fn and
+                  reg_word(regs, 10) == procs_addr and
+                  reg_word(regs, 11) == state and
+                  reg_word(regs, 12) == status and
+                  after[12 + 3] == 0 and after[12 + 5] == 2)
+            check(label, ok,
+                  f"pc={reg_word(regs, 32):#x} "
+                  f"args={reg_word(regs, 10):#x},"
+                  f"{reg_word(regs, 11)},{reg_word(regs, 12)} "
+                  f"pending={after[12 + 3]:#x} state={after[12 + 5]}")
+
+        stopped_cont = make_kctx(
+            p0_run,
+            proc_bytes(1, pending=0x60, blocked=0, state=3, status=5,
+                       parent=0xFF),
+            0, 0)
+        _, after = normal_call(stopped_cont, sched_fn, [0])
+        check("pending CONT resumes STOPPED process and clears mask",
+              after[32 + 5] == 1 and after[32 + 3] == 0,
+              f"state={after[32 + 5]} pending={after[32 + 3]:#x}")
+
+        fg_pat = make_kctx(
+            p0_run,
+            proc_bytes(1, pending=0, blocked=0, state=2, status=0,
+                       parent=0xFF),
+            1, 1)
+        _, after = normal_call(fg_pat, proc_set_state_fn,
+                                [procs_addr + 20, 4, 9])
+        check("ZOMBIE foreground process clears fg_pid",
+              after[32 + 5] == 4 and after[32 + 6] == 9 and
+              after[55] == 0,
+              f"state={after[32 + 5]} status={after[32 + 6]} "
+              f"fg={after[55]}")
+
+        bg_pat = make_kctx(
+            proc_bytes(0, pending=0, blocked=0, state=2, status=0,
+                       parent=0xFF),
+            proc_bytes(1, pending=0, blocked=0, state=3, status=5,
+                       parent=0xFF),
+            0, 1)
+        _, after = normal_call(bg_pat, proc_set_state_fn,
+                                [procs_addr, 4, 7])
+        check("ZOMBIE background process preserves fg_pid",
+              after[12 + 5] == 4 and after[12 + 6] == 7 and
+              after[55] == 1,
+              f"state={after[12 + 5]} status={after[12 + 6]} "
+              f"fg={after[55]}")
+
+        mismatch = make_kctx(p0_run, p1_unused, 1, 0)
+        saved, regs = breakpoint_call(mismatch, con_read_fn,
+                                      [buf_addr, 1], sched_fn)
+        after, regs = restore_breakpoint(saved, regs, sched_fn)
+        check("con_read schedules when current pid is not foreground",
+              reg_word(regs, 32) == sched_fn and
+              reg_word(regs, 10) == 1 and
+              after[53] == 1 and after[55] == 0 and
+              after[12:52] == orig_kctx[12:52],
+              f"pc={reg_word(regs, 32):#x} arg={reg_word(regs, 10)} "
+              f"cur={after[53]} fg={after[55]}")
+
+        for label, byte, sig in [("Ctrl+C maps to SIGINT", 3, 1),
+                                 ("Ctrl+Z maps to SIGTSTP", 26, 5)]:
+            patched = make_kctx(p0_run, p1_unused, 0, 0)
+            saved, regs = breakpoint_call(patched, con_read_fn,
+                                          [buf_addr, 1], proc_kill_fn,
+                                          serial_byte=byte)
+            after, regs = restore_breakpoint(saved, regs, proc_kill_fn)
+            ok = (reg_word(regs, 32) == proc_kill_fn and
+                  reg_word(regs, 10) == 0 and
+                  reg_word(regs, 11) == sig and
+                  after[53] == 0 and after[55] == 0 and
+                  after[12:52] == orig_kctx[12:52])
+            check(label, ok,
+                  f"pc={reg_word(regs, 32):#x} "
+                  f"args={reg_word(regs, 10)},{reg_word(regs, 11)} "
+                  f"cur={after[53]} fg={after[55]}")
+
+        sh("scheduler tests preserve live shell", "echo alive", "alive\r\n")
     finally:
         if gdb is not None:
             try:
@@ -1166,9 +1936,182 @@ def test_limits_sessions():
         s.close()
 
 
+def test_ch32_media_and_guards(ch32):
+    syms = ch32["syms"]
+    disasm = ch32["disasm"]
+    fs_media = unpack_media(elf32_vaddr_bytes(
+        ch32["elf_bytes"], syms["rv32fs_media"], 32))
+    sd_media = unpack_media(elf32_vaddr_bytes(
+        ch32["elf_bytes"], syms["rv32sd_media"], 32))
+    check("CH32 media descriptors declare NONE rww and valid geometry",
+          fs_media["rww"] == 2 and sd_media["rww"] == 2 and
+          fs_media["volume_bytes"] == 1024 and
+          sd_media["volume_bytes"] == 1024 and
+          fs_media["record_size"] == 64 and sd_media["record_size"] == 64 and
+          fs_media["program_unit"] == 2 and sd_media["program_unit"] == 2 and
+          fs_media["record_shift"] == 6 and sd_media["record_shift"] == 6 and
+          fs_media["erased_byte"] == 0xFF and
+          sd_media["erased_byte"] == 0xFF and
+          fs_media["init"] == 0 and sd_media["init"] == 0 and
+          fs_media["context"] == syms["_storage_start"] and
+          sd_media["context"] == syms["_sd_start"] and
+          fs_media["read16"] != 0 and fs_media["program16"] != 0 and
+          fs_media["erase_block"] != 0 and
+          sd_media["read16"] != 0 and sd_media["program16"] != 0 and
+          sd_media["erase_block"] != 0,
+          f"fs={fs_media} sd={sd_media}")
+
+    target = disasm_function(disasm, "ch32_flash_target")
+    check("CH32 flash target masks context to SD/storage window",
+          re.search(r"\band\s+\w+,a0,-1025\b", target) is not None and
+          re.search(r"\badd\s+\w+,\w+,-2048\b", target) is not None and
+          syms["_sd_start"] == 0x3800 and
+          syms["_storage_start"] == 0x3c00 and
+          (syms["_storage_start"] & ~0x400) == syms["_sd_start"],
+          target.strip())
+    check("CH32 flash target enforces length, offset, and alignment",
+          re.search(r"\bli\s+\w+,1024\b", target) is not None and
+          re.search(r"\bbltu\s+\w+,a2\b", target) is not None and
+          re.search(r"\bli\s+\w+,1023\b", target) is not None and
+          re.search(r"\bbltu\s+\w+,a1\b", target) is not None and
+          re.search(r"\badd\s+\w+,a2,-1\b", target) is not None and
+          re.search(r"\band\s+\w+,a2,a1\b", target) is not None,
+          target.strip())
+
+    erase = disasm_function(disasm, "ch32_storage_erase")
+    check("CH32 erase rejects index >= 16 and targets 64-byte pages",
+          re.search(r"\bli\s+\w+,15\b", erase) is not None and
+          re.search(r"\bbltu\s+\w+,a1\b", erase) is not None and
+          re.search(r"\bli\s+\w+,64\b", erase) is not None and
+          re.search(r"\bsll\s+a1,a1,0x6\b", erase) is not None and
+          "ch32_flash_target" in erase and
+          re.search(r"\blui\s+\w+,0x20\b", erase) is not None and
+          re.search(r"\bsw\s+\w+,20\(\w+\)", erase) is not None and
+          re.search(r"\bor\s+\w+,\w+,64\b", erase) is not None and
+          "ch32_flash_end" in erase,
+          erase.strip())
+    program16 = disasm_function(disasm, "ch32_storage_program16")
+    check("CH32 program16 checks aligned 2-byte target before PG write",
+          re.search(r"\bli\s+\w+,2\b", program16) is not None and
+          "ch32_flash_target" in program16 and
+          re.search(r"\bor\s+\w+,\w+,1\b", program16) is not None and
+          re.search(r"\bsh\s+", program16) is not None and
+          "ch32_flash_end" in program16,
+          program16.strip())
+    flash_end = disasm_function(disasm, "ch32_flash_end")
+    check("CH32 flash end uses merged CTLR read-modify-write",
+          re.search(r"\blw\s+\w+,16\(\w+\)", flash_end) is not None and
+          re.search(r"\bnot\s+", flash_end) is not None and
+          re.search(r"\band\s+", flash_end) is not None and
+          re.search(r"\bor\s+", flash_end) is not None and
+          re.search(r"\bsw\s+\w+,16\(\w+\)", flash_end) is not None and
+          re.search(r"\blui\s+\w+,0x8\b", flash_end) is not None and
+          re.search(r"\badd\s+\w+,\w+,128\b", flash_end) is not None,
+          flash_end.strip())
+
+
+def test_build_gates():
+    with open(os.path.join(ROOT, "Makefile"), encoding="utf-8") as handle:
+        makefile = handle.read()
+    check("Makefile defines flash/SRAM gates and runs check-size",
+          re.search(r"FLASH_LIMIT\s*(?::=|\?=|=)\s*12288\b", makefile) is not None and
+          re.search(r"SRAM_LIMIT\s*(?::=|\?=|=)\s*512\b", makefile) is not None and
+          re.search(r"^all:\s*\$\(ELF\).*check-size", makefile, re.M) is not None and
+          re.search(r"^check-size:\s*\$\(ELF\)", makefile, re.M) is not None and
+          re.search(r'-gt\s+"\$\(FLASH_LIMIT\)"', makefile) is not None and
+          re.search(r'-gt\s+"\$\(SRAM_LIMIT\)"', makefile) is not None and
+          "exceeds $(FLASH_LIMIT) B" in makefile and
+          "exceeds $(SRAM_LIMIT) B" in makefile)
+
+    common = [
+        r"\(_etext - _stext\) \+ \(_edata - _sdata\) <= 12288",
+        r"_kernel_end - _kernel_start <= 156",
+        r"_proc_end - _proc_start <= 356",
+        r"\(_proc_end - _proc_start\) \+ \(_kernel_end - _kernel_start\) <= 512",
+        r"_stack_bottom == ORIGIN\(proc_ram\)",
+        r"_bss_start == _istack_top",
+    ]
+    scripts = {}
+    for board, script_name, extra in [
+            ("qemu-riscv32", "qemu.ld", [
+                r"_etext <= _storage_start",
+                r"_sidata \+ \(_edata - _sdata\) <= _storage_start",
+                r"_storage_end <= _sd_start",
+            ]),
+            ("ch32v003", "ch32v003.ld", [
+                r"_etext <= _sd_start",
+                r"_sidata \+ \(_edata - _sdata\) <= _sd_start",
+                r"_sd_end <= _storage_start",
+            ])]:
+        path = os.path.join(ROOT, "src", "board", board, script_name)
+        with open(path, encoding="utf-8") as handle:
+            script = handle.read()
+        scripts[board] = script
+        compact = re.sub(r"\s+", " ", script)
+        check(f"{board} linker script asserts flash/SRAM and overlap bounds",
+              all(re.search(r"ASSERT\(" + pat, compact) is not None
+                  for pat in common + extra),
+              compact)
+
+    ok = subprocess.run(
+        ["make", "-s", "-C", ROOT, "check-size"],
+        capture_output=True, text=True)
+    check("check-size passes current build", ok.returncode == 0,
+          ok.stdout + ok.stderr)
+    flash_low = subprocess.run(
+        ["make", "-s", "-C", ROOT, "check-size", "FLASH_LIMIT=100"],
+        capture_output=True, text=True)
+    check("check-size failure probe rejects flash over FLASH_LIMIT",
+          flash_low.returncode != 0 and
+          "exceeds 100 B" in flash_low.stdout + flash_low.stderr,
+          flash_low.stdout + flash_low.stderr)
+    sram_low = subprocess.run(
+        ["make", "-s", "-C", ROOT, "check-size", "SRAM_LIMIT=100"],
+        capture_output=True, text=True)
+    check("check-size failure probe rejects SRAM over SRAM_LIMIT",
+          sram_low.returncode != 0 and
+          "exceeds 100 B" in sram_low.stdout + sram_low.stderr,
+          sram_low.stdout + sram_low.stderr)
+
+    tmp = tempfile.mkdtemp(prefix="rv32nix-link-probe-")
+    try:
+        flash_script = os.path.join(tmp, "flash-probe.ld")
+        sram_script = os.path.join(tmp, "sram-probe.ld")
+        text = scripts["qemu-riscv32"]
+        with open(flash_script, "w", encoding="utf-8") as handle:
+            handle.write(text.replace(
+                '<= 12288, "firmware exceeds 12 KiB flash"',
+                '<= 100, "firmware exceeds 12 KiB flash"'))
+        with open(sram_script, "w", encoding="utf-8") as handle:
+            handle.write(text.replace(
+                '<= 512, "linked SRAM exceeds 512 bytes"',
+                '<= 100, "linked SRAM exceeds 512 bytes"'))
+        probe = subprocess.run(
+            ["make", "-s", "-C", ROOT, "BOARD=qemu-riscv32",
+             "BUILD_DIR=" + tmp, "BOARD_LDSCRIPT=" + flash_script, "all"],
+            capture_output=True, text=True)
+        check("linker failure probe rejects flash assertion overflow",
+              probe.returncode != 0 and
+              "firmware exceeds 12 KiB flash" in
+              probe.stdout + probe.stderr,
+              probe.stdout + probe.stderr)
+        probe = subprocess.run(
+            ["make", "-s", "-C", ROOT, "BOARD=qemu-riscv32",
+             "BUILD_DIR=" + tmp, "BOARD_LDSCRIPT=" + sram_script, "all"],
+            capture_output=True, text=True)
+        check("linker failure probe rejects SRAM assertion overflow",
+              probe.returncode != 0 and
+              "linked SRAM exceeds 512 bytes" in probe.stdout + probe.stderr,
+              probe.stdout + probe.stderr)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_metrics():
     qemu = elf_metrics(ELF)
     ch32 = build_ch32_metrics()
+    test_ch32_media_and_guards(ch32)
+    test_build_gates()
     attrs = subprocess.check_output(
         ["riscv64-unknown-elf-readelf", "-A", ELF], text=True)
     dis = subprocess.check_output(
@@ -1192,35 +2135,47 @@ def test_metrics():
           f"undefined={uncompressed!r}")
     qemu_sections = qemu["sections"]
     ch32_sections = ch32["sections"]
-    check("QEMU links within 12 KiB flash and 640 B SRAM",
+    check("QEMU links within 12 KiB flash and 512 B SRAM",
           qemu["flash"] == qemu["text"] and qemu["text"] <= 12288 and
-          qemu["total_sram"] == 640 and
-          qemu_sections.get(".ubss") == 408 and
-          qemu_sections.get(".bss") == 96 and
-          qemu_sections.get(".istack") == 136 and
-          qemu["kernel_used"] == 232 and qemu["proc_used"] == 408,
+          qemu["total_sram"] == 512 and
+          qemu_sections.get(".ubss") == 356 and
+          qemu_sections.get(".bss") == 80 and
+          qemu_sections.get(".istack") == 76 and
+          qemu["kernel_used"] == 156 and qemu["proc_used"] == 356,
           f"flash={qemu['flash']} sram={qemu['total_sram']} "
           f"K={qemu['kernel_used']} U={qemu['proc_used']} "
           f"sections={qemu_sections}")
-    check("CH32 links within 12 KiB flash and 640 B SRAM",
+    check("CH32 links within 12 KiB flash and 512 B SRAM",
           ch32["flash"] == ch32["text"] and ch32["text"] <= 12288 and
-          ch32["total_sram"] == 640 and
-          ch32_sections.get(".ubss") == 408 and
-          ch32_sections.get(".bss") == 96 and
-          ch32_sections.get(".istack") == 136 and
-          ch32["kernel_used"] == 232 and ch32["proc_used"] == 408,
+          ch32["total_sram"] == 512 and
+          ch32_sections.get(".ubss") == 356 and
+          ch32_sections.get(".bss") == 80 and
+          ch32_sections.get(".istack") == 76 and
+          ch32["kernel_used"] == 156 and ch32["proc_used"] == 356,
           f"flash={ch32['flash']} sram={ch32['total_sram']} "
           f"K={ch32['kernel_used']} U={ch32['proc_used']} "
           f"sections={ch32_sections}")
     stack_est, stack_chain, trap_est, trap_chain, top_chains = stack_estimate(ELF)
-    check("QEMU stack estimates within 264/136 budgets",
-          stack_est <= 264 and trap_est <= 136,
+    check("QEMU stack estimates within 236/76 budgets",
+          stack_est <= 236 and trap_est <= 76,
           f"main={stack_est} chain={stack_chain} "
           f"trap={trap_est} chain={trap_chain}")
-    check("CH32 stack estimates within 264/136 budgets",
-          ch32["stack_est"] <= 264 and ch32["trap_est"] <= 136,
+    check("CH32 stack estimates within 236/76 budgets",
+          ch32["stack_est"] <= 236 and ch32["trap_est"] <= 76,
           f"main={ch32['stack_est']} chain={ch32['stack_chain']} "
           f"trap={ch32['trap_est']} chain={ch32['trap_chain']}")
+    four_ubss = 356 + 48
+    four_kctx = 80 + 40
+    four_bss = four_kctx
+    four_sram = four_ubss + 76 + four_bss
+    four_proc = four_ubss
+    four_kernel = 76 + four_bss
+    check("four process slots evaluated and exceed 512 B SRAM budget",
+          356 == qemu["proc_used"] and 156 == qemu["kernel_used"] and
+          four_proc == 404 and four_proc > 356 and
+          four_kernel == 196 and four_kernel > 156 and
+          four_sram == 600 and four_sram > 512,
+          f"proc={four_proc} kernel={four_kernel} sram={four_sram}")
     print("")
     print("Memory report:")
     print(f"  QEMU ELF: flash {qemu['flash']} B (text {qemu['text']}, "
@@ -1231,16 +2186,16 @@ def test_metrics():
           f"data {ch32['data']}), linked SRAM {ch32['total_sram']} B "
           f"(ubss {ch32_sections.get('.ubss')}, bss {ch32_sections.get('.bss')}, "
           f"istack {ch32['istack']})")
-    print(f"  Gates: text <= 12288 B both; linked SRAM == 640 B both")
-    print(f"  Stack estimate main: {stack_est} / 264 B; chain: {stack_chain}")
+    print(f"  Gates: text <= 12288 B both; linked SRAM == 512 B both")
+    print(f"  Stack estimate main: {stack_est} / 236 B; chain: {stack_chain}")
     print("  Top main chains: " + " | ".join(top_chains))
-    print(f"  Stack estimate trap: {trap_est} / 136 B; chain: {trap_chain}")
-    print(f"  CH32 stack estimate main: {ch32['stack_est']} / 264 B; "
-          f"trap: {ch32['trap_est']} / 136 B")
-    print(f"  Regions QEMU: K {qemu['kernel_used']} / 232 B, "
-          f"U {qemu['proc_used']} / 408 B; "
-          f"CH32: K {ch32['kernel_used']} / 232 B, "
-          f"U {ch32['proc_used']} / 408 B")
+    print(f"  Stack estimate trap: {trap_est} / 76 B; chain: {trap_chain}")
+    print(f"  CH32 stack estimate main: {ch32['stack_est']} / 236 B; "
+          f"trap: {ch32['trap_est']} / 76 B")
+    print(f"  Regions QEMU: K {qemu['kernel_used']} / 156 B, "
+          f"U {qemu['proc_used']} / 356 B; "
+          f"CH32: K {ch32['kernel_used']} / 156 B, "
+          f"U {ch32['proc_used']} / 356 B")
 
 
 def main():
@@ -1248,6 +2203,8 @@ def main():
     test_shell_session()
     test_dirs_session()
     test_limits_sessions()
+    test_scheduler_session()
+    test_runtime_probes()
     test_metrics()
     failed = [name for name, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")

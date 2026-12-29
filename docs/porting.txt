@@ -71,14 +71,17 @@ Stack contract
   16 B pipeline rings; sizeof(struct uctx) == 408 B (static assert and
   test layout checks).
 - sp4 in struct proc is a byte offset from the owning stack base in
-  4-byte words. Stack usage is not measured on target at all (no painting,
-  no watermark, no sched-entry check): QEMU/CH32 tests estimate worst-case
-  stack statically from objdump frames + call graph (including
-  save/restore helper frames) and gate both ELFs: main 168/264 B and trap
-  92/136 B currently. Runtime safety is the physical SRAM edges on CH32
-  (shell stack starts at SRAM base, downward overflow faults), linker
-  region asserts, the trap-entry istack lower-bound check, and static
-  gates.
+  4-byte words. No firmware stack painting, watermark or sched-entry check
+  is linked. QEMU/CH32 tests estimate worst-case stack statically from
+  objdump frames + call graph (including save/restore helper frames) and
+  gate both ELFs: main 200/264 B and trap 92/136 B currently. QEMU runtime
+  probes are GDB-only (paint unused stack below SP/idle istack, run shell
+  workloads, inspect lowest modified byte) and measured shell 180/264 B and
+  istack 84/136 B; CH32 remains compile/link-verified only. Runtime safety
+  is the physical SRAM edges on CH32 (shell stack starts at SRAM base,
+  downward overflow faults), linker region asserts, the trap-entry istack
+  lower-bound check, and static gates. Two process slots are retained;
+  four slots would require 456 B U + 272 B K = 728 B > 640 B budget.
 - Stacks must be 4-byte addressable and fit in uint8_t sp4 units
   (<=255 words); static asserts check alignment and shell/bg sizes.
 - Stack grows downward on supported targets. On QEMU the 2 KB window is
@@ -164,9 +167,11 @@ Current maps:
 start.s sets gp=_gp, sp=_stack_top, mscratch=_istack_top,
 mtvec=trap_entry, mie=0; copies .data from _sidata; clears .bss and
 .proc_bss; calls main(). Linker scripts assert exact media/page regions,
-region capacities (<=408 U, <=256 K), stack base at proc_ram origin,
-_bss_start == _istack_top, and on CH32 _etext <= 0x3800. Core static asserts
-check struct sizes/offsets and pointer size == 4. GP-relative relaxation
+firmware text+data <= 12288 B, firmware/data non-overlap with media
+regions, region capacities (<=408 U, <=256 K, combined linked SRAM
+<=640 B), stack base at proc_ram origin, and _bss_start == _istack_top.
+Makefile check-size enforces the same 12288/640 budgets on every all build.
+Core static asserts check struct sizes/offsets and pointer size == 4. GP-relative relaxation
 is intentionally not enabled (gp is in RAM while rodata/text are in
 flash, which caused out-of-range GPREL relocations for hal_ops/strings).
 
@@ -176,12 +181,18 @@ Makefile variables select ISA and board:
   make                       default: ISA=riscv BOARD=qemu-riscv32
   make ch32                  make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
   make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
-  make test                  full 306-check QEMU+GDB/CH32 metrics/stack
-                             suite; builds temporary CH32 ELF
+  make test                  full 384-check QEMU+GDB/CH32 suite (metrics,
+                             stack, validation, guards, gates, scheduler,
+                             runtime probes); builds temporary CH32 ELF
 ARCHFLAGS = -march=rv32ec_zicsr -mabi=ilp32e -msmall-data-limit=512 -mrelax
-OPTFLAGS  = QEMU: -Os -msave-restore -fno-expensive-optimizations
-            CH32: -Oz -fconserve-stack -msave-restore
-                  -fno-expensive-optimizations
+OPTFLAGS  = unified tuned set for both boards: -Oz -fconserve-stack
+            -msave-restore -fno-expensive-optimizations -fno-tree-loop-im
+            -fno-move-loop-invariants -fno-tree-forwprop
+            -fno-tree-coalesce-vars -fno-tree-phiprop -fno-tree-tail-merge
+            -fno-reorder-functions -malign-data=natural -fno-tree-sink
+            -fno-tree-loop-ivcanon -fno-tree-ch -flto-partition=none
+            -fno-caller-saves --param=max-inline-insns-auto=96
+            -fno-ipa-pure-const -fno-delete-null-pointer-checks
 CFLAGS add strict C99 warnings (incl -Wstack-usage=96
 -Wframe-larger-than=96), -ffreestanding, -fno-builtin, -flto, section
 flags, include paths. LDFLAGS is a single -nostdlib link line with
@@ -198,19 +209,22 @@ Porting checklist (ARM, MIPS, new board)
    and ensure 4-byte sp4 offsets can represent stack frames.
 2. Add src/board/<board>/ with a linker script honoring the symbol
    contract and a HAL C file defining hal_ops with C99 initializers plus
-   rv32fs_media (and rv32sd_media if applicable) descriptors; supply
-   console/ticks/timer/GPIO callbacks and valid-pin checks. Keep K/U
-   region sizes/aligned and media regions disjoint; update static
-   asserts/docs if layout changes.
+   rv32fs_media (and rv32sd_media if applicable) descriptors satisfying
+   rv32fs_geom_chk (64 B records, 2 B program unit, erased 0xFF, volume
+   power-of-two 128..8192 B, explicit rww SAFE/NONE); supply
+   console/ticks/timer/GPIO callbacks, valid-pin checks, and media
+   callbacks that guard target range/alignment against firmware/execute
+   overlap. Keep K/U region sizes/aligned and media regions disjoint;
+   update static asserts/docs if layout changes.
 3. Teach the Makefile the ISA/BOARD branch: compiler/arch flags, linker
    script, board/ISA source lists, and runtime if needed (RISC-V links no
    library runtime today). Do not add #define/#ifdef in C/H; use
    include-path-selected headers and enums.
 4. Verify: format/check-format; warning-free build; struct size/offset
-   asserts; linker region asserts; no inline asm outside src/isa and
-   src/board; no mul/div/rem instructions or libgcc/arithmetic symbols; no
-   64-bit/float types; run the QEMU suite and static CH32 metrics/stack
-   gate (or hardware harness if available).
+   asserts; linker region/flash/SRAM/overlap asserts; no inline asm outside
+   src/isa and src/board; no mul/div/rem instructions or libgcc/arithmetic
+   symbols; no 64-bit/float types; run the QEMU suite and static CH32
+   metrics/stack gate (or hardware harness if available).
 5. Update docs/build.txt, docs/tests.txt, docs/porting.txt and other
    module docs if sizes, offsets, harness details or behavior change;
    keep docs clear and avoid duplicated maps.
@@ -224,10 +238,15 @@ consistent with kctx.h static asserts:
   state@21/status@22 within slot.
 test/test_rv32nix.py scratch/harness notes: gdbstub polls 0.05 s; avoid
 multi-call storage scratch probes touching FS media (use shell scenarios
-for FS limits). CH32 is compile/link-verified only, not run on hardware;
-QEMU's memory window is a layout convention, not a hardware fault
-boundary. Current gates: text <= 12288 B both targets (QEMU 11956 B,
-CH32 12092 B; margins 332 B and 196 B), linked SRAM == 640 B both (U 408,
-K used 232: istack 136 + fs_media_cur 4 + kctx 92; .bss 96), static stack
-est main 168/264 B and trap 92/136 B. CH32 flash region is 14336 B
-(0x3800) with 1 KiB sdstore + 1 KiB storage; 2 KiB storage reserved.
+for FS limits); GdbClient supports breakpoints, register get/set,
+continue_until_stop, chunked reads/writes and scratch helpers. CH32 is
+compile/link-verified only, not run on hardware; QEMU's memory window is a
+layout convention, not a hardware fault boundary. Current gates: flash
+text+data <= 12288 B both targets (QEMU 12100 B, CH32 12280 B; margins
+188 B and 8 B), linked SRAM <= 640 B (currently 640 B both; U 408, K used
+232: istack 136 + fs_media_cur 4 + kctx 92; .bss 96), static stack est
+main 200/264 B and trap 92/136 B. QEMU GDB-only runtime probes (no
+firmware instrumentation) measured shell 180/264 B and istack 84/136 B
+under shell workloads. CH32 flash region is 14336 B (0x3800) with 1 KiB
+sdstore + 1 KiB storage; 2 KiB storage reserved. Two process slots are
+kept: four slots would need 456 B U + 272 B K = 728 B > 640 B budget.

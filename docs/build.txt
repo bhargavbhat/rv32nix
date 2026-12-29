@@ -15,9 +15,17 @@ Target architecture and flags
 Makefile uses:
   CROSS      = riscv64-unknown-elf-
   ARCHFLAGS  = -march=rv32ec_zicsr -mabi=ilp32e -msmall-data-limit=512 -mrelax
-  OPTFLAGS   = -Os -msave-restore -fno-expensive-optimizations (QEMU)
+  OPTFLAGS   = unified tuned set for both boards:
                -Oz -fconserve-stack -msave-restore
-               -fno-expensive-optimizations (CH32)
+               -fno-expensive-optimizations -fno-tree-loop-im
+               -fno-move-loop-invariants -fno-tree-forwprop
+               -fno-tree-coalesce-vars -fno-tree-phiprop
+               -fno-tree-tail-merge -fno-reorder-functions
+               -malign-data=natural -fno-tree-sink
+               -fno-tree-loop-ivcanon -fno-tree-ch
+               -flto-partition=none -fno-caller-saves
+               --param=max-inline-insns-auto=96 -fno-ipa-pure-const
+               -fno-delete-null-pointer-checks
   BOARD_CFLAGS = empty on both boards
   CFLAGS     = $(ARCHFLAGS) -std=c99 -pedantic $(OPTFLAGS) $(BOARD_CFLAGS)
                -ffreestanding -fno-builtin -fno-ident -fno-stack-protector
@@ -40,6 +48,14 @@ floating-point types, and no mul/div/rem instructions or arithmetic helper
 calls. It emits compressed (C) RV32EC instructions; E restricts registers to
 x0..x15 and Zicsr supplies CSR access. CH32 and QEMU both use the same
 compressed core and -msave-restore helper prologues.
+-fno-delete-null-pointer-checks keeps the null-descriptor check in
+rv32fs_geom_chk; noinline/noipa annotations keep geometry and seam guards
+(e.g. fs_prog16, ch32_flash_target) visible after LTO. Flash and SRAM gates
+are enforced in the link stage and Makefile, not only Python tests: both
+linker scripts assert text+data <= 12288 B, no overlap of firmware/data with
+storage regions, exact region capacities, and combined linked SRAM <= 640 B.
+Makefile FLASH_LIMIT=12288 and SRAM_LIMIT=640; check-size runs as part of
+every all build and can be probed with overridden limits.
 
 GP-relative relaxation is intentionally not enabled: gp sits in RAM while
 rodata/text are in flash, so adding small-data GP relaxation causes
@@ -87,14 +103,19 @@ make test
   writable; unix serial socket path is /tmp/rv32nix-test-<pid>-<port> and
   QEMU exposes a TCP gdbstub on an ephemeral localhost port. The suite also
   builds a temporary CH32V003 ELF and checks metrics/stack bounds for both
-  targets. Latest run: 306/306 checks pass.
+  targets, geometry/record validation, CH32 flash guards, build/link failure
+  probes, isolated scheduler behavior, and GDB-only runtime stack probes.
+  Latest run: 384/384 checks pass.
 make stack
   Compiles C units without LTO into build/stack with -fstack-usage and
   prints resulting .su reports.
 make analyze
   Optional GCC -fanalyzer build in build/analyze.
 make size
-  Prints ELF/BIN sizes with size.
+  Prints the ELF size summary.
+make check-size
+  Enforced automatically by all: checks ELF text+data <= FLASH_LIMIT (12288)
+  and linked SRAM (data/bss/ubss/sbss/proc_bss/istack) <= SRAM_LIMIT (640).
 make release
   Strips the ELF and writes build/rv32nix.stripped.elf (no .comment/.note).
 make clean
@@ -126,29 +147,48 @@ CH32 is compile/link-verified only, not run on hardware.
 
 Latest measured metrics (printed by make test)
 ----------------------------------------------
-  QEMU ELF: flash/text 11956 B (data 0), linked SRAM 640 B
+  QEMU ELF: flash/text 12100 B (data 0), linked SRAM 640 B
             (.ubss 408, .bss 96, .istack 136)
-  CH32 ELF: flash/text 12092 B (data 0), linked SRAM 640 B
+  CH32 ELF: flash/text 12280 B (data 0), linked SRAM 640 B
             (.ubss 408, .bss 96, .istack 136)
-  Gates: .text <= 12288 B (12 KiB) on both targets; linked SRAM == 640 B
-  on both targets. Margins: QEMU flash 332 B, CH32 flash 196 B.
+  Gates: flash = text + data <= 12288 B (12 KiB) on both targets; linked
+  SRAM <= 640 B (currently exactly 640 B) on both targets. Linker scripts
+  also assert firmware/data do not overlap media regions and exact region
+  capacities (U <= 408, K <= 256, combined <= 640). Margins: QEMU flash 188 B,
+  CH32 flash 8 B.
   Regions: U 408/408 B, K 232/256 B reserved (linked kernel_ram used 232 B:
            136 B istack + 4 B fs_media_cur + 92 B kctx).
   Stack estimates (static objdump call graph, including __riscv_save/restore
   prologues; roots main and trap_entry):
-    main shell stack: 168 / 264 B on QEMU and CH32
+    main shell stack: 200 / 264 B on QEMU and CH32
     trap stack:        92 / 136 B on QEMU and CH32
-  No on-target stack sampling/painting exists; runtime safety relies on the
-  physical SRAM edges, sp4 sanity/panic paths, trap-entry istack underflow
-  check, and linker asserts.
-  Two process slots: pid 0 shell (264 B stack), pid 1 background (24 B stack).
+    top main chain: main(12) -> run_one.isra.0(16) -> applet_cp(20) ->
+      sys_open(28) -> fs_make(28) -> fs_walk(32) -> fs_dir_find(16) ->
+      fs_scan(20) -> fs_page(28) -> fs_rd16
+  Runtime QEMU probe (test_runtime_probes; GDB-only, no firmware
+  instrumentation): while halted at the shell prompt, test paints unused
+  shell stack below current SP and the idle interrupt stack with 0xA5 markers,
+  runs ls -l /dev, file write/read/remove, a 3-stage pipeline, ps, ls/mkdir/
+  rmdir and GPIO write/read via the shell, then reads the lowest modified
+  address. Measured high-water: shell stack 180/264 B (static 200 B);
+  interrupt stack 84/136 B (static 92 B; trap frame alone 64 B).
+  CH32 remains compile/link-verified only; QEMU's larger SRAM window is not a
+  hardware fault boundary, so safety still relies on the physical SRAM edge
+  on CH32, sp4 sanity/panic paths, trap-entry istack underflow check, linker
+  asserts and stack gates.
+  Two process slots retained: pid 0 shell (264 B stack), pid 1 background
+  (24 B stack). Four-slot evaluation: two extra slots would add 48 B
+  background stack in U (408 -> 456 B) and grow kctx by 16 B procs + 24 B
+  open_state (92 -> 132 B), so K would be 136 + 4 + 132 = 272 B and total
+  linked SRAM 728 B, exceeding both region capacities (408/256) and the
+  640 B budget; see docs/process.txt.
   Internal persistent media: 1 KiB (16 x 64 B records) shared by /home and
   /etc; SD media: QEMU 4 KiB (64 x 64 B records), CH32 1 KiB (16 x 64 B).
   Max file size 1024 B; max name 7 chars; max path 28 chars; CFG_MAX_MOUNTS 8.
 
 Memory map (QEMU virt, 2 KB + media windows)
 --------------------------------------------
-0x80000000  .text (rom)            11956 B, _stext.._etext (0x80002eb4)
+0x80000000  .text (rom)            12100 B, _stext.._etext (0x80002f44)
 0x80008000  U region (proc_ram) 408/408 B   _proc_start.._proc_end
   uctx (408 B, .ubss, _stack_bottom = 0x80008000):
   +0x000 shell_stack 264 (pid 0; _stack_top = +0x108 = 0x80008108)
@@ -168,8 +208,9 @@ Memory map (QEMU virt, 2 KB + media windows)
         CH32 tick/flag state); +0x0c irq_count 4; +0x10 procs[2] 16 (8 B
         PCB each: cwd@0, sp4@2, pending@3, blocked@4, state@5, status@6,
         parent@7); +0x20 open_state[2][4][3] 24 (3 B per fd); +0x38
-        need_sched, current_pid, fs_mounted, pad0; +0x3c fs_work 20; +0x50
-        fs_seq[2] 8; +0x58 fs_cursor[2] 2; +0x5c end; ends 0x80008768.
+        need_sched, current_pid, fs_mounted, fg_pid; +0x3c fs_work 20
+        (union inode6/dirent8/word4); +0x50 fs_seq[2] 8; +0x58
+        fs_cursor[2] 2; +0x5c end; ends 0x80008768.
   0x80008768..0x80008780 spare within kernel_ram.
 0x80010000  storage NOLOAD 1024 B (0x80010000..0x80010400) rv32fs_media
 0x80010400  sdstore NOLOAD 4096 B (0x80010400..0x80011400) rv32sd_media
@@ -177,8 +218,8 @@ uint32_t fs_media_cur lives in .bss before kctx: .bss = 4 + 92 = 96 B.
 
 Memory map (CH32V003, flash 0x00000000 / SRAM 0x20000000..0x20000800)
 --------------------------------------------------------------------
-0x00000000  .text 12092 B, _stext.._etext (0x00002f3c) inside 14336 B
-            flash code region 0x0000..0x3800
+0x00000000  .text 12280 B, _stext.._etext (0x00002ff8) inside 14336 B
+            flash code region 0x0000..0x3800 (<=12288 B gate)
 0x00003800  sdstore NOLOAD 1024 B (0x3800..0x3c00) rv32sd_media
 0x00003c00  storage NOLOAD 1024 B (0x3c00..0x4000) rv32fs_media
 0x20000000  U region 408/408 B: uctx 0x20000000..0x20000198

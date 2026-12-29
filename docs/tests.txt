@@ -8,12 +8,16 @@ Zicsr with C, no A/M/F/D/V, NS16550A UART on a unix socket and a TCP
 gdbstub on an ephemeral localhost port), drives the shell, inspects memory
 and registers through gdb, and reports PASS/FAIL per check. It also builds
 a temporary CH32V003 ELF with the same driver and checks both targets'
-sizes, layout and static stack estimates.
+sizes, layout, static stack estimates, media descriptors, flash guards and
+build/link gates. Scheduler tests and runtime stack/SRAM probes run in
+isolated GDB scratch sessions with full kctx/register restoration; runtime
+probing is GDB-only and links no firmware instrumentation.
 
 Files
 -----
-test/test_rv32nix.py   main test runner (306 checks, exits 0 only if all pass)
-test/qemu_gdb.py       GdbClient, GpioProbe, find_symbol/find_symbol_info
+test/test_rv32nix.py   main test runner (384 checks, exits 0 only if all pass)
+test/qemu_gdb.py       GdbClient (pause/resume, breakpoints, regs, memory),
+                       GpioProbe, find_symbol/find_symbol_info
 test/__pycache__/      local Python cache (not staged)
 
 Running
@@ -21,7 +25,7 @@ Running
   make test
   python3 test/test_rv32nix.py
 
-Coverage (306 checks)
+Coverage (384 checks)
 ---------------------
 Boot, memory layout and process state:
   - boot prints only the prompt root@rv32nix:/# (no banner).
@@ -29,6 +33,7 @@ Boot, memory layout and process state:
     boundaries: U 0x80008000..0x80008198, shell stack top +264,
     K _istack 136 B + fs_media_cur 4 B + kctx 92 B = 232 B, .bss 96 B.
   - process slots: pid0 RUNNING (state 2), pid1 UNUSED (state 0).
+  - kctx layout includes fg_pid at offset 59 (replacing pad0).
 
 GPIO (shell + gdbstub GpioProbe):
   - reset register state; echo 1/0 > gpio2 and /dev/gpio13, gpio15
@@ -55,11 +60,59 @@ Pointer and syscall validation (scratch programs via gdbstub):
     be renamed (same id); after clearing fd state rm succeeds and the
     removed path disappears.
 
+Filesystem geometry and validation:
+  - rv32fs_geom_chk rejects null descriptors; accepts valid SAFE and NONE
+    descriptors, optional callbacks null, and 128/8192 volume boundaries;
+    rejects missing callbacks, wrong record_size/program_unit/record_shift/
+    erased_byte, UNKNOWN rww, zero/out-of-range/non-power-of-two volumes.
+  - QEMU descriptors declare SAFE rww and valid geometry (1 KiB internal,
+    4 KiB SD).
+  - Seam guards: fs_rd16 rejects end/out-of-range offsets; fs_prog16 rejects
+    odd and out-of-range offsets without mutation and accepts aligned
+    in-range offsets; fs_erase rejects page >= record count.
+  - fs_page state classification: blank page returns 2; valid INODE/DATA
+    return 1; malformed records (bad commit, word1 high byte, reserved word3,
+    kind 0, SUPER nonzero id, non-DATA nonzero idx, DATA idx out of range,
+    partial blank payload) and out-of-range page return 0.
+  - fs_load_inode validates file/dir size limits, type 1/2, parent 1..63,
+    blocks==0, spare==0; missing inode returns -ENOENT.
+  - fs_dir_find rejects malformed dirent meta bit7 or zero id with -EIO and
+    accepts valid nonempty dirent metadata.
+  - fs_init_media accepts/preserves existing internal and SD media; rejects
+    bad SUPER payload, nonblank media without SUPER, missing root inode,
+    wrong root type/parent, root dir nonzero size, and partially blank
+    media; ignores stray invalid pages; formats fully blank internal and SD
+    media with SUPER "VFS1"; formatted media mounts again.
+
 Timer and signals:
   - irq_count advances; injecting blocked TERM (pending+blocked 0x10) lets
     the shell continue with pending deferred and state RUNNING; clearing
     blocked on the next command leads to ZOMBIE state 4 / status 132
     (128 + SIGTERM).
+
+Scheduler isolation (GDB scratch programs + breakpoints, state restored):
+  - blocked pending TERM leaves current process RUNNING with pending and
+    blocked unchanged.
+  - SIGKILL bypasses blocked mask and reaches proc_set_state with state
+    ZOMBIE/status 131; pending TERM exits with state ZOMBIE/status 132;
+    pending TSTP stops with state STOPPED/status 5.
+  - STOPPED slot with pending CONT resumes to READY and clears CONT+TSTP
+    pending bits.
+  - ZOMBIE foreground process clears fg_pid; ZOMBIE background process
+    preserves fg_pid.
+  - con_read called by non-foreground pid schedules with force=1 instead of
+    consuming input.
+  - UART-injected Ctrl+C (0x03) and Ctrl+Z (0x1a) reach proc_kill at a
+    breakpoint with fg_pid and SIGINT(1)/SIGTSTP(5); live shell continues.
+
+Runtime stack/SRAM probes (QEMU, GDB-only, no firmware instrumentation):
+  - while halted at prompt, paints unused shell stack below current SP and
+    the idle 136 B interrupt stack with 0xA5 marker bytes, then resumes.
+  - runs shell workload: ls -l /dev, file write/read/remove, 3-stage
+    pipeline, ps, ls /home, mkdir/rmdir, GPIO write/read.
+  - re-pauses and finds lowest modified byte: measured shell stack
+    high-water 180/264 B and interrupt stack 84/136 B; both fit budgets and
+    marker remains in unused regions.
 
 Shell basics and input editing:
   - ls root short/long, pwd, ls /dev and /dev entries long/short, missing
@@ -104,15 +157,43 @@ Directories, rename and limits:
     concatenation; 1024 B cap enforced when writing more (cat big big > b2
     stops at 1024, big unchanged); removed files leave /sd0 empty.
 
+CH32 static media/guard checks (temporary CH32 ELF):
+  - rv32fs_media/rv32sd_media descriptors: rww == NONE(2), init == 0,
+    volume 1024, record_size 64, program_unit 2, record_shift 6,
+    erased_byte 0xFF, contexts &_storage_start and &_sd_start, callbacks
+    non-null.
+  - disassembly checks: ch32_flash_target masks context with ~0x400 against
+    &_sd_start (0x3800/0x3c00), enforces len<=1024, offset<1024 and
+    (offset & (len-1)) alignment; ch32_storage_erase rejects index>=16,
+    uses len 64 and PAGE_ER/ADDR/STRT sequence; ch32_storage_program16 uses
+    len 2 and PG write; ch32_flash_end performs merged CTLR read-modify-write
+    restoring lock bits 0x8080.
+
+Build/link gates:
+  - Makefile defines FLASH_LIMIT=12288, SRAM_LIMIT=640, runs check-size as
+    part of all, and checks flash and linked SRAM limits.
+  - qemu.ld and ch32v003.ld assert text+data <= 12288, region capacities
+    (U<=408, K<=256), combined linked SRAM <=640, stack base at proc_ram
+    origin, _bss_start==_istack_top, exact media boundaries and firmware/
+    data non-overlap with storage/sdstore (QEMU) or storage/overlap order
+    (CH32).
+  - real probes: check-size passes current build and fails with error text
+    when invoked with FLASH_LIMIT=100 or SRAM_LIMIT=100; temporary linker
+    scripts with 100 B flash or SRAM assertions fail the link with the
+    expected assertion error.
+
 Metrics and toolchain gates:
   - RV32EC compressed (C) code enabled (Tag_RISCV_arch c2p0 and >100
     16-bit compressed instructions in objdump).
   - No mul/div/rem instructions and no undefined symbols or libgcc
     arithmetic helpers.
-  - QEMU/CH32 ELF: .text/flash <= 12288 B, data 0, linked SRAM == 640 B
+  - QEMU/CH32 ELF: flash <= 12288 B, data 0, linked SRAM == 640 B
     (.ubss 408, .bss 96, .istack 136), kernel used 232 B, proc used 408 B.
-  - Static stack estimates within budgets: main 168/264 B and trap
+  - Static stack estimates within budgets: main 200/264 B and trap
     92/136 B for both QEMU and CH32.
+  - Four-slot evaluation: two extra slots would make U 456 B, K 272 B and
+    total SRAM 728 B, exceeding region capacities and 640 B budget; current
+    build correctly keeps 2 slots.
 
 Scratch harness notes
 ---------------------
@@ -122,15 +203,26 @@ Scratch harness notes
   every 0.05 s.
   A 0.02 s poll could catch/resume the vCPU before it left the entry PC;
   0.05 s is required on the development VM.
+- GdbClient supports pause/resume (auto_continue=False option),
+  continue_until_stop(), set_breakpoint()/remove_breakpoint(), get_regs(),
+  chunked writes/reads and ctrl-c framing. Helpers include guest_write/
+  read, launch_scratch/wait_scratch/abort_scratch/run_prog, call1/
+  call1_irq_safe, elf_metrics and media pack helpers.
 - Symbols after LTO/GC are resolved with find_any_symbol (handles .isra /
   .constprop suffixes); sys_lseek/sys_exit/etc may not be emitted as
-  standalone symbols. Scratch calls currently target sys_open, sys_write,
-  sys_read, is_ro_ptr, is_rw_ptr, str_ok.
+  standalone symbols. Scratch calls cover sys_open, sys_write, sys_read,
+  is_ro_ptr, is_rw_ptr, str_ok, fs_page, fs_load_inode, fs_dir_find,
+  fs_init_media, fs_rd16, fs_prog16, fs_erase, sched, proc_set_state,
+  proc_kill and con_read.
+- Isolated scheduler tests snapshot/restore full kctx and registers around
+  scratch calls; breakpoint tests halt inside proc_set_state/proc_kill/sched
+  with interrupts disabled in scratch wrappers where needed and restore the
+  live shell before continuing.
 - GpioProbe base = kctx+4 (packed nibbles, 2 pins per byte: pin p in byte
   p/2, low nibble for even pins, high for odd). Fields: MODE bits0..1,
   OUT latch bit2, IN level bit3.
 - Signal injection uses proc slots at kctx+16 (8 B each): pending kctx+19,
-  blocked kctx+20, state kctx+21, status kctx+22.
+  blocked kctx+20, state kctx+21, status kctx+22; kctx fg_pid at +59.
 - Open-state slots are 3 bytes each at kctx+32 (2 processes x 4 fds x 3 B);
   valid bit 0x80, DEVICE 0x10, APPEND 0x08.
 
@@ -144,10 +236,11 @@ Memory report (printed at end of a run)
   __riscv_save/restore helper frames; jal as call edges, j between functions
   as tail-call edges (subtract caller frame); manual applet/HAL edges for
   indirect calls; longest paths from main and trap_entry roots.
-- Latest run: QEMU flash 11956 B, CH32 flash 12092 B (data 0 both); linked
-  SRAM 640 B both; regions K 232/232, U 408/408; main stack 168/264 B,
-  trap stack 92/136 B on both; 306/306 checks passed.
-  Test run time is roughly 20-40 s on the development VM (CH32 temp build
+- Latest run: QEMU flash 12100 B, CH32 flash 12280 B (data 0 both); linked
+  SRAM 640 B both; regions K 232/232, U 408/408; main stack 200/264 B,
+  trap stack 92/136 B on both; runtime QEMU probe shell 180/264 B, istack
+  84/136 B; 384/384 checks passed.
+  Test run time is roughly 30-60 s on the development VM (CH32 temp build
   included).
 
 Known test constraints and debugging tips
@@ -157,6 +250,8 @@ Known test constraints and debugging tips
   memory access. Connect gdb only after the shell prompt is reached.
 - Avoid tight pause/resume loops (<20 ms) and avoid multi-call storage
   scratch probes touching fs pages; use shell scenarios for FS limits.
+- Runtime stack probes only paint below current SP to avoid corrupting live
+  frames and restore shell flow afterward; they do not instrument firmware.
 - Cleanup terminates QEMU; check pgrep -af qemu-system-riscv32 if a run is
   interrupted.
 - CH32 is compile/link-verified only, not run on hardware.

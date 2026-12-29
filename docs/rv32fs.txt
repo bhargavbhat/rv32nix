@@ -22,6 +22,9 @@ Design goals
   (fs_media_cur); no caches, page buffers, dirent cache, or GC tables.
 - Small bounded stack and no large local buffers; I/O via media
   read16/program16/erase_block callbacks.
+- Strict startup/record validation: media geometry (rv32fs_geom_chk),
+  record header/blank state, SUPER "VFS1", inode fields and dirent metadata.
+- Seam guards reject out-of-range/unprogrammable accesses before callbacks.
 - Streaming record I/O: payload emitted half-word by half-word, merging
   patched bytes from a prior record page when rewriting.
 - Best-effort power-loss behavior (commit half-word last) rather than
@@ -87,6 +90,10 @@ Media geometry
   Internal (rv32fs_media): 1024 B = 16 x 64 B records (shared /home+/etc)
   QEMU SD  (rv32sd_media): 4096 B = 64 x 64 B records
   CH32 SD  (rv32sd_media): 1024 B = 16 x 64 B records
+Media descriptors must pass rv32fs_geom_chk from rv32fs_init:
+non-null descriptor, non-null read16/program16, record_size 64,
+program_unit 2, record_shift 6, erased_byte 0xFF, rww SAFE or NONE, and
+volume_bytes a power of two in 128..8192 (QEMU uses rww SAFE, CH32 NONE).
 Each record: 8 B header + 56 B payload = 64 B.
 Max file size: 1024 B (RV32FS_MAX_FILE_BYTES), stored as up to 19 DATA
 chunks (56 B each: chunk indices 0..18, last chunk 16 B max needed).
@@ -107,24 +114,34 @@ Record byte offsets:
         high byte bits 6..7 = kind (1 SUPER, 2 INODE, 3 DATA; 0 invalid)
   +2  uint16 LE index (only low byte used; high byte 0 when emitted)
   +4  uint16 LE sequence (16-bit per-media monotonic sequence)
-  +6  uint16 reserved/unprogrammed (erased 0xFF; not validated)
+  +6  uint16 reserved/unprogrammed (must be 0xFFFF; validated)
   +8  56-byte payload (half-word programmed)
 Logical key for finding newest version: (kind<<14)|(id<<8)|idx (16-bit).
-fs_page() validates the record by reading header word 0, checking low
-byte == 0xA5 and kind != 0, then reads idx and seq (reads via read16
-callbacks; any I/O error returns invalid). fs_scan() linearly scans every
-record slot in the active media for matching key and picks the record
-with the greatest 16-bit sequence (strict '>' so ties keep the earlier
-slot); the selected page/seq/fields are left in kctx.fs_work. There is no
-CRC/checksum/ECC, no log structure version field, and no liveness bitmap:
-erasure of obsolete pages is the deletion mechanism.
+fs_page() classifies a page as 0 invalid, 1 valid or 2 blank:
+  - out-of-range page or any read16 I/O error -> 0.
+  - Reads all four header half-words. If all four are 0xFFFF it also reads
+    all 28 payload half-words; only an entirely 0xFFFF page is blank (2).
+    A partially blank page is invalid (0).
+  - Otherwise: word 0 low byte must be 0xA5; word 0 high byte (kind<<6|id)
+    must be exactly 0x40 (SUPER kind=1, id=0) or >= 0x80 (INODE kind=2 or
+    DATA kind=3, id 0..63); word 1 high byte must be 0; reserved word 3
+    must be 0xFFFF. Nonzero idx (word 1 low byte) is allowed only for DATA
+    and must be < record count. Valid pages fill kctx.fs_work fields and
+    return 1.
+fs_scan() linearly scans every record slot in the active media, accepting
+only state 1 valid pages with matching key and picks the greatest 16-bit
+sequence (strict '>' so ties keep the earlier slot); the selected
+page/seq/fields are left in kctx.fs_work. There is no CRC/checksum/ECC, no
+log structure version field, and no liveness bitmap: erasure of obsolete
+pages is the deletion mechanism.
 Emitting (fs_emit):
   - scan slots from kctx.fs_cursor[which] round-robin across np=volume>>6
-    records; advance cursor after each examined slot.
-  - A slot with first half-word low byte == 0xA5 is considered occupied
-    and skipped. For a slot whose first half-word is not 0xFFFF (torn/
-    stale bytes), erase the page before programming (flash erase-before-
-    write); freshly erased 0xFFFF pages need no erase.
+    records; advance cursor after each examined slot; classify each slot
+    with fs_page():
+      * state 1 (valid): considered occupied and skipped;
+      * state 2 (blank): reused directly without erase;
+      * state 0 (invalid/torn/stale): erase the 64 B page first; erase
+        failure returns -EIO.
   - if no free slot in full pass: return -ENOSPC.
   - allocate next sequence: fs_seq[which] = (fs_seq[which]+1) & 0xFFFF;
     store into fs_work.seq.
@@ -145,9 +162,10 @@ or media error.
 Record payload layouts:
   SUPER (kind=1, id=0, idx=0):
     Created on empty-media format by emitting 4 bytes patch at payload
-    offset 0 containing "VFS1". Startup only checks for presence of a
-    valid SUPER record (kind==1) to recognize a formatted volume; the
-    four bytes are not validated.
+    offset 0 containing "VFS1". fs_super_ok() reads payload bytes 0..3 and
+    requires exact little-endian 0x31534656 ("VFS1"); a record with kind=1
+    but a different payload does not count as a formatted volume. Format
+    stores the payload in fs_work.u.word.
   INODE (kind=2, id=1..63, idx=0):
     payload bytes 0..5 = struct fs_inode:
       +0 uint16 size (file bytes 0..1024; 0 for dirs)
@@ -158,6 +176,9 @@ Record payload layouts:
       +5 uint8 spare (0)
     All fields stored little-endian/plain bytes; only 6 bytes patched,
     remaining 50 payload bytes are 0 from the initial emit.
+    fs_load_inode() validates parent in 1..63, type FILE(1) or DIR(2),
+    blocks==0, spare==0, size <= 1024 for files and size == 0 for
+    directories; malformed inode records return -EIO.
   DATA (kind=3, id=inode id, idx=chunk index 0..):
     For a file inode: payload bytes 0..55 are the 56-byte file chunk at
     file offset idx*56; bytes beyond current chunk data remain 0 (fresh)
@@ -166,6 +187,8 @@ Record payload layouts:
       +0 char name[7]  (NUL-padded; max 7 chars, no slash/NUL inside)
       +7 uint8 meta    (bits 0..5 inode id 1..63, bit 6 FS_DIR_BIT=0x40
                         for directory; meta==0 means empty/deleted slot)
+    fs_dir_find() rejects malformed nonzero dirent metadata: bit 7 set or
+    id bits (meta & 0x3F) == 0 returns -EIO.
     Directory chunks are scanned in index order; each 8-byte slot with
     meta==0 is an empty slot. A directory with no DATA record yet is
     empty. Directory size field stays 0; readdir st reports size=0 and
@@ -179,28 +202,36 @@ relocation handling; volumes are small and v1 has no GC/compaction.
 
 Startup and format (rv32fs_init)
 --------------------------------
-rv32fs_init() calls fs_init_media(which, roots) for internal media 0 with
-roots=2 and SD media 1 with roots=1:
-  - check media read16/program16 non-null; if media.init callback exists
-    call it and require RV32FTL_OK (QEMU fills region 0xFF; CH32 NULL).
+rv32fs_init() first calls rv32fs_geom_chk(&rv32fs_media) and
+rv32fs_geom_chk(&rv32sd_media), returning -EIO if either fails (null
+descriptor, missing read16/program16, wrong record_size/program_unit/
+record_shift/erased_byte, rww not SAFE/NONE, or volume_bytes not a power
+of two in 128..8192). It then calls fs_init_media(which, roots) for
+internal media 0 with roots=2 and SD media 1 with roots=1:
+  - select descriptor; if media.init exists call it and require
+    RV32FTL_OK (QEMU fills region 0xFF; CH32 init=NULL).
   - reset fs_seq[which]=0, fs_cursor[which]=0.
-  - scan all records; track whether any valid record was seen (seen),
-    whether any SUPER record exists (seen & 2), and max sequence ->
-    fs_seq[which] and page -> cursor. If records exist, cursor is set to
-    (max_seq_page + 1) & (np-1).
-  - seen==0 (blank/erased media): emit SUPER record "VFS1", then for
+  - scan all pages with fs_page(): blank remains 1 only if every page is
+    state 2 (entirely 0xFF); any invalid page (state 0) marks media
+    nonblank. Track seen=1 only when a valid SUPER record passes
+    fs_super_ok() ("VFS1"); track max sequence -> fs_seq[which] and page
+    -> cursor (ties pick the later page because init uses >=).
+  - seen==0 && blank==1: format by emitting SUPER "VFS1", then for
     r=1..roots save inode r as {size=0, type=DIR, parent=r, blocks=0,
     spare=0}. Returns 0 (formatting both media succeeds).
-  - seen!=0 but no SUPER record: return -EIO (format corruption); main
-    panics "fs init failed".
-  - Otherwise keep existing state and advance cursor past the newest
-    page: cursor = (cursor+1) & (np-1).
+  - seen==0 && blank==0: return -EIO (malformed/partially blank media is
+    never reformatted); main panics "fs init failed".
+  - seen!=0: require each root inode to load via fs_load_inode() and be
+    type DIR with parent == self (inode validation also requires size 0
+    for directories); any failure returns -EIO. Otherwise keep existing
+    state and advance cursor past the newest page:
+    cursor = (cursor+1) & (np-1).
 On boot QEMU media backend fills regions with 0xFF, so QEMU formats fresh
 media each boot (contents are not host-persistent across QEMU runs).
-CH32 has no init callback; if flash pages are blank 0xFF it formats via
-the flash program/erase callbacks, and otherwise keeps existing records.
-Current metric budget leaves the FS in flash; FS workspace is 30 B in
-kctx + 4 B fs_media_cur.
+CH32 has no init callback; if all flash pages are blank 0xFF it formats
+via the flash program/erase callbacks, and otherwise keeps existing
+records. Current metric budget leaves the FS in flash; FS workspace is
+30 B in kctx (fs_work 20 + fs_seq 8 + fs_cursor 2) + 4 B fs_media_cur.
 
 Path resolution (fs_walk / rv32fs_find)
 ---------------------------------------
@@ -385,6 +416,8 @@ Limits and current implementation status
   leave obsolete or partial records (newest seq wins; invalid pages are
   erased/reused later). Old empty dirent slots remain as zeroed entries
   until overwritten.
-- Current metrics: QEMU text 11956 B, CH32 text 12092 B (<=12288 gate),
+- Current metrics: QEMU text 12100 B, CH32 text 12280 B (<=12288 gate),
   linked SRAM 640 B (fs_media_cur 4 B + kctx 92 + ubss 408 + istack 136);
-  static stack estimates main 168/264 B, trap 92/136 B both targets.
+  static stack estimates main 200/264 B, trap 92/136 B both targets;
+  QEMU GDB-only runtime probe high-water shell 180/264 B, istack 84/136 B
+  (no firmware instrumentation).
