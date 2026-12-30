@@ -15,7 +15,7 @@ probing is GDB-only and links no firmware instrumentation.
 
 Files
 -----
-test/test_rv32nix.py   main test runner (384 checks, exits 0 only if all pass)
+test/test_rv32nix.py   main test runner (396 checks, exits 0 only if all pass)
 test/qemu_gdb.py       GdbClient (pause/resume, breakpoints, regs, memory),
                        GpioProbe, find_symbol/find_symbol_info
 test/__pycache__/      local Python cache (not staged)
@@ -25,34 +25,38 @@ Running
   make test
   python3 test/test_rv32nix.py
 
-Coverage (384 checks)
+Coverage (396 checks)
 ---------------------
 Boot, memory layout and process state:
-  - boot prints only the prompt root@rv32nix:/# (no banner).
-  - struct kctx == 92 B, struct uctx == 408 B, and exact linker/symbol
-    boundaries: U 0x80008000..0x80008198, shell stack top +264,
-    K _istack 136 B + fs_media_cur 4 B + kctx 92 B = 232 B, .bss 96 B.
+  - boot prints only "#" (no cwd, no banner); all errors/usage print raw
+    Exxx codes (three-digit errno, e.g. E002 ENOENT, E022 EINVAL).
+  - struct kctx == 76 B, struct proc == 8 B (stride 8), struct uctx == 320 B,
+    kctx.open_state at offset 24; exact linker/symbol boundaries:
+    U 0x80008000..0x80008140, shell stack top +212, K _istack 76 B +
+    kctx 76 B = 152 B used (160 B capacity), .bss 76 B.
   - process slots: pid0 RUNNING (state 2), pid1 UNUSED (state 0).
-  - kctx layout includes fg_pid at offset 59 (replacing pad0).
+  - kctx layout includes hal_state@0, procs@8, open_state@24,
+    need_sched@48, fg_pid@51, fs_work@52, irq_count@74.
 
 GPIO (shell + gdbstub GpioProbe):
   - reset register state; echo 1/0 > gpio2 and /dev/gpio13, gpio15
     isolation, cat / cat < readback; /dev/ttyS0 console alias and ttyS1
-    not available.
+    Exxx error output.
   - gdb writes external IN levels on gpio7 for input-mode reads and checks
     register cleanup.
 
 Pointer and syscall validation (scratch programs via gdbstub):
-  - is_ro_ptr accepts text [stext,etext) and entire uctx [uctx,uctx+408),
-    rejects etext, uctx+408, kctx, SCRATCH and invalid low addresses.
-  - is_rw_ptr accepts input_buffer..uctx+408 and the current process stack
-    slot only; rejects stack gaps, kctx, text and SCRATCH.
-  - str_ok accepts <=28-byte strings with NUL in bound and rejects
-    29-byte strings, null/kctx/etext/out-of-range pointers.
-  - sys_open/sys_write/sys_read reject null/kernel/unwritable/out-of-range
-    pointers with -EFAULT, invalid lengths with -EINVAL, unopened/closed
-    fds with -EBADF, missing paths with -ENOENT, overlong paths with
-    -EFAULT; zero-length write succeeds.
+  - Validation is boundary-only now (see docs/kernel.txt): sys_read
+    destinations are range-checked (input_buffer..uctx+320 and the current
+    process stack slot accepted; kctx/end-of-uctx/null rejected with
+    -EFAULT); sys_write has no source-range check.
+  - str_ok accepts <=28-byte strings with NUL in bound, rejects 29-byte
+    strings and null (bounded scan only, no range proof).
+  - sys_open/sys_write/sys_read reject null destinations and invalid
+    lengths with -EINVAL/-EFAULT as retained, unopened/closed fds with
+    -EBADF, missing paths with -ENOENT, overlong paths with -EFAULT;
+    zero-length write succeeds. sys_read is the linked len=1 constprop
+    clone (probes pass len=1; NULL destination yields -EFAULT).
   - fd exhaustion: filling all four fd slots (2..5) makes sys_open return
     -ENOSPC before truncating an existing file or creating a new one;
     existing content remains intact and no new file appears.
@@ -61,23 +65,26 @@ Pointer and syscall validation (scratch programs via gdbstub):
     removed path disappears.
 
 Filesystem geometry and validation:
-  - rv32fs_geom_chk rejects null descriptors; accepts valid SAFE and NONE
-    descriptors, optional callbacks null, and 128/8192 volume boundaries;
-    rejects missing callbacks, wrong record_size/program_unit/record_shift/
-    erased_byte, UNKNOWN rww, zero/out-of-range/non-power-of-two volumes.
+  - Build-time ELF gate (test/check_geom.py, make check-geom): accepts valid
+    SAFE/NONE descriptors, optional callbacks null, 128/8192 volume
+    boundaries; rejects (synthetic unit cases) missing callbacks, wrong
+    record_size/program_unit/record_shift/erased_byte, UNKNOWN rww,
+    zero/out-of-range/non-power-of-two volumes, wrong region size/context;
+    passes on the QEMU ELF and reaches the QEMU descriptor checks below.
   - QEMU descriptors declare SAFE rww and valid geometry (1 KiB internal,
     4 KiB SD).
-  - Seam guards: fs_rd16 rejects end/out-of-range offsets; fs_prog16 rejects
-    odd and out-of-range offsets without mutation and accepts aligned
-    in-range offsets; fs_erase rejects page >= record count.
+  - Seam helpers are pass-throughs now: fs_prog16 accepts aligned in-range
+    offsets (media reads are covered end-to-end by fs_page probes and the
+    shell sessions).
   - fs_page state classification: blank page returns 2; valid INODE/DATA
-    return 1; malformed records (bad commit, word1 high byte, reserved word3,
+    return 1; malformed records (bad commit, word1 high byte via idx bound,
     kind 0, SUPER nonzero id, non-DATA nonzero idx, DATA idx out of range,
-    partial blank payload) and out-of-range page return 0.
-  - fs_load_inode validates file/dir size limits, type 1/2, parent 1..63,
-    blocks==0, spare==0; missing inode returns -ENOENT.
-  - fs_dir_find rejects malformed dirent meta bit7 or zero id with -EIO and
-    accepts valid nonempty dirent metadata.
+    partial blank payload) and out-of-range page return 0. Reserved word 3
+    is no longer checked.
+  - fs_load_inode validates file/dir size limits, type 1/2, parent 1..63;
+    missing inode returns -ENOENT. (blocks/spare bytes are not checked.)
+  - fs_dir_find accepts valid nonempty dirent metadata and returns
+    malformed dirent meta (bit7 / zero id) as-is (final-state checks).
   - fs_init_media accepts/preserves existing internal and SD media; rejects
     bad SUPER payload, nonblank media without SUPER, missing root inode,
     wrong root type/parent, root dir nonzero size, and partially blank
@@ -107,51 +114,52 @@ Scheduler isolation (GDB scratch programs + breakpoints, state restored):
 
 Runtime stack/SRAM probes (QEMU, GDB-only, no firmware instrumentation):
   - while halted at prompt, paints unused shell stack below current SP and
-    the idle 136 B interrupt stack with 0xA5 marker bytes, then resumes.
-  - runs shell workload: ls -l /dev, file write/read/remove, 3-stage
+    the idle 76 B interrupt stack with 0xA5 marker bytes, then resumes.
+  - runs shell workload: ls /dev, file write/read/remove, 3-stage
     pipeline, ps, ls /home, mkdir/rmdir, GPIO write/read.
   - re-pauses and finds lowest modified byte: measured shell stack
-    high-water 180/264 B and interrupt stack 84/136 B; both fit budgets and
+    high-water 184/212 B and interrupt stack 52/76 B; both fit budgets and
     marker remains in unused regions.
 
 Shell basics and input editing:
-  - ls root short/long, pwd, ls /dev and /dev entries long/short, missing
-    device/path errors, ls /home /etc /sd0 empty.
-  - empty line; ESC/CSI/SS3 swallowing and restart; backspace edit and
-    backspace at empty; tab ignored (not editable input); line input
-    truncated at 31 stored chars; unknown commands/removed commands
-    (touch, clear, wc, stat, head, tail, od, dd, grep, exit) print
-    invalid op; usage strings use the invoked name.
+  - ls detailed root/entries, pwd, ls /dev, missing device/path errors,
+    ls /home /etc /sd0 empty; ls single-file path details.
+  - empty line; bare line editing (ESC/control ignored, printable echo);
+    backspace edit and backspace at empty; tab ignored; line input
+    truncated at 23 stored chars; unknown commands/removed commands
+    (rename, touch, clear, wc, stat, head, tail, od, dd, grep, exit) print
+    Exxx codes.
 
 Files, redirection and pipelines:
   - echo words/empty/quotes; bare > creates empty file; echo > file writes
-    CRLF (2 B); echo words > file writes CRLF-terminated line; cat and
-    cat -n; cat < file; echo -x < file emits contiguous lowercase hex plus
-    CRLF; echo -x > file < file; multiple cat operands with missing paths.
+    CRLF (2 B); echo words > file writes CRLF-terminated line; '>>' appends
+    to existing file, creates missing file, bare >> creates empty file,
+    rejects missing/operator target and readonly mount, and '>>>' stays a
+    literal word; cat, cat < file; multiple cat operands with missing paths.
   - cp copy/missing/usage; rm multiple operands/missing/usage;
     output input redirections, repeated redirection replacing fd,
-    pipeline stages (echo | cat, cat -n | cat, ls /dev | cat truncated at
+    pipeline stages (echo | cat, 3-stage echo | cat | cat, ls /dev | cat truncated at
     the 16-byte ring), ps and ps | cat, missing redirect/input parse
-    errors, literal >> and ; words, bare > / < usage, empty pipeline
+    errors, literal '>>>' and ';' words, bare > / < usage, empty pipeline
     stages, explicit output redirect zeroing next pipe ring.
   - read-only synthetic mounts: writes/mkdir under / and /dev report
-    not available; rm device/rmdir mounts rejected; mount / and /dev
+    unified Exxx codes; rm device/rmdir mounts rejected; mount / and /dev
     no-op; umount / and /dev report busy; /tmp inactive rejects
     ls/cd/mount/umount/mkdir; mounted /home+/etc share one 1 KiB flash
     media and persist across mount/umount (contents restored).
   - umount with no arg unmounts media mounts and resets matching cwd to /;
-    mount with no arg remounts all; explicit umount /home resets cwd prompt;
+    mount with no arg remounts all; explicit umount /home resets cwd;
     /etc remains accessible when only /home is unmounted.
 
-Directories, rename and limits:
-  - mkdir duplicate -> exists; cd updates prompt; relative mkdir/ls;
+Directories, mv/rename and limits:
+  - mkdir duplicate -> exists; cd changes cwd (verified by pwd); relative mkdir/ls;
     rmdir empty/nonempty/missing/root/dev/cwd/mount root; rmdir cwd's
-    subdirectory; mv/rename updates cwd and prompt; same-name rename is a
+    subdirectory; mv updates cwd (verified by pwd); same-name mv is a
     no-op; existing destination -> exists and source preserved; cross-mount
     rename rejected; mv into own descendant rejected; rename of open file
     allowed; open state blocks rm until cleared.
   - fresh session: > /home/f00 .. f09 fill shared 1 KiB media; f10 and
-    /etc/g00 report not found (ENOSPC surface); removing f00 frees space
+    /etc/g00 report E028 (ENOSPC surface); removing f00 frees space
     for f10; /etc still cannot create a directory entry.
   - /sd0 max file: build 16 -> 64 -> 256 -> 1024 B files via cat
     concatenation; 1024 B cap enforced when writing more (cat big big > b2
@@ -170,10 +178,10 @@ CH32 static media/guard checks (temporary CH32 ELF):
     restoring lock bits 0x8080.
 
 Build/link gates:
-  - Makefile defines FLASH_LIMIT=12288, SRAM_LIMIT=640, runs check-size as
-    part of all, and checks flash and linked SRAM limits.
-  - qemu.ld and ch32v003.ld assert text+data <= 12288, region capacities
-    (U<=408, K<=256), combined linked SRAM <=640, stack base at proc_ram
+  - Makefile defines FLASH_LIMIT=9216, SRAM_LIMIT=480, runs check-size and
+    check-geom as part of all, and checks flash, linked SRAM and geometry.
+  - qemu.ld and ch32v003.ld assert text+data <= 9216, region capacities
+    (U<=320, K<=160), combined linked SRAM <=480, empty .data, stack base at proc_ram
     origin, _bss_start==_istack_top, exact media boundaries and firmware/
     data non-overlap with storage/sdstore (QEMU) or storage/overlap order
     (CH32).
@@ -187,12 +195,12 @@ Metrics and toolchain gates:
     16-bit compressed instructions in objdump).
   - No mul/div/rem instructions and no undefined symbols or libgcc
     arithmetic helpers.
-  - QEMU/CH32 ELF: flash <= 12288 B, data 0, linked SRAM == 640 B
-    (.ubss 408, .bss 96, .istack 136), kernel used 232 B, proc used 408 B.
-  - Static stack estimates within budgets: main 200/264 B and trap
-    92/136 B for both QEMU and CH32.
-  - Four-slot evaluation: two extra slots would make U 456 B, K 272 B and
-    total SRAM 728 B, exceeding region capacities and 640 B budget; current
+  - QEMU/CH32 ELF: flash <= 9216 B, data 0, linked SRAM == 472 B
+    (.ubss 320, .bss 76, .istack 76), kernel used 152 B, proc used 320 B.
+  - Static stack estimates within budgets: main 204/212 B and trap
+    56/76 B QEMU, 44/76 B CH32.
+  - Four-slot evaluation: two extra slots would make U 368 B, K 192 B and
+    total SRAM 560 B, exceeding region capacities and 480 B budget; current
     build correctly keeps 2 slots.
 
 Scratch harness notes
@@ -210,21 +218,23 @@ Scratch harness notes
   call1_irq_safe, elf_metrics and media pack helpers.
 - Symbols after LTO/GC are resolved with find_any_symbol (handles .isra /
   .constprop suffixes); sys_lseek/sys_exit/etc may not be emitted as
-  standalone symbols. Scratch calls cover sys_open, sys_write, sys_read,
-  is_ro_ptr, is_rw_ptr, str_ok, fs_page, fs_load_inode, fs_dir_find,
-  fs_init_media, fs_rd16, fs_prog16, fs_erase, sched, proc_set_state,
-  proc_kill and con_read.
+  standalone symbols, and helpers with a single inlined caller (is_rw_ptr,
+  fs_rd16) may not be emitted at all. Scratch calls cover sys_open,
+  sys_write, sys_read (len=1 clone), str_ok, fs_page, fs_load_inode,
+  fs_dir_find, fs_init_media, fs_prog16, sched, proc_set_state, proc_kill
+  and con_read. Geometry validation lives in test/check_geom.py instead.
 - Isolated scheduler tests snapshot/restore full kctx and registers around
   scratch calls; breakpoint tests halt inside proc_set_state/proc_kill/sched
   with interrupts disabled in scratch wrappers where needed and restore the
   live shell before continuing.
-- GpioProbe base = kctx+4 (packed nibbles, 2 pins per byte: pin p in byte
-  p/2, low nibble for even pins, high for odd). Fields: MODE bits0..1,
-  OUT latch bit2, IN level bit3.
-- Signal injection uses proc slots at kctx+16 (8 B each): pending kctx+19,
-  blocked kctx+20, state kctx+21, status kctx+22; kctx fg_pid at +59.
-- Open-state slots are 3 bytes each at kctx+32 (2 processes x 4 fds x 3 B);
-  valid bit 0x80, DEVICE 0x10, APPEND 0x08.
+- GpioProbe base = kctx+0 (hal_state; packed nibbles, 2 pins per byte:
+  pin p in byte p/2, low nibble for even pins, high for odd). Fields:
+  MODE bits0..1, OUT latch bit2, IN level bit3.
+- Signal injection uses proc slots at kctx+8 (8 B each): pending kctx+11,
+  blocked kctx+12, state kctx+13, status kctx+14; kctx fg_pid at +51.
+- Open-state slots are 3 bytes each at kctx+24 (2 processes x 4 fds x 3 B);
+  valid bit 0x80, DEVICE 0x10, APPEND 0x08. TTY is derived from pin>=16
+  (pin17 ttyS1 -> ENODEV).
 
 Memory report (printed at end of a run)
 ---------------------------------------
@@ -236,10 +246,15 @@ Memory report (printed at end of a run)
   __riscv_save/restore helper frames; jal as call edges, j between functions
   as tail-call edges (subtract caller frame); manual applet/HAL edges for
   indirect calls; longest paths from main and trap_entry roots.
-- Latest run: QEMU flash 12100 B, CH32 flash 12280 B (data 0 both); linked
-  SRAM 640 B both; regions K 232/232, U 408/408; main stack 200/264 B,
-  trap stack 92/136 B on both; runtime QEMU probe shell 180/264 B, istack
-  84/136 B; 384/384 checks passed.
+- Latest run: QEMU flash 9164 B, CH32 flash 9208 B (data 0 both); linked
+  SRAM 472 B both; regions K 152/160 capacity, U 320/320; main stack
+  204/212 B, trap stack 56/76 B QEMU and 44/76 B CH32; runtime QEMU probe
+  shell 184/212 B, istack 52/76 B; 396/396 checks passed. QEMU scheduler scratch
+  tests temporarily park CLINT mtimecmp via GDB to avoid timer/GDB races,
+  and interrupt-safe scratch wrappers clear kctx.need_sched with a single
+  byte store immediately after clearing MIE so a timer IRQ that races the
+  GDB resume cannot cause a spurious context switch during injected-kctx
+  tests; timer IRQ coverage remains in main/runtime.
   Test run time is roughly 30-60 s on the development VM (CH32 temp build
   included).
 

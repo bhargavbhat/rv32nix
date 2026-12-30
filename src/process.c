@@ -23,7 +23,6 @@ void proc_init(int root_cwd)
     {
         kctx.procs[i].sp4 = (uint8_t)(proc_stack_size(i) >> 2);
         kctx.procs[i].cwd = (uint16_t)root_cwd;
-        kctx.procs[i].parent = 0xFF;
     }
     kctx.procs[0].state = PROC_RUNNING;
     kctx.current_pid = 0;
@@ -38,7 +37,7 @@ __attribute__((noinline)) struct proc *proc_current(void)
 
 uint8_t *proc_open_state(int pid, int slot)
 {
-    return &kctx.procs[pid].open[slot][0];
+    return &kctx.open_state[pid][slot][0];
 }
 
 int proc_stack_ok(const void *p, int len)
@@ -68,8 +67,14 @@ int proc_spawn(void (*entry)(void))
         p->state = PROC_READY;
         p->status = 0;
         p->parent = (uint8_t)kctx.current_pid;
-        for (j = 0; j < PROC_MAX_FDS; j++)
-            rv32fs_open_clear(&p->open[j][0]);
+        {
+            uint8_t *open = proc_open_state(i, 0);
+            for (j = 0; j < PROC_MAX_FDS; j++)
+            {
+                rv32fs_open_clear(open);
+                open += RV32FS_OPEN_BYTES;
+            }
+        }
         return i;
     }
     return -ENOSPC;
@@ -88,18 +93,13 @@ int proc_kill(int pid, int sig)
 static __attribute__((noinline)) void proc_set_state(struct proc *p, uint8_t state,
         uint8_t status)
 {
-    int parent;
     p->state = state;
     p->status = status;
     if (state == PROC_ZOMBIE && kctx.fg_pid == kctx.current_pid)
         kctx.fg_pid = 0;
-    parent = p->parent;
-    if (parent != 0xFF &&
-            (unsigned int)(kctx.procs[parent].state - PROC_READY) < 3u)
-        kctx.procs[parent].pending |= (uint8_t)(1u << SIGCHLD);
 }
 
-void proc_exit(int status)
+__attribute__((section(".text.isa_proc_trampoline"))) void proc_exit(int status)
 {
     proc_set_state(&kctx.procs[kctx.current_pid], PROC_ZOMBIE, (uint8_t)status);
     for (;;)
@@ -126,9 +126,14 @@ int proc_wait(int pid)
     }
 }
 
-__attribute__((noinline)) void sched0(void)
+static __attribute__((noinline)) void proc_resume(struct proc *p)
 {
-    sched(0);
+    if (p->state == PROC_STOPPED &&
+            (p->pending & (uint8_t)(1u << SIGCONT)) != 0)
+    {
+        p->pending &= (uint8_t)~((1u << SIGCONT) | (1u << SIGTSTP));
+        p->state = PROC_READY;
+    }
 }
 
 void sched(int force)
@@ -136,8 +141,8 @@ void sched(int force)
     uint8_t prev = (uint8_t)kctx.current_pid;
     struct proc *cur = &kctx.procs[prev];
     struct proc *other = &kctx.procs[(uint8_t)(prev ^ 1u)];
-    uint8_t eff = (uint8_t)((cur->pending & (uint8_t)~(cur->blocked | 0x48u)) |
-                            (cur->pending & 0x48u));
+    uint8_t eff = (uint8_t)(cur->pending &
+                            (uint8_t)(~cur->blocked | 0x48u));
     if (eff != 0)
     {
         cur->pending = (uint8_t)(cur->pending & (uint8_t)~eff);
@@ -159,15 +164,7 @@ void sched(int force)
     {
         int i;
         for (i = 0; i < MAX_PROCS; i++)
-        {
-            struct proc *p = &kctx.procs[i];
-            if (p->state == PROC_STOPPED &&
-                    (p->pending & (uint8_t)(1u << SIGCONT)) != 0)
-            {
-                p->pending &= (uint8_t)~((1u << SIGCONT) | (1u << SIGTSTP));
-                p->state = PROC_READY;
-            }
-        }
+            proc_resume(&kctx.procs[i]);
         if (force == 0 && kctx.need_sched == 0)
             return;
         if (other->state == PROC_READY)

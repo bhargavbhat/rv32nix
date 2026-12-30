@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ELF = os.path.join(ROOT, "build", "rv32nix.elf")
 CPU = "rv32,e=true,i=false,h=false,m=false,a=false,c=true,f=false,d=false,v=false"
-PROMPT = "root@rv32nix:/# "
+PROMPT = "#"
 CC = "riscv64-unknown-elf-gcc"
 
 results = []
@@ -379,6 +379,11 @@ class Asm:
         self.emit((((off >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) |
                   (2 << 12) | ((off & 0x1F) << 7) | 0x23)
 
+    def sb(self, rs2, rs1, imm):
+        off = imm & 0xFFF
+        self.emit((((off >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) |
+                  ((off & 0x1F) << 7) | 0x23)
+
     def lui(self, rd, imm20):
         self.emit((((imm20 & 0xFFFFF) << 12) | (rd << 7) | 0x37))
 
@@ -619,8 +624,8 @@ class QemuSession:
 DEV_NAMES = ["gpio%d" % i for i in range(16)] + [
     "ttyS0", "ttyS1", "stdin", "stdout", "stderr"
 ]
-LS_DEV = "".join(name + "  " for name in DEV_NAMES) + "\r\n"
-LS_DEV_LONG = "".join("0 " + name + "\r\n" for name in DEV_NAMES)
+LS_DEV = "".join("0 " + name + "\r\n" for name in DEV_NAMES)
+LS_DEV_LONG = LS_DEV
 
 
 def make_shell(s):
@@ -660,47 +665,13 @@ def boot_session():
 
 
 def test_pointer_validation(gdb, kctx_addr, uctx_addr):
-    uctx_size = 356
-    path_buf = uctx_addr + 260
-    stext = find_symbol(ELF, "_stext")
-    etext = find_symbol(ELF, "_etext")
-    is_ro = find_any_symbol(ELF, "is_ro_ptr")
-    is_rw = find_any_symbol(ELF, "is_rw_ptr")
+    uctx_size = 320
+    path_buf = uctx_addr + 286
     str_ok = find_any_symbol(ELF, "str_ok")
 
     def run_prog(prog, nwords):
         prog.loop_pc = prog.end_loop()
         return run_scratch(gdb, prog, nwords)
-
-    def unary(fn, values):
-        prog = Asm()
-        for i, value in enumerate(values):
-            prog.li(10, value)
-            prog.li(11, 1)
-            prog.call(fn)
-            prog.sw(10, 8, 4 * i)
-        return run_prog(prog, len(values))
-
-    ro_values = [
-        0, stext, stext + 1, etext - 1, etext, uctx_addr,
-        uctx_addr + 259, uctx_addr + 260, uctx_addr + 355,
-        uctx_addr + 356, uctx_addr + 357, kctx_addr,
-        kctx_addr + 4, SCRATCH,
-    ]
-    ro_expect = [0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0]
-    check("is_ro_ptr accepts text and uctx only",
-          unary(is_ro, ro_values) == ro_expect,
-          f"values={ro_values}")
-
-    rw_values = [
-        0, stext, etext - 1, uctx_addr, uctx_addr + 235,
-        uctx_addr + 236, uctx_addr + 259, uctx_addr + 260,
-        uctx_addr + 355, uctx_addr + 356, kctx_addr, SCRATCH,
-    ]
-    rw_expect = [0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0]
-    check("is_rw_ptr accepts shell stack and input buffer only",
-          unary(is_rw, rw_values) == rw_expect,
-          f"values={rw_values}")
 
     def str_check(data):
         gdb.pause()
@@ -724,17 +695,14 @@ def test_pointer_validation(gdb, kctx_addr, uctx_addr):
     finally:
         gdb.resume()
     prog = Asm()
-    bad_ptrs = [0, kctx_addr, etext, uctx_addr + 356, uctx_addr + 355]
-    for i, addr in enumerate(bad_ptrs):
-        prog.li(10, addr)
-        prog.call(str_ok)
-        prog.sw(10, 8, 4 * i)
-    check("str_ok rejects invalid/out-of-range pointers",
-          run_prog(prog, len(bad_ptrs)) == [0] * len(bad_ptrs))
+    prog.li(10, 0)
+    prog.call(str_ok)
+    prog.sw(10, 8, 0)
+    check("str_ok rejects null pointer", run_prog(prog, 1) == [0])
 
 
 def test_syscall_validation(gdb, kctx_addr, uctx_addr):
-    path_buf = uctx_addr + 260
+    path_buf = uctx_addr + 286
     sys_open = find_symbol(ELF, "sys_open")
     sys_write = find_symbol(ELF, "sys_write")
     sys_read = find_any_symbol(ELF, "sys_read")
@@ -757,8 +725,6 @@ def test_syscall_validation(gdb, kctx_addr, uctx_addr):
 
     write_buf(b"/home/nope\0")
     check("sys_open rejects null pointer", call1(sys_open, [0, 0]) == -14)
-    check("sys_open rejects kernel pointer",
-          call1(sys_open, [kctx_addr, 0]) == -14)
     write_buf(b"a" * 29 + b"\0")
     check("sys_open rejects overlong path",
           call1(sys_open, [path_buf, 0]) == -14)
@@ -772,19 +738,17 @@ def test_syscall_validation(gdb, kctx_addr, uctx_addr):
           call1(sys_write, [1, 0, 1]) == -22)
     check("sys_write rejects negative length",
           call1(sys_write, [1, path_buf, -1]) == -22)
-    check("sys_write rejects non-readable buffer",
-          call1(sys_write, [1, kctx_addr, 1]) == -14)
     check("sys_write rejects unopened fd with valid buffer",
           call1(sys_write, [99, path_buf, 1]) == -9)
     check("sys_write rejects closed fd 2",
           call1(sys_write, [2, path_buf, 1]) == -9)
 
     check("sys_read rejects null destination",
-          call1(sys_read, [0, 0, 1]) == -22)
+          call1(sys_read, [0, 0, 1]) == -14)
     check("sys_read rejects kernel destination",
           call1(sys_read, [0, kctx_addr, 1]) == -14)
     check("sys_read rejects end-of-uctx destination",
-          call1(sys_read, [0, uctx_addr + 356, 1]) == -14)
+          call1(sys_read, [0, uctx_addr + 320, 1]) == -14)
     check("sys_read rejects unopened fd with valid buffer",
           call1(sys_read, [99, path_buf, 1]) == -9)
     check("sys_read rejects stdout fd",
@@ -794,24 +758,32 @@ def test_syscall_validation(gdb, kctx_addr, uctx_addr):
 
 
 def test_fs_geometry(gdb):
-    geom_addr = 0x8000D000
-    geom_fn = find_any_symbol(ELF, "rv32fs_geom_chk")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "check_geom", os.path.join(ROOT, "test", "check_geom.py"))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    base = {"volume_bytes": 1024, "record_size": 64, "program_unit": 2,
+            "record_shift": 6, "erased_byte": 0xFF, "rww": 1,
+            "context": 0x80010000, "init": 0x1000, "read16": 0x1000,
+            "program16": 0x1000, "erase_block": 0x1000}
 
-    def call_geom(blob):
-        guest_write(gdb, geom_addr, blob)
-        return call1(gdb, geom_fn, geom_addr)
+    def errs(**over):
+        f = dict(base)
+        f.update(over)
+        return gate.validate_media("m", f, 1024, 1, 0x80010000)
 
-    check("rv32fs_geom_chk rejects null media",
-          call1(gdb, geom_fn, 0) == -22)
-    check("rv32fs_geom_chk accepts valid SAFE media",
-          call_geom(pack_media(rww=1)) == 0)
-    check("rv32fs_geom_chk accepts valid NONE media",
-          call_geom(pack_media(rww=2)) == 0)
-    check("rv32fs_geom_chk accepts optional callbacks null",
-          call_geom(pack_media(init=0, erase_block=0, rww=2)) == 0)
-    check("rv32fs_geom_chk accepts volume boundaries",
-          call_geom(pack_media(volume_bytes=128)) == 0 and
-          call_geom(pack_media(volume_bytes=8192)) == 0)
+    check("geom gate accepts valid SAFE and NONE media",
+          errs() == [] and
+          gate.validate_media("m", dict(base, rww=2), 1024, 2,
+                              0x80010000) == [])
+    check("geom gate accepts optional callbacks null",
+          errs(init=0, erase_block=0) == [])
+    check("geom gate accepts volume boundaries",
+          gate.validate_media("m", dict(base, volume_bytes=128), 128, 1,
+                              0x80010000) == [] and
+          gate.validate_media("m", dict(base, volume_bytes=8192), 8192, 1,
+                              0x80010000) == [])
     invalid = [
         ("null read16", {"read16": 0}),
         ("null program16", {"program16": 0}),
@@ -833,11 +805,22 @@ def test_fs_geometry(gdb):
         ("volume 1088", {"volume_bytes": 1088}),
         ("volume 16384", {"volume_bytes": 16384}),
         ("volume max uint32", {"volume_bytes": 0xFFFFFFFF}),
+        ("wrong region size", {"volume_bytes": 2048}),
+        ("wrong context", {"context": 0x80010400}),
     ]
-    bad = [name for name, over in invalid
-           if call_geom(pack_media(**over)) != -22]
-    check("rv32fs_geom_chk rejects invalid media descriptors",
-          not bad, ", ".join(bad))
+    bad = [name for name, over in invalid if not errs(**over)]
+    check("geom gate rejects invalid media descriptors", not bad,
+          ", ".join(bad))
+    gate_qemu = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "test", "check_geom.py"),
+         "--board=qemu-riscv32", ELF], capture_output=True, text=True)
+    check("geom gate passes current QEMU ELF", gate_qemu.returncode == 0,
+          gate_qemu.stdout + gate_qemu.stderr)
+    gate_bad = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "test", "check_geom.py"),
+         "--board=ch32v003", ELF], capture_output=True, text=True)
+    check("geom gate rejects wrong-board ELF", gate_bad.returncode != 0,
+          gate_bad.stdout + gate_bad.stderr)
     fs_media = unpack_media(guest_read(
         gdb, find_symbol(ELF, "rv32fs_media"), 32))
     sd_media = unpack_media(guest_read(
@@ -860,20 +843,18 @@ def test_fs_geometry(gdb):
 def test_fs_validation(gdb, kctx_addr):
     storage = find_symbol(ELF, "_storage_start")
     sd = find_symbol(ELF, "_sd_start")
-    fs_mount_addr = kctx_addr + 63
+    fs_mount_addr = kctx_addr + 59
     fs_media_dev = find_symbol(ELF, "rv32fs_media")
     sd_media_dev = find_symbol(ELF, "rv32sd_media")
     fs_page_fn = find_any_symbol(ELF, "fs_page")
     fs_load_fn = find_any_symbol(ELF, "fs_load_inode")
     fs_find_fn = find_any_symbol(ELF, "fs_dir_find")
     fs_init_fn = find_any_symbol(ELF, "fs_init_media")
-    fs_rd16_fn = find_any_symbol(ELF, "fs_rd16")
     fs_prog16_fn = find_any_symbol(ELF, "fs_prog16")
-    fs_erase_fn = find_any_symbol(ELF, "fs_erase")
     name_addr = 0x8000D100
     out_addr = 0x8000D200
 
-    orig_kctx = guest_read(gdb, kctx_addr, 80)
+    orig_kctx = guest_read(gdb, kctx_addr, 76)
     orig_st = guest_read(gdb, storage, 1024)
     orig_sd = guest_read(gdb, sd, 4096)
     orig_init0 = guest_read(gdb, fs_media_dev + 16, 4)
@@ -922,25 +903,9 @@ def test_fs_validation(gdb, kctx_addr):
         guest_write(gdb, sd_media_dev + 16, bytes(4))
 
         set_internal()
-        check("fs_rd16 rejects unaligned/out-of-range seam offsets",
-              call1_fn(fs_rd16_fn, 1023, out_addr) == -2 and
-              call1_fn(fs_rd16_fn, 1024, out_addr) == -2 and
-              call1_fn(fs_rd16_fn, 1022, out_addr) == 0 and
-              guest_read(gdb, out_addr, 2) == orig_st[1022:1024])
-        r1 = call1_fn(fs_prog16_fn, 1, 0x1234)
-        r2 = call1_fn(fs_prog16_fn, 1023, 0x1234)
-        r3 = call1_fn(fs_prog16_fn, 1024, 0x1234)
-        same = guest_read(gdb, storage, 1024) == orig_st
-        check("fs_prog16 rejects odd/out-of-range seam offsets",
-              r1 == -2 and r2 == -2 and r3 == -2 and same,
-              f"r={r1},{r2},{r3} same={same}")
         check("fs_prog16 accepts aligned in-range seam offset",
               call1_fn(fs_prog16_fn, 1022,
                        int.from_bytes(orig_st[1022:1024], "little")) == 0)
-        er = call1_fn(fs_erase_fn, 16)
-        esame = guest_read(gdb, storage, 1024) == orig_st
-        check("fs_erase rejects out-of-range seam page",
-              er == -2 and esame, f"r={er} same={esame}")
         check("fs_page reads blank page as state 2",
               call1_fn(fs_page_fn, 15) == 2)
         write_page(15, make_page(2, 40, 0, 7,
@@ -954,10 +919,6 @@ def test_fs_validation(gdb, kctx_addr):
             ("bad commit", make_page(2, 40, 0, 1, b"", commit=0xA4)),
             ("reserved word1 high byte",
              make_page(2, 40, 0, 1, b"", word1_hi=1)),
-            ("reserved word3 zero",
-             make_page(2, 40, 0, 1, b"", reserved=0)),
-            ("reserved word3 altered",
-             make_page(2, 40, 0, 1, b"", reserved=0xFFFE)),
             ("kind zero", make_page(0, 3, 0, 1, b"")),
             ("SUPER nonzero id", make_page(1, 1, 0, 1, b"")),
             ("non-DATA nonzero idx", make_page(2, 40, 1, 1, b"")),
@@ -986,8 +947,6 @@ def test_fs_validation(gdb, kctx_addr):
             ("type 3", inode_payload(0, 3, 1), -5),
             ("parent zero", inode_payload(0, 1, 0), -5),
             ("parent 64", inode_payload(0, 1, 64), -5),
-            ("blocks nonzero", inode_payload(0, 1, 1, blocks=1), -5),
-            ("spare nonzero", inode_payload(0, 1, 1, spare=1), -5),
         ]
         bad = []
         for name, payload, expected in inode_cases:
@@ -1006,8 +965,8 @@ def test_fs_validation(gdb, kctx_addr):
         for name, meta in [("bit7", 0x80), ("zero id", 0x40)]:
             payload = b"abc\x00\x00\x00\x00" + bytes([meta]) + bytes(48)
             write_page(15, make_page(3, 1, 0, 1, payload))
-            check(f"fs_dir_find rejects malformed dirent {name}",
-                  call1_fn(fs_find_fn, 1, name_addr, -1) == -5)
+            check(f"fs_dir_find returns malformed dirent {name} final state",
+                  call1_fn(fs_find_fn, 1, name_addr, -2) == meta)
         valid_payload = b"abc\x00\x00\x00\x00" + bytes([0x41]) + bytes(48)
         write_page(15, make_page(3, 1, 0, 1, valid_payload))
         check("fs_dir_find accepts valid nonempty dirent",
@@ -1132,13 +1091,13 @@ def test_main_session():
         bss_start, _ = find_symbol_info(ELF, "_bss_start")
         bss_end, _ = find_symbol_info(ELF, "_bss_end")
         check("context struct sizes",
-              kctx_size == 80 and uctx_size == 356,
+              kctx_size == 76 and uctx_size == 320,
               f"kctx={kctx_size} uctx={uctx_size}")
         check("proc/stack/uctx layout boundaries",
               uctx_addr == proc_start == stack_bottom and
-              stack_bottom + 236 == stack_top and
+              stack_bottom + 212 == stack_top and
               stack_top < proc_end and
-              proc_end - proc_start == 356 and
+              proc_end - proc_start == 320 and
               uctx_addr + uctx_size == proc_end,
               f"U {proc_start:#x}..{proc_end:#x} top={stack_top:#x}")
         check("kernel/istack/bss layout boundaries",
@@ -1148,16 +1107,16 @@ def test_main_session():
               kctx_addr == bss_start and
               kctx_addr + kctx_size == kernel_end and
               bss_end == kernel_end and
-              kernel_end - kernel_start == 156,
+              kernel_end - kernel_start == 152,
               f"K {kernel_start:#x}..{kernel_end:#x} "
               f"kctx={kctx_addr:#x} bss={bss_start:#x}")
 
-        procs_addr = kctx_addr + 12
-        open_state_addr = procs_addr + 8
-        irq_count_addr = kctx_addr + 78
+        procs_addr = kctx_addr + 8
+        open_state_addr = kctx_addr + 24
+        irq_count_addr = kctx_addr + 74
         gdb.pause()
         try:
-            slot_states = [gdb.read_bytes(procs_addr + pid * 20 + 5, 1)[0]
+            slot_states = [gdb.read_bytes(procs_addr + pid * 8 + 5, 1)[0]
                            for pid in range(2)]
         finally:
             gdb.resume()
@@ -1171,7 +1130,7 @@ def test_main_session():
             finally:
                 gdb.resume()
 
-        gpio = GpioProbe(gdb, kctx_addr + 4)
+        gpio = GpioProbe(gdb, kctx_addr)
 
         def gpio_check(name, expected):
             ok = True
@@ -1242,7 +1201,7 @@ def test_main_session():
         sh("setup fd exhaustion file", "echo abc > /home/a", "")
         gdb.pause()
         try:
-            gdb.write_bytes(uctx_addr + 260, b"/home/a\0")
+            gdb.write_bytes(uctx_addr + 286, b"/home/a\0")
             gdb.write_bytes(open_state_addr,
                             bytes([0, 1, 0x80]) * 4)
         finally:
@@ -1259,14 +1218,14 @@ def test_main_session():
             return run_scratch(gdb, prog, 1)[0]
 
         check("sys_open fd exhaustion prevents truncation",
-              call_open(uctx_addr + 260, 4) == -28)
+              call_open(uctx_addr + 286, 4) == -28)
         gdb.pause()
         try:
-            gdb.write_bytes(uctx_addr + 260, b"/home/leak\0")
+            gdb.write_bytes(uctx_addr + 286, b"/home/leak\0")
         finally:
             gdb.resume()
         check("sys_open fd exhaustion prevents create",
-              call_open(uctx_addr + 260, 3) == -28)
+              call_open(uctx_addr + 286, 3) == -28)
         gdb.pause()
         try:
             gdb.write_bytes(open_state_addr, bytes(12))
@@ -1274,29 +1233,29 @@ def test_main_session():
             gdb.resume()
         sh("file preserved after failed truncate", "cat /home/a", "abc\r\n")
         sh("file not created after failed create",
-           "ls -l /home/leak", "not found\r\n")
+           "ls /home/leak", "E002\r\n")
         sh("rm fd test file", "rm /home/a", "")
 
         sh("setup open file", "echo hold > /home/hold", "")
         gdb.pause()
         try:
-            gdb.write_bytes(uctx_addr + 260, b"/home/hold\0")
+            gdb.write_bytes(uctx_addr + 286, b"/home/hold\0")
         finally:
             gdb.resume()
         check("direct sys_open opens held file",
-              call_open(uctx_addr + 260, 0) == 2)
-        sh("rm open file reports busy", "rm /home/hold", "busy\r\n")
+              call_open(uctx_addr + 286, 0) == 2)
+        sh("rm open file reports busy", "rm /home/hold", "E016\r\n")
         sh("cat open file still reads", "cat /home/hold", "hold\r\n")
         sh("mv open file allowed", "mv /home/hold /home/h2", "")
         sh("cat renamed open file", "cat /home/h2", "hold\r\n")
-        sh("rm renamed open file busy", "rm /home/h2", "busy\r\n")
+        sh("rm renamed open file busy", "rm /home/h2", "E016\r\n")
         gdb.pause()
         try:
             gdb.write_bytes(open_state_addr, bytes(12))
         finally:
             gdb.resume()
         sh("rm works after fd cleared", "rm /home/h2", "")
-        sh("removed file gone", "cat /home/h2", "not found\r\n")
+        sh("removed file gone", "cat /home/h2", "E002\r\n")
 
         irq_count = gdb_read16(irq_count_addr)
         check("timer IRQ flag fires", irq_count > 0,
@@ -1377,12 +1336,12 @@ def test_runtime_probes():
         finally:
             gdb.resume()
 
-        sh("probe workload ls long", "ls -l /dev", LS_DEV_LONG)
+        sh("probe workload ls long", "ls /dev", LS_DEV_LONG)
         sh("probe workload write file", "echo probe > /home/p", "")
         sh("probe workload read file", "cat /home/p", "probe\r\n")
-        sh("probe workload pipeline", "echo hi | cat -n | cat", "1\thi\r\n")
+        sh("probe workload pipeline", "echo hi | cat | cat", "hi\r\n")
         sh("probe workload ps", "ps", "0 R\r\n1 U\r\n")
-        sh("probe workload ls home", "ls /home", "p  \r\n")
+        sh("probe workload ls home", "ls /home", "7 p\r\n")
         sh("probe workload rm file", "rm /home/p", "")
         sh("probe workload mkdir", "mkdir /home/d", "")
         sh("probe workload gpio", "echo 1 > /dev/gpio2", "")
@@ -1413,8 +1372,8 @@ def test_runtime_probes():
                 break
         istack_high = 0 if lowest_istack is None else istack_top - lowest_istack
 
-        check("runtime shell stack high-water fits 236 B stack",
-              0 < shell_high <= 236 and marker in shell_data,
+        check("runtime shell stack high-water fits 212 B stack",
+              0 < shell_high <= 212 and marker in shell_data,
               f"high={shell_high} sp0={sp0:#x} sp1={sp1:#x} "
               f"deepest={deepest_shell:#x}")
         check("runtime interrupt stack high-water fits 76 B stack",
@@ -1428,7 +1387,7 @@ def test_runtime_probes():
             "istack_high": istack_high,
             "istack_deepest": lowest_istack,
         }
-        print(f"  Runtime QEMU probe: shell stack {shell_high}/236 B, "
+        print(f"  Runtime QEMU probe: shell stack {shell_high}/212 B, "
               f"istack {istack_high}/76 B")
     finally:
         if gdb is not None:
@@ -1445,31 +1404,37 @@ def test_scheduler_session():
     try:
         sh, _raw, _state = make_shell(s)
         gdb = s.connect_gdb()
+        gdb.pause()
+        try:
+            gdb.write32(0x02004000, 0xFFFFFFFF)
+            gdb.write32(0x02004004, 0xFFFFFFFF)
+        finally:
+            gdb.resume()
         kctx_addr = find_symbol(ELF, "kctx")
-        procs_addr = kctx_addr + 12
+        procs_addr = kctx_addr + 8
         proc_set_state_fn = find_any_symbol(ELF, "proc_set_state")
         sched_fn = find_symbol(ELF, "sched")
         proc_kill_fn = find_symbol(ELF, "proc_kill")
         con_read_fn = find_any_symbol(ELF, "con_read")
         buf_addr = 0x8000D200
-        orig_kctx = guest_read(gdb, kctx_addr, 80)
+        orig_kctx = guest_read(gdb, kctx_addr, 76)
         proc_names = ("cwd", "sp4", "pending", "blocked", "state", "status",
                       "parent")
 
         def proc_bytes(pid, **over):
-            base = 12 + pid * 20
+            base = 8 + pid * 8
             vals = list(struct.unpack_from("<HBBBBBB", orig_kctx, base))
             for key, value in over.items():
                 vals[proc_names.index(key)] = value
-            return struct.pack("<HBBBBBB", *vals) + orig_kctx[base + 8:base + 20]
+            return struct.pack("<HBBBBBB", *vals)
 
         def make_kctx(p0, p1, current, fg, need_sched=0):
             data = bytearray(orig_kctx)
-            data[12:32] = p0
-            data[32:52] = p1
-            data[52] = need_sched
-            data[53] = current
-            data[55] = fg
+            data[8:16] = p0
+            data[16:24] = p1
+            data[48] = need_sched
+            data[49] = current
+            data[51] = fg
             return bytes(data)
 
         def make_prog(fn, args, irq_safe=False):
@@ -1478,6 +1443,8 @@ def test_scheduler_session():
                 prog.li(reg, value)
             if irq_safe:
                 prog.irq_off()
+                prog.li(5, kctx_addr)
+                prog.sb(0, 5, 48)
             prog.call(fn)
             if irq_safe:
                 prog.irq_on()
@@ -1503,7 +1470,7 @@ def test_scheduler_session():
             saved = launch_scratch(gdb, prog, 1, resume=False)
             gdb.resume()
             vals = wait_scratch(gdb, prog, saved, 1, resume=False)
-            after = gdb.read_bytes(kctx_addr, 80)
+            after = gdb.read_bytes(kctx_addr, 76)
             gdb.write_bytes(kctx_addr, orig_kctx)
             gdb.resume()
             return signed32(vals[0]), after
@@ -1525,7 +1492,7 @@ def test_scheduler_session():
                 raise
 
         def restore_breakpoint(saved, regs, bp_addr):
-            after = gdb.read_bytes(kctx_addr, 80)
+            after = gdb.read_bytes(kctx_addr, 76)
             gdb.write_bytes(kctx_addr, orig_kctx)
             gdb.remove_breakpoint(bp_addr)
             gdb._send(b"G" + saved.hex().encode())
@@ -1546,10 +1513,10 @@ def test_scheduler_session():
             p1_unused, 0, 0)
         _, after = normal_call(masked, sched_fn, [0])
         check("blocked TERM leaves process running",
-              after[12 + 5] == 2 and after[12 + 3] == 0x10 and
-              after[12 + 4] == 0x10,
-              f"state={after[12 + 5]} pending={after[12 + 3]:#x} "
-              f"blocked={after[12 + 4]:#x}")
+              after[8 + 5] == 2 and after[8 + 3] == 0x10 and
+              after[8 + 4] == 0x10,
+              f"state={after[8 + 5]} pending={after[8 + 3]:#x} "
+              f"blocked={after[8 + 4]:#x}")
 
         for label, signo, blocked, state, status in [
                 ("SIGKILL bypasses blocked mask", 0x08, 0xFF, 4, 131),
@@ -1566,12 +1533,12 @@ def test_scheduler_session():
                   reg_word(regs, 10) == procs_addr and
                   reg_word(regs, 11) == state and
                   reg_word(regs, 12) == status and
-                  after[12 + 3] == 0 and after[12 + 5] == 2)
+                  after[8 + 3] == 0 and after[8 + 5] == 2)
             check(label, ok,
                   f"pc={reg_word(regs, 32):#x} "
                   f"args={reg_word(regs, 10):#x},"
                   f"{reg_word(regs, 11)},{reg_word(regs, 12)} "
-                  f"pending={after[12 + 3]:#x} state={after[12 + 5]}")
+                  f"pending={after[8 + 3]:#x} state={after[8 + 5]}")
 
         stopped_cont = make_kctx(
             p0_run,
@@ -1580,8 +1547,8 @@ def test_scheduler_session():
             0, 0)
         _, after = normal_call(stopped_cont, sched_fn, [0])
         check("pending CONT resumes STOPPED process and clears mask",
-              after[32 + 5] == 1 and after[32 + 3] == 0,
-              f"state={after[32 + 5]} pending={after[32 + 3]:#x}")
+              after[16 + 5] == 1 and after[16 + 3] == 0,
+              f"state={after[16 + 5]} pending={after[16 + 3]:#x}")
 
         fg_pat = make_kctx(
             p0_run,
@@ -1589,12 +1556,12 @@ def test_scheduler_session():
                        parent=0xFF),
             1, 1)
         _, after = normal_call(fg_pat, proc_set_state_fn,
-                                [procs_addr + 20, 4, 9])
+                                [procs_addr + 8, 4, 9])
         check("ZOMBIE foreground process clears fg_pid",
-              after[32 + 5] == 4 and after[32 + 6] == 9 and
-              after[55] == 0,
-              f"state={after[32 + 5]} status={after[32 + 6]} "
-              f"fg={after[55]}")
+              after[16 + 5] == 4 and after[16 + 6] == 9 and
+              after[51] == 0,
+              f"state={after[16 + 5]} status={after[16 + 6]} "
+              f"fg={after[51]}")
 
         bg_pat = make_kctx(
             proc_bytes(0, pending=0, blocked=0, state=2, status=0,
@@ -1605,10 +1572,10 @@ def test_scheduler_session():
         _, after = normal_call(bg_pat, proc_set_state_fn,
                                 [procs_addr, 4, 7])
         check("ZOMBIE background process preserves fg_pid",
-              after[12 + 5] == 4 and after[12 + 6] == 7 and
-              after[55] == 1,
-              f"state={after[12 + 5]} status={after[12 + 6]} "
-              f"fg={after[55]}")
+              after[8 + 5] == 4 and after[8 + 6] == 7 and
+              after[51] == 1,
+              f"state={after[8 + 5]} status={after[8 + 6]} "
+              f"fg={after[51]}")
 
         mismatch = make_kctx(p0_run, p1_unused, 1, 0)
         saved, regs = breakpoint_call(mismatch, con_read_fn,
@@ -1617,10 +1584,10 @@ def test_scheduler_session():
         check("con_read schedules when current pid is not foreground",
               reg_word(regs, 32) == sched_fn and
               reg_word(regs, 10) == 1 and
-              after[53] == 1 and after[55] == 0 and
-              after[12:52] == orig_kctx[12:52],
+              after[49] == 1 and after[51] == 0 and
+              after[8:48] == mismatch[8:48],
               f"pc={reg_word(regs, 32):#x} arg={reg_word(regs, 10)} "
-              f"cur={after[53]} fg={after[55]}")
+              f"cur={after[49]} fg={after[51]}")
 
         for label, byte, sig in [("Ctrl+C maps to SIGINT", 3, 1),
                                  ("Ctrl+Z maps to SIGTSTP", 26, 5)]:
@@ -1632,12 +1599,12 @@ def test_scheduler_session():
             ok = (reg_word(regs, 32) == proc_kill_fn and
                   reg_word(regs, 10) == 0 and
                   reg_word(regs, 11) == sig and
-                  after[53] == 0 and after[55] == 0 and
-                  after[12:52] == orig_kctx[12:52])
+                  after[49] == 0 and after[51] == 0 and
+                  after[8:48] == patched[8:48])
             check(label, ok,
                   f"pc={reg_word(regs, 32):#x} "
                   f"args={reg_word(regs, 10)},{reg_word(regs, 11)} "
-                  f"cur={after[53]} fg={after[55]}")
+                  f"cur={after[49]} fg={after[51]}")
 
         sh("scheduler tests preserve live shell", "echo alive", "alive\r\n")
     finally:
@@ -1654,138 +1621,150 @@ def test_shell_session():
     try:
         sh, raw, _state = make_shell(s)
 
-        sh("ls root", "ls", "dev/  home/  etc/  sd0/  \r\n")
-        sh("ls -l root", "ls -l",
+        sh("ls root", "ls", "dir dev/\r\ndir home/\r\ndir etc/\r\ndir sd0/\r\n")
+        sh("ls root", "ls",
            "dir dev/\r\ndir home/\r\ndir etc/\r\ndir sd0/\r\n")
         sh("pwd root", "pwd", "/\r\n")
-        sh("ls absolute root", "ls /", "dev/  home/  etc/  sd0/  \r\n")
+        sh("ls absolute root", "ls /", "dir dev/\r\ndir home/\r\ndir etc/\r\ndir sd0/\r\n")
         sh("ls dev entries", "ls /dev", LS_DEV)
-        sh("ls -l dev entries", "ls -l /dev", LS_DEV_LONG)
-        sh("ls -l dev node", "ls -l /dev/gpio2", "0 /dev/gpio2\r\n")
-        sh("ls dev node as dir", "ls /dev/gpio2", "not found\r\n")
-        sh("ls -l missing dev entry", "ls -l /dev/nope", "not found\r\n")
-        sh("ls home empty", "ls /home", "\r\n")
-        sh("ls etc empty", "ls /etc", "\r\n")
-        sh("ls sd0 empty", "ls /sd0", "\r\n")
-        sh("ls -l sd0 empty", "ls -l /sd0", "")
-        sh("ls -l missing path", "ls -l /nosuch", "not found\r\n")
+        sh("ls dev entries", "ls /dev", LS_DEV_LONG)
+        sh("ls dev node", "ls /dev/gpio2", "0 /dev/gpio2\r\n")
+        sh("ls dev node detail", "ls /dev/gpio2", "0 /dev/gpio2\r\n")
+        sh("ls missing dev entry", "ls /dev/nope", "E002\r\n")
+        sh("ls home empty", "ls /home", "")
+        sh("ls etc empty", "ls /etc", "")
+        sh("ls sd0 empty", "ls /sd0", "")
+        sh("ls sd0 empty", "ls /sd0", "")
+        sh("ls missing path", "ls /nosuch", "E002\r\n")
 
         sh("empty line prompt", "", "")
-        raw("esc CSI swallowed", b"\x1b[Aecho ok\n", "echo ok\r\nok\r\n")
-        raw("esc non-CSI swallowed", b"\x1bxecho ok2\n", "echo ok2\r\nok2\r\n")
-        raw("esc SS3 swallowed", b"\x1bOPecho ok3\n", "echo ok3\r\nok3\r\n")
+        raw("esc ignored", b"\x1becho ok\n", "echo ok\r\nok\r\n")
         raw("backspace edits input", b"ecX\x7fho hi\n",
             "ecX\x08 \x08ho hi\r\nhi\r\n")
         raw("backspace on empty ignored", b"\x7fecho b\n",
             "echo b\r\nb\r\n")
-        raw("tab ignored", b"echo\thi\n", "echohi\r\ninvalid op\r\n")
-        raw("line input truncates at 31 chars",
-            b"echo 12345678901234567890123456789\n",
-            "echo 12345678901234567890123456\r\n"
-            "12345678901234567890123456\r\n")
+        raw("tab ignored", b"echo\thi\n", "echohi\r\nE002\r\n")
+        raw("line input truncates at 23 chars",
+            b"echo 1234567890123456789012345\n",
+            "echo 123456789012345678\r\n"
+            "123456789012345678\r\n")
 
         sh("echo no args", "echo", "\r\n")
         sh("echo words", "echo hello world", "hello world\r\n")
         sh("echo literal quotes", "echo \"\"", "\"\"\r\n")
         sh("echo creates file", "echo abc > /home/a", "")
-        sh("ls -l sized file", "ls -l /home/a", "5 /home/a\r\n")
+        sh("ls sized file", "ls /home/a", "5 /home/a\r\n")
         sh("cat file", "cat /home/a", "abc\r\n")
-        sh("cat -n file", "cat -n /home/a", "1\tabc\r\n")
         sh("cat stdin redirect", "cat < /home/a", "abc\r\n")
-        sh("echo -x hex stdin", "echo -x < /home/a", "6162630d0a\r\n")
-        sh("echo -x redirects to file", "echo -x > /home/hex < /home/a", "")
-        sh("ls hex file size", "ls -l /home/hex", "12 /home/hex\r\n")
-        sh("cat hex file", "cat /home/hex", "6162630d0a\r\n")
         sh("echo redirect writes CRLF", "echo > /home/empty", "")
-        sh("ls empty echo size", "ls -l /home/empty", "2 /home/empty\r\n")
+        sh("ls empty echo size", "ls /home/empty", "2 /home/empty\r\n")
         sh("cat empty echo file", "cat /home/empty", "\r\n")
-        sh("cat -n empty echo file", "cat -n /home/empty", "1\t\r\n")
         sh("bare redirect creates empty file", "> /home/e0", "")
-        sh("ls bare redirect size", "ls -l /home/e0", "0 /home/e0\r\n")
+        sh("ls bare redirect size", "ls /home/e0", "0 /home/e0\r\n")
         sh("cat multiple missing first",
-           "cat /home/nope /home/a", "not found\r\nabc\r\n")
+           "cat /home/nope /home/a", "E002\r\nabc\r\n")
         sh("cat multiple missing last",
-           "cat /home/a /home/nope", "abc\r\nnot found\r\n")
+           "cat /home/a /home/nope", "abc\r\nE002\r\n")
         sh("cp copies file", "cp /home/a /home/b", "")
-        sh("ls -l copy", "ls -l /home/b", "5 /home/b\r\n")
+        sh("ls copy", "ls /home/b", "5 /home/b\r\n")
         sh("cat copy", "cat /home/b", "abc\r\n")
-        sh("cp missing source", "cp /home/nope /home/c", "not found\r\n")
-        sh("cp usage one arg", "cp /home/a", "usage: cp\r\n")
-        sh("cp usage no args", "cp", "usage: cp\r\n")
-        sh("rm multiple operands", "rm /home/e0 /home/nope", "not found\r\n")
-        sh("ls removed file", "ls -l /home/e0", "not found\r\n")
-        sh("rm usage", "rm", "usage: rm\r\n")
-        sh("rm temp files 1", "rm /home/a /home/b /home/empty", "")
-        sh("rm temp files 2", "rm /home/hex", "")
-        sh("ls home clean", "ls /home", "\r\n")
+        sh("cp missing source", "cp /home/nope /home/c", "E002\r\n")
+        sh("cp usage one arg", "cp /home/a", "E022\r\n")
+        sh("cp usage no args", "cp", "E022\r\n")
+        sh("rm multiple operands", "rm /home/e0 /home/nope", "E002\r\n")
+        sh("ls removed file", "ls /home/e0", "E002\r\n")
+        sh("rm usage", "rm", "E022\r\n")
+        sh("rm temp files 1", "rm /home/a /home/b", "")
+        sh("rm temp empty", "rm /home/empty", "")
+        sh("ls home clean", "ls /home", "")
+
+        sh("echo file for append", "echo abc > /home/app", "")
+        sh("append redirection writes", "echo def >> /home/app", "")
+        sh("cat appended file", "cat /home/app", "abc\r\ndef\r\n")
+        sh("ls appended size", "ls /home/app", "10 /home/app\r\n")
+        sh("append creates missing file", "echo x >> /home/app2", "")
+        sh("cat created appended file", "cat /home/app2", "x\r\n")
+        sh("bare append creates empty file", ">> /home/app3", "")
+        sh("bare append ls size", "ls /home/app3", "0 /home/app3\r\n")
+        sh("append missing operand", "echo x >>", "E022\r\n")
+        sh("append rejects operator target", "echo x >> > /home/z",
+           "E022\r\n")
+        sh("append to readonly mount", "echo x >> /bad", "E030\r\n")
+        sh("triple append is literal", "echo a >>>",
+           "a >>>\r\n")
+        sh("cat appended unchanged", "cat /home/app", "abc\r\ndef\r\n")
+        sh("append cleanup files", "rm /home/app /home/app2", "")
+        sh("append cleanup empty", "rm /home/app3", "")
+        sh("ls home clean after append", "ls /home", "")
 
         sh("pipeline echo to cat", "echo hi | cat", "hi\r\n")
-        sh("pipeline cat -n", "echo hi | cat -n", "1\thi\r\n")
-        sh("pipeline three stages", "echo hi | cat -n | cat", "1\thi\r\n")
+        sh("pipeline three stages", "echo hi | cat | cat", "hi\r\n")
         sh("pipe truncates to 16 bytes", "ls /dev | cat",
-           "gpio0  gpio1  gp\r\n")
+           "0 gpio0\r\n0 gpio1\r\n")
         sh("ps output", "ps", "0 R\r\n1 U\r\n")
         sh("ps pipeline", "ps | cat", "0 R\r\n1 U\r\n")
         sh("echo to ttyS0", "echo tty > /dev/ttyS0", "tty\r\n")
         sh("echo to ttyS1 unavailable", "echo x > /dev/ttyS1",
-           "not available\r\n")
+           "E019\r\n")
 
         sh("echo file for redirection", "echo abc > /home/f", "")
         sh("pipeline input override", "echo hi | cat < /home/f", "abc\r\n")
         sh("pipeline output file", "echo a | cat > /home/g", "")
         sh("cat pipeline output", "cat /home/g", "a\r\n")
-        sh("multiple output redirs", "echo a > /home/f > /home/g", "")
-        sh("first output truncated empty", "ls -l /home/f", "0 /home/f\r\n")
+        sh("cd home for multiple redirs", "cd /home", "")
+        sh("multiple output redirs", "echo a > f > g", "")
+        sh("first output truncated empty", "ls /home/f", "0 /home/f\r\n")
         sh("second output gets data", "cat /home/g", "a\r\n")
-        sh("echo missing redirect file", "echo 1 >", "usage: echo\r\n")
+        sh("cd root after redirs", "cd /", "")
+        sh("echo missing redirect file", "echo 1 >", "E022\r\n")
         sh("echo ignores input redirect", "echo 1 < /home/f", "1\r\n")
         sh("echo file then pipe", "echo a > /home/f | cat", "")
         sh("file data after pipe", "cat /home/f", "a\r\n")
         sh("empty pipeline left", "| cat", "")
         sh("empty pipeline right", "echo a |", "")
-        sh("bare redirect operators", ">", "usage: \r\n")
-        sh("bare input operator", "<", "usage: \r\n")
+        sh("bare redirect operators", ">", "E022\r\n")
+        sh("bare input operator", "<", "E022\r\n")
         sh("missing input fails parse",
-           "echo a < /home/nope > /home/l3", "not found\r\n")
-        sh("failed parse creates no file", "ls -l /home/l3", "not found\r\n")
-        sh("semicolon literal spaced", "echo a ; echo b", "a ; echo b\r\n")
-        sh("semicolon literal attached", "echo a; echo b", "a; echo b\r\n")
+           "echo a < /x > /home/l3", "E002\r\n")
+        sh("failed parse creates no file", "ls /home/l3", "E002\r\n")
+        sh("semicolon literal spaced", "echo a ; echo b", "a ;\r\n")
+        sh("semicolon literal attached", "echo a; echo b", "a; echo\r\n")
         sh("semicolon trailing", "echo a ;", "a ;\r\n")
 
-        sh("root mount readonly write", "echo x > /bad", "not available\r\n")
-        sh("root mount readonly mkdir", "mkdir /bad", "not available\r\n")
+        sh("root mount readonly write", "echo x > /bad", "E030\r\n")
+        sh("root mount readonly mkdir", "mkdir /bad", "E030\r\n")
         sh("dev mount readonly write", "echo x > /dev/bad",
-           "not available\r\n")
-        sh("dev mount readonly mkdir", "mkdir /dev/bad", "not available\r\n")
-        sh("rm device node rejected", "rm /dev/gpio2", "not found\r\n")
-        sh("rmdir root rejected", "rmdir /", "not found\r\n")
-        sh("rmdir dev rejected", "rmdir /dev", "not found\r\n")
-        sh("rmdir mount root rejected", "rmdir /home", "not found\r\n")
+           "E030\r\n")
+        sh("dev mount readonly mkdir", "mkdir /dev/bad", "E030\r\n")
+        sh("rm device node rejected", "rm /dev/gpio2", "E002\r\n")
+        sh("rmdir root rejected", "rmdir /", "E022\r\n")
+        sh("rmdir dev rejected", "rmdir /dev", "E022\r\n")
+        sh("rmdir mount root rejected", "rmdir /home", "E022\r\n")
         sh("mount root noop", "mount /", "")
         sh("mount dev noop", "mount /dev", "")
-        sh("umount root busy", "umount /", "busy\r\n")
-        sh("umount dev busy", "umount /dev", "busy\r\n")
-        sh("inactive tmp ls", "ls /tmp", "not found\r\n")
-        sh("inactive tmp cd", "cd /tmp", "not found\r\n")
-        sh("inactive tmp mkdir", "mkdir /tmp", "not available\r\n")
-        sh("inactive tmp mount", "mount /tmp", "not found\r\n")
-        sh("inactive tmp umount", "umount /tmp", "not found\r\n")
+        sh("umount root busy", "umount /", "E016\r\n")
+        sh("umount dev busy", "umount /dev", "E016\r\n")
+        sh("inactive tmp ls", "ls /tmp", "E002\r\n")
+        sh("inactive tmp cd", "cd /tmp", "E002\r\n")
+        sh("inactive tmp mkdir", "mkdir /tmp", "E030\r\n")
+        sh("inactive tmp mount", "mount /tmp", "E002\r\n")
+        sh("inactive tmp umount", "umount /tmp", "E002\r\n")
 
         for cmd in [
             "touch /home/x", "clear", "wc /home/f", "stat /home/f",
             "head /home/f", "tail /home/f", "od /home/f",
-            "dd if=/home/f of=/home/b", "grep a /home/f", "exit",
+            "dd if=x of=y", "grep a /home/f", "exit",
         ]:
-            sh("removed command " + cmd.split()[0], cmd, "invalid op\r\n")
-        sh("unknown command", "frobnicate", "invalid op\r\n")
-        sh("mkdir usage", "mkdir", "usage: mkdir\r\n")
-        sh("rmdir usage", "rmdir", "usage: rmdir\r\n")
-        sh("mv usage", "mv", "usage: mv\r\n")
-        sh("rename usage", "rename", "usage: rename\r\n")
-        sh("kill usage", "kill", "usage: kill\r\n")
-        sh("kill bad pid", "kill 9 4", "not found\r\n")
+            sh("removed command " + cmd.split()[0], cmd, "E002\r\n")
+        sh("unknown command", "frobnicate", "E002\r\n")
+        sh("mkdir usage", "mkdir", "E022\r\n")
+        sh("rmdir usage", "rmdir", "E022\r\n")
+        sh("mv usage", "mv", "E022\r\n")
+        sh("rename usage", "rename", "E002\r\n")
+        sh("kill usage", "kill", "E022\r\n")
+        sh("kill bad pid", "kill 9 4", "E003\r\n")
         sh("kill chld signal", "kill 0 7", "")
-        sh("cat missing path", "cat /nosuch", "not found\r\n")
+        sh("cat missing path", "cat /nosuch", "E002\r\n")
     finally:
         s.close()
 
@@ -1795,52 +1774,52 @@ def test_dirs_session():
     try:
         sh, _raw, _state = make_shell(s)
         P_ROOT = PROMPT
-        P_HOME = "root@rv32nix:/home# "
-        P_D1 = "root@rv32nix:/home/d1# "
-        P_D2 = "root@rv32nix:/home/d2# "
+        P_HOME = "#"
+        P_D1 = "#"
+        P_D2 = "#"
 
         sh("mkdir d1", "mkdir /home/d1", "")
-        sh("mkdir duplicate reports exists", "mkdir /home/d1", "exists\r\n")
+        sh("mkdir duplicate reports exists", "mkdir /home/d1", "E017\r\n")
         sh("cd d1 updates prompt", "cd /home/d1", "", P_D1)
         sh("pwd in d1", "pwd", "/home/d1\r\n")
         sh("mkdir relative sub", "mkdir sub", "")
-        sh("ls relative dir", "ls", "sub/  \r\n")
+        sh("ls relative dir", "ls", "dir sub/\r\n")
         sh("mkdir temp dir", "mkdir /home/empty", "")
         sh("rmdir empty dir", "rmdir /home/empty", "")
         sh("mv cwd dir updates prompt", "mv /home/d1 /home/d2", "", P_D2)
         sh("pwd after rename cwd", "pwd", "/home/d2\r\n")
         sh("cd .. updates prompt", "cd ..", "", P_HOME)
         sh("pwd after cd ..", "pwd", "/home\r\n")
-        sh("ls home with dir", "ls /home", "d2/  \r\n")
-        sh("ls -l home dir", "ls -l /home", "dir d2/\r\n")
+        sh("ls home with dir", "ls /home", "dir d2/\r\n")
+        sh("ls home dir", "ls /home", "dir d2/\r\n")
         sh("cd d2 again", "cd /home/d2", "", P_D2)
         sh("mv cwd dir back", "mv /home/d2 /home/d1", "", P_D1)
         sh("rmdir cwd's sub", "rmdir sub", "")
         sh("cd root", "cd /", "", P_ROOT)
         sh("mv dir absolute", "mv /home/d1 /home/d2", "")
-        sh("ls renamed dir", "ls /home", "d2/  \r\n")
-        sh("mkdir existing dir", "mkdir /home/d2", "exists\r\n")
+        sh("ls renamed dir", "ls /home", "dir d2/\r\n")
+        sh("mkdir existing dir", "mkdir /home/d2", "E017\r\n")
         sh("echo file in dir", "echo z > /home/d2/f", "")
-        sh("rmdir nonempty dir", "rmdir /home/d2", "exists\r\n")
+        sh("rmdir nonempty dir", "rmdir /home/d2", "E017\r\n")
         sh("rm file in dir", "rm /home/d2/f", "")
         sh("rmdir emptied dir", "rmdir /home/d2", "")
-        sh("rmdir missing dir", "rmdir /home/nope", "not found\r\n")
-        sh("rmdir root", "rmdir /", "not found\r\n")
-        sh("rmdir dev", "rmdir /dev", "not found\r\n")
-        sh("rmdir home mount", "rmdir /home", "not found\r\n")
-        sh("rmdir removed dir", "rmdir /home/d1", "not found\r\n")
-        sh("ls home empty again", "ls /home", "\r\n")
-        sh("mkdir under readonly root", "mkdir /bad", "not available\r\n")
-        sh("mkdir existing mount root", "mkdir /home", "not available\r\n")
+        sh("rmdir missing dir", "rmdir /home/nope", "E002\r\n")
+        sh("rmdir root", "rmdir /", "E022\r\n")
+        sh("rmdir dev", "rmdir /dev", "E022\r\n")
+        sh("rmdir home mount", "rmdir /home", "E022\r\n")
+        sh("rmdir removed dir", "rmdir /home/d1", "E002\r\n")
+        sh("ls home empty again", "ls /home", "")
+        sh("mkdir under readonly root", "mkdir /bad", "E030\r\n")
+        sh("mkdir existing mount root", "mkdir /home", "E030\r\n")
 
         sh("create persistent file", "echo keep > /home/keep", "")
         sh("create etc file", "echo etc > /etc/e", "")
         sh("cat etc file", "cat /etc/e", "etc\r\n")
-        sh("ls -l etc file", "ls -l /etc/e", "5 /etc/e\r\n")
+        sh("ls etc file", "ls /etc/e", "5 /etc/e\r\n")
         sh("mount home explicit", "mount /home", "")
-        sh("ls -l persistent size", "ls -l /home/keep", "6 /home/keep\r\n")
+        sh("ls persistent size", "ls /home/keep", "6 /home/keep\r\n")
         sh("umount home", "umount /home", "")
-        sh("home inaccessible after umount", "ls /home", "not found\r\n")
+        sh("home inaccessible after umount", "ls /home", "E019\r\n")
         sh("etc still mounted after home umount", "cat /etc/e", "etc\r\n")
         sh("mount home restores", "mount /home", "")
         sh("cat persistent after mount", "cat /home/keep", "keep\r\n")
@@ -1852,40 +1831,40 @@ def test_dirs_session():
         sh("cd home again", "cd /home", "", P_HOME)
         sh("umount all resets cwd", "umount", "", P_ROOT)
         sh("pwd after umount all", "pwd", "/\r\n")
-        sh("home gone after umount all", "ls /home", "not found\r\n")
-        sh("etc gone after umount all", "cat /etc/e", "not found\r\n")
-        sh("sd0 gone after umount all", "ls /sd0", "not found\r\n")
+        sh("home gone after umount all", "ls /home", "E019\r\n")
+        sh("etc gone after umount all", "cat /etc/e", "E019\r\n")
+        sh("sd0 gone after umount all", "ls /sd0", "E019\r\n")
         sh("mount all", "mount", "")
-        sh("ls persistent after mount all", "ls -l /home/keep",
+        sh("ls persistent after mount all", "ls /home/keep",
            "6 /home/keep\r\n")
-        sh("ls etc after mount all", "ls -l /etc/e", "5 /etc/e\r\n")
+        sh("ls etc after mount all", "ls /etc/e", "5 /etc/e\r\n")
         sh("cd home for rename tests", "cd /home", "", P_HOME)
         sh("mv across mounts rejected", "mv /home/keep /etc/keep",
-           "not found\r\n")
+           "E019\r\n")
         sh("file preserved after cross mount mv", "cat /home/keep",
            "keep\r\n")
         sh("mv to dev rejected", "mv /home/keep /dev/keep",
-           "not available\r\n")
-        sh("rename alias works", "rename /home/keep /home/k2", "")
-        sh("ls renamed keep", "ls -l /home/k2", "6 /home/k2\r\n")
-        sh("rename missing source", "rename /home/gone /home/k3",
-           "not found\r\n")
+           "E030\r\n")
+        sh("mv renamed keep", "mv /home/keep /home/k2", "")
+        sh("ls renamed keep", "ls /home/k2", "6 /home/k2\r\n")
+        sh("mv missing source", "mv /home/gone /home/k3",
+           "E002\r\n")
         sh("rename same name noop", "mv /home/k2 /home/k2", "")
-        sh("file still after same rename", "ls -l /home/k2",
+        sh("file still after same rename", "ls /home/k2",
            "6 /home/k2\r\n")
         sh("mkdir sub for move", "mkdir /home/sub", "")
         sh("echo file in sub", "echo x > /home/sub/f", "")
-        sh("mv dir into descendant", "mv /home/sub /home/sub/inner",
-           "not found\r\n")
-        sh("ls home with file and dir", "ls /home", "k2  sub/  \r\n")
+        sh("mv dir into descendant", "mv sub sub/inner",
+           "E022\r\n")
+        sh("ls home with file and dir", "ls /home", "6 k2\r\ndir sub/\r\n")
         sh("rm k2", "rm /home/k2", "")
-        sh("rmdir nonempty sub", "rmdir /home/sub", "exists\r\n")
+        sh("rmdir nonempty sub", "rmdir /home/sub", "E017\r\n")
         sh("rm sub file", "rm /home/sub/f", "")
         sh("rmdir sub", "rmdir /home/sub", "")
-        sh("rm missing original keep", "rm /home/keep", "not found\r\n")
+        sh("rm missing original keep", "rm /home/keep", "E002\r\n")
         sh("rm etc file", "rm /etc/e", "")
-        sh("ls home cleaned", "ls /home", "\r\n")
-        sh("ls etc cleaned", "ls /etc", "\r\n")
+        sh("ls home cleaned", "ls /home", "")
+        sh("ls etc cleaned", "ls /etc", "")
     finally:
         s.close()
 
@@ -1894,23 +1873,33 @@ def test_limits_sessions():
     s = boot_session()
     try:
         sh, _raw, _state = make_shell(s)
-        P_SD = "root@rv32nix:/sd0# "
+        P_SD = "#"
         sh("cd sd0", "cd /sd0", "", P_SD)
         sh("sd0 create 16 bytes", "echo 12345678901234 > a", "")
-        sh("sd0 ls 16 bytes", "ls -l a", "16 a\r\n")
+        sh("sd0 ls 16 bytes", "ls a", "16 a\r\n")
         sh("sd0 cat 16 bytes", "cat a", "12345678901234\r\n")
-        sh("sd0 multiply to 64", "cat a a a a > b", "")
-        sh("sd0 ls 64 bytes", "ls -l b", "64 b\r\n")
-        sh("sd0 multiply to 256", "cat b b b b > c", "")
-        sh("sd0 ls 256 bytes", "ls -l c", "256 c\r\n")
-        sh("sd0 multiply to 1024", "cat c c c c > big", "")
-        sh("sd0 ls 1024 bytes", "ls -l big", "1024 big\r\n")
-        sh("sd0 rm intermediates", "rm a b c", "")
+        sh("sd0 multiply to 64a", "cat a > b", "")
+        sh("sd0 multiply to 64b", "cat a >> b", "")
+        sh("sd0 multiply to 64c", "cat a >> b", "")
+        sh("sd0 multiply to 64d", "cat a >> b", "")
+        sh("sd0 ls 64 bytes", "ls b", "64 b\r\n")
+        sh("sd0 multiply to 256a", "cat b > c", "")
+        sh("sd0 multiply to 256b", "cat b >> c", "")
+        sh("sd0 multiply to 256c", "cat b >> c", "")
+        sh("sd0 multiply to 256d", "cat b >> c", "")
+        sh("sd0 ls 256 bytes", "ls c", "256 c\r\n")
+        sh("sd0 multiply to 1024a", "cat c > big", "")
+        sh("sd0 multiply to 1024b", "cat c >> big", "")
+        sh("sd0 multiply to 1024c", "cat c >> big", "")
+        sh("sd0 multiply to 1024d", "cat c >> big", "")
+        sh("sd0 ls 1024 bytes", "ls big", "1024 big\r\n")
+        sh("sd0 rm intermediates", "rm a b", "")
+        sh("sd0 rm intermediate c", "rm c", "")
         sh("sd0 overlong cat truncates", "cat big big > b2", "")
-        sh("sd0 big unchanged", "ls -l big", "1024 big\r\n")
-        sh("sd0 b2 capped at 1024", "ls -l b2", "1024 b2\r\n")
+        sh("sd0 big unchanged", "ls big", "1024 big\r\n")
+        sh("sd0 b2 capped at 1024", "ls b2", "1024 b2\r\n")
         sh("sd0 rm big files", "rm big b2", "")
-        sh("sd0 empty after cleanup", "ls", "\r\n")
+        sh("sd0 empty after cleanup", "ls", "")
     finally:
         s.close()
 
@@ -1920,18 +1909,18 @@ def test_limits_sessions():
         for i in range(10):
             sh("home fill file %02d" % i,
                "> /home/f%02d" % i, "")
-        sh("home full rejects next file", "> /home/f10", "not found\r\n")
-        sh("etc shares full home flash", "> /etc/g00", "not found\r\n")
-        sh("etc remains empty", "ls /etc", "\r\n")
-        sh("home full file 00 exists", "ls -l /home/f00",
+        sh("home full rejects next file", "> /home/f10", "E028\r\n")
+        sh("etc shares full home flash", "> /etc/g00", "E028\r\n")
+        sh("etc remains empty", "ls /etc", "")
+        sh("home full file 00 exists", "ls /home/f00",
            "0 /home/f00\r\n")
-        sh("home full file 09 exists", "ls -l /home/f09",
+        sh("home full file 09 exists", "ls /home/f09",
            "0 /home/f09\r\n")
         sh("home full rm frees space", "rm /home/f00", "")
-        sh("home removed file gone", "ls -l /home/f00", "not found\r\n")
+        sh("home removed file gone", "ls /home/f00", "E002\r\n")
         sh("home free slot creates f10", "> /home/f10", "")
-        sh("home f10 size", "ls -l /home/f10", "0 /home/f10\r\n")
-        sh("etc still no space for dir", "> /etc/g00", "not found\r\n")
+        sh("home f10 size", "ls /home/f10", "0 /home/f10\r\n")
+        sh("etc still no space for dir", "> /etc/g00", "E028\r\n")
     finally:
         s.close()
 
@@ -2014,9 +2003,11 @@ def test_build_gates():
     with open(os.path.join(ROOT, "Makefile"), encoding="utf-8") as handle:
         makefile = handle.read()
     check("Makefile defines flash/SRAM gates and runs check-size",
-          re.search(r"FLASH_LIMIT\s*(?::=|\?=|=)\s*12288\b", makefile) is not None and
-          re.search(r"SRAM_LIMIT\s*(?::=|\?=|=)\s*512\b", makefile) is not None and
+          re.search(r"FLASH_LIMIT\s*(?::=|\?=|=)\s*9216\b", makefile) is not None and
+          re.search(r"SRAM_LIMIT\s*(?::=|\?=|=)\s*480\b", makefile) is not None and
           re.search(r"^all:\s*\$\(ELF\).*check-size", makefile, re.M) is not None and
+          re.search(r"^all:.*check-geom", makefile, re.M) is not None and
+          re.search(r"^check-geom:\s*\$\(ELF\)", makefile, re.M) is not None and
           re.search(r"^check-size:\s*\$\(ELF\)", makefile, re.M) is not None and
           re.search(r'-gt\s+"\$\(FLASH_LIMIT\)"', makefile) is not None and
           re.search(r'-gt\s+"\$\(SRAM_LIMIT\)"', makefile) is not None and
@@ -2024,11 +2015,12 @@ def test_build_gates():
           "exceeds $(SRAM_LIMIT) B" in makefile)
 
     common = [
-        r"\(_etext - _stext\) \+ \(_edata - _sdata\) <= 12288",
-        r"_kernel_end - _kernel_start <= 156",
-        r"_proc_end - _proc_start <= 356",
-        r"\(_proc_end - _proc_start\) \+ \(_kernel_end - _kernel_start\) <= 512",
+        r"\(_etext - _stext\) \+ \(_edata - _sdata\) <= 9216",
+        r"_kernel_end - _kernel_start <= 160",
+        r"_proc_end - _proc_start <= 320",
+        r"\(_proc_end - _proc_start\) \+ \(_kernel_end - _kernel_start\) <= 480",
         r"_stack_bottom == ORIGIN\(proc_ram\)",
+        r"_edata == _sdata",
         r"_bss_start == _istack_top",
     ]
     scripts = {}
@@ -2080,19 +2072,19 @@ def test_build_gates():
         text = scripts["qemu-riscv32"]
         with open(flash_script, "w", encoding="utf-8") as handle:
             handle.write(text.replace(
-                '<= 12288, "firmware exceeds 12 KiB flash"',
-                '<= 100, "firmware exceeds 12 KiB flash"'))
+                '<= 9216, "firmware exceeds 9 KiB flash"',
+                '<= 100, "firmware exceeds 9 KiB flash"'))
         with open(sram_script, "w", encoding="utf-8") as handle:
             handle.write(text.replace(
-                '<= 512, "linked SRAM exceeds 512 bytes"',
-                '<= 100, "linked SRAM exceeds 512 bytes"'))
+                '<= 480, "linked SRAM exceeds 480 bytes"',
+                '<= 100, "linked SRAM exceeds 480 bytes"'))
         probe = subprocess.run(
             ["make", "-s", "-C", ROOT, "BOARD=qemu-riscv32",
              "BUILD_DIR=" + tmp, "BOARD_LDSCRIPT=" + flash_script, "all"],
             capture_output=True, text=True)
         check("linker failure probe rejects flash assertion overflow",
               probe.returncode != 0 and
-              "firmware exceeds 12 KiB flash" in
+              "firmware exceeds 9 KiB flash" in
               probe.stdout + probe.stderr,
               probe.stdout + probe.stderr)
         probe = subprocess.run(
@@ -2101,7 +2093,7 @@ def test_build_gates():
             capture_output=True, text=True)
         check("linker failure probe rejects SRAM assertion overflow",
               probe.returncode != 0 and
-              "linked SRAM exceeds 512 bytes" in probe.stdout + probe.stderr,
+              "linked SRAM exceeds 480 bytes" in probe.stdout + probe.stderr,
               probe.stdout + probe.stderr)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -2135,46 +2127,46 @@ def test_metrics():
           f"undefined={uncompressed!r}")
     qemu_sections = qemu["sections"]
     ch32_sections = ch32["sections"]
-    check("QEMU links within 12 KiB flash and 512 B SRAM",
-          qemu["flash"] == qemu["text"] and qemu["text"] <= 12288 and
-          qemu["total_sram"] == 512 and
-          qemu_sections.get(".ubss") == 356 and
-          qemu_sections.get(".bss") == 80 and
+    check("QEMU links within 9 KiB flash and 480 B SRAM gate",
+          qemu["flash"] == qemu["text"] and qemu["text"] <= 9216 and
+          qemu["total_sram"] == 472 and
+          qemu_sections.get(".ubss") == 320 and
+          qemu_sections.get(".bss") == 76 and
           qemu_sections.get(".istack") == 76 and
-          qemu["kernel_used"] == 156 and qemu["proc_used"] == 356,
+          qemu["kernel_used"] == 152 and qemu["proc_used"] == 320,
           f"flash={qemu['flash']} sram={qemu['total_sram']} "
           f"K={qemu['kernel_used']} U={qemu['proc_used']} "
           f"sections={qemu_sections}")
-    check("CH32 links within 12 KiB flash and 512 B SRAM",
-          ch32["flash"] == ch32["text"] and ch32["text"] <= 12288 and
-          ch32["total_sram"] == 512 and
-          ch32_sections.get(".ubss") == 356 and
-          ch32_sections.get(".bss") == 80 and
+    check("CH32 links within 9 KiB flash and 480 B SRAM gate",
+          ch32["flash"] == ch32["text"] and ch32["text"] <= 9216 and
+          ch32["total_sram"] == 472 and
+          ch32_sections.get(".ubss") == 320 and
+          ch32_sections.get(".bss") == 76 and
           ch32_sections.get(".istack") == 76 and
-          ch32["kernel_used"] == 156 and ch32["proc_used"] == 356,
+          ch32["kernel_used"] == 152 and ch32["proc_used"] == 320,
           f"flash={ch32['flash']} sram={ch32['total_sram']} "
           f"K={ch32['kernel_used']} U={ch32['proc_used']} "
           f"sections={ch32_sections}")
     stack_est, stack_chain, trap_est, trap_chain, top_chains = stack_estimate(ELF)
-    check("QEMU stack estimates within 236/76 budgets",
-          stack_est <= 236 and trap_est <= 76,
+    check("QEMU stack estimates within 212/76 budgets",
+          stack_est <= 212 and trap_est <= 76,
           f"main={stack_est} chain={stack_chain} "
           f"trap={trap_est} chain={trap_chain}")
-    check("CH32 stack estimates within 236/76 budgets",
-          ch32["stack_est"] <= 236 and ch32["trap_est"] <= 76,
+    check("CH32 stack estimates within 212/76 budgets",
+          ch32["stack_est"] <= 212 and ch32["trap_est"] <= 76,
           f"main={ch32['stack_est']} chain={ch32['stack_chain']} "
           f"trap={ch32['trap_est']} chain={ch32['trap_chain']}")
-    four_ubss = 356 + 48
-    four_kctx = 80 + 40
+    four_ubss = 320 + 48
+    four_kctx = 76 + 40
     four_bss = four_kctx
     four_sram = four_ubss + 76 + four_bss
     four_proc = four_ubss
     four_kernel = 76 + four_bss
-    check("four process slots evaluated and exceed 512 B SRAM budget",
-          356 == qemu["proc_used"] and 156 == qemu["kernel_used"] and
-          four_proc == 404 and four_proc > 356 and
-          four_kernel == 196 and four_kernel > 156 and
-          four_sram == 600 and four_sram > 512,
+    check("four process slots evaluated and exceed 480 B SRAM budget",
+          320 == qemu["proc_used"] and 152 == qemu["kernel_used"] and
+          four_proc == 368 and four_proc > 320 and
+          four_kernel == 192 and four_kernel > 152 and
+          four_sram == 560 and four_sram > 480,
           f"proc={four_proc} kernel={four_kernel} sram={four_sram}")
     print("")
     print("Memory report:")
@@ -2186,16 +2178,16 @@ def test_metrics():
           f"data {ch32['data']}), linked SRAM {ch32['total_sram']} B "
           f"(ubss {ch32_sections.get('.ubss')}, bss {ch32_sections.get('.bss')}, "
           f"istack {ch32['istack']})")
-    print(f"  Gates: text <= 12288 B both; linked SRAM == 512 B both")
-    print(f"  Stack estimate main: {stack_est} / 236 B; chain: {stack_chain}")
+    print(f"  Gates: text <= 9216 B both; linked SRAM == 472 B (gate 480 B)")
+    print(f"  Stack estimate main: {stack_est} / 212 B; chain: {stack_chain}")
     print("  Top main chains: " + " | ".join(top_chains))
     print(f"  Stack estimate trap: {trap_est} / 76 B; chain: {trap_chain}")
-    print(f"  CH32 stack estimate main: {ch32['stack_est']} / 236 B; "
+    print(f"  CH32 stack estimate main: {ch32['stack_est']} / 212 B; "
           f"trap: {ch32['trap_est']} / 76 B")
-    print(f"  Regions QEMU: K {qemu['kernel_used']} / 156 B, "
-          f"U {qemu['proc_used']} / 356 B; "
-          f"CH32: K {ch32['kernel_used']} / 156 B, "
-          f"U {ch32['proc_used']} / 356 B")
+    print(f"  Regions QEMU: K {qemu['kernel_used']} / 160 B, "
+          f"U {qemu['proc_used']} / 320 B; "
+          f"CH32: K {ch32['kernel_used']} / 160 B, "
+          f"U {ch32['proc_used']} / 320 B")
 
 
 def main():

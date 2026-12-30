@@ -33,8 +33,7 @@ COMMON:
   MAX_PINS = 16
 hal_ops callbacks: gpio_configure(pin,mode), gpio_write(pin,value),
 gpio_read(pin), gpio_valid(pin). hal_gpio_valid_pin(pin) checks 0..15 and
-the HAL gpio wrappers in hal_core.h also check kctx.hal and gpio_valid
-before dispatching.
+the HAL gpio wrappers in hal_core.h also check gpio_valid before dispatching.
 
 WCH CH32V003 backend pin map
 ----------------------------
@@ -94,7 +93,7 @@ CH32V003 port bases and register behavior:
 QEMU virt backend GPIO stub
 ---------------------------
 src/board/qemu-riscv32/hal_qemu.c keeps GPIO state directly in RAM:
-  kctx.hal_state (kctx offset 4, 8 bytes, packed 2 nibbles per byte: pin p
+  kctx.hal_state (kctx offset 0, 8 bytes, packed 2 nibbles per byte: pin p
   lives in byte p/2, low nibble if p even else high nibble)
   nibble layout: bits0-1 MODE, bit2 OUT latch, bit3 IN level
 HAL configure/write/read update these packed bytes directly; no MMIO trap
@@ -116,7 +115,7 @@ UART; its console is a separate NS16550A UART.
 
 Testing GPIO in QEMU
 --------------------
-make test runs test/test_rv32nix.py (384 checks total). GPIO checks combine
+make test runs test/test_rv32nix.py (396 checks total). GPIO checks combine
 shell redirection tests with external register verification through the
 QEMU gdbstub probe (test/qemu_gdb.py).
 
@@ -158,7 +157,7 @@ IN bit3):
     pin7 MODE=0, OUT=0, IN=0 confirms injected input cleanup
 
 GpioProbe address calculation:
-  address = kctx + 4 + pin/2 (packed nibble in hal_state, high nibble for
+  address = kctx + 0 + pin/2 (packed nibble in hal_state, high nibble for
   odd pins); fields extracted in Python. kctx symbol address is looked up
   from build/rv32nix.elf with riscv64-unknown-elf-nm. The gdbstub client
   consumes QEMU's initial stop reply on connect, sends `c` to resume,
@@ -179,8 +178,8 @@ Coverage summary
 
 Current sizing reference (see docs/build.txt)
 --------------------------------------------
-QEMU flash/text 12100 B, CH32 flash/text 12280 B (<=12288 B gate), linked
-SRAM 640 B (U 408, K 232 used of 256 capacity incl 136 B istack + 4 B
-fs_media_cur + 92 B kctx; .bss 96 B). Static stack estimates main 200/264 B
-and trap 92/136 B on both targets; QEMU GDB-only runtime probe high-water
-shell 180/264 B and istack 84/136 B (no firmware instrumentation).
+QEMU flash/text 9164 B, CH32 flash/text 9208 B (<=9216 B gate), linked
+SRAM 472 B (U 320, K 152 used incl 76 B istack + 76 B kctx; .bss 76 B).
+Static stack estimates main 204/212 B and trap 56/76 B QEMU, 44/76 B CH32;
+QEMU GDB-only runtime probe high-water shell 184/212 B and istack 52/76 B
+(no firmware instrumentation).

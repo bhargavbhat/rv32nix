@@ -33,11 +33,10 @@ struct proc
     uint8_t state;
     uint8_t status;
     uint8_t parent;
-    uint8_t open[PROC_MAX_FDS][RV32FS_OPEN_BYTES];
 };
 
-typedef char proc_size_ok[(sizeof(struct proc) == 20) ? 1 : -1];
-typedef char proc_open_off[(offsetof(struct proc, open) == 8) ? 1 : -1];
+typedef char proc_size_ok[(sizeof(struct proc) == 8) ? 1 : -1];
+typedef char proc_size_pow2[((sizeof(struct proc) & (sizeof(struct proc) - 1)) == 0) ? 1 : -1];
 typedef char proc_sp4_off[(offsetof(struct proc, sp4) == 2) ? 1 : -1];
 
 void proc_init(int root_cwd);
@@ -49,4 +48,3 @@ void proc_exit(int status);
 int proc_kill(int pid, int sig);
 int proc_wait(int pid);
 void sched(int force);
-void sched0(void);

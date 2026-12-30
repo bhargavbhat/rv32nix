@@ -6,7 +6,7 @@ Overview
 src/kernel.c contains boot/main, trap dispatch, pointer validation helpers,
 syscalls, string helpers, panic and the trap halt path. Process scheduling
 is in process.c, the V6-inspired flash filesystem in rv32fs.c, userland in
-userland.c/uhelp.c/src/applets/*.c, and board/ISA details live behind
+userland.c/uhelp.c/ubox.c, and board/ISA details live behind
 hal.h/isa.h. Core C/H files contain no comments, #define/#ifdef and no
 inline assembly; all asm is in src/isa and src/board.
 
@@ -14,40 +14,44 @@ Files
 -----
 src/kernel.c     syscalls, pointer validation, trap_handler, panic, main
 src/syscall.h    userland-facing syscall ABI, errno/constants, struct sys_stat
-src/kctx.h       kernel context layout (92 B, offsets asserted)
+src/kctx.h       kernel context layout (76 B, offsets asserted; no hal pointer)
 src/rv32nix.h    console helpers (console_write/write_hex/newline) and prototypes
 src/process.c/.h cooperative scheduler, PCBs, signals
 src/rv32fs.c/.h  V6-inspired log filesystem, mounts and synthetic /dev
-src/hal.c/.h     board ops binding (hal_core.h holds kctx-aware wrappers)
-src/userland.h   uctx layout (408 B) and userland_run entry
+src/hal.c/.h     board ops binding (hal_core.h holds pin-checked wrappers; hal_state lives at kctx+0)
+src/userland.h   uctx layout (320 B) and userland_run entry
 src/config.h     numeric limits as plain enums
 
 Boot flow
 ---------
 main():
-  1. hal_init()        bind kctx.hal = &hal_ops; console_init; timer_enable
-  2. rv32fs_init()     validate media geometry (rv32fs_geom_chk) and
+  1. hal_init()        console_init + timer_enable via link-time hal_ops
+  2. rv32fs_init()     minimal media geometry assert (callbacks + volume
+                       pow2/range; exact geometry is build-gate enforced) and
                        records/SUPER/root inodes, format/init internal
                        1 KiB media and SD media, then mark root, home, etc
                        and sd0 mounted
-  3. panic("fs init failed") if rv32fs_init fails
+  3. panic() if rv32fs_init fails (board hal_panic: QEMU prints
+                       "E005\r\n", CH32 halts silently)
   4. proc_init(RV32FS_ROOT_NODE)
   5. userland_run()    print prompt and run the shell loop
-There is no boot banner or printk. panic() writes msg + CRLF and idles.
+There is no boot banner or printk. panic() calls board hal_panic()
+(QEMU prints the Exxx code "E005\r\n"; CH32 halts silently) and idles.
 Normal boot output is only the prompt printed by userland.
 
 Trap handling
 -------------
 start.s installs trap_entry in mtvec and _istack_top in mscratch. trap_entry
-swaps sp to the dedicated 136 B istack, reserves a 64 B register frame,
-saves x1 and x3..x15 (RV32E has x0..x15), checks the resulting sp against
+swaps sp to the dedicated 76 B istack, reserves a 40 B register frame,
+saves x1 and x5..x7/x10..x15 (RV32E has x0..x15), checks the resulting sp against
 _istack_bottom, calls trap_handler() with no arguments and mret returns.
 trap_handler():
   - reads cause via isa_trap_cause()
-  - if it is an interrupt and kctx.hal->timer_irq(isa_trap_code(cause))
+  - if it is an interrupt and hal_ops.timer_irq(isa_trap_code(cause))
     handles it: increments kctx.irq_count, sets kctx.need_sched = 1, returns
-  - otherwise calls trap_halt(cause, mepc, mtval), which prints
-    "trap <cause hex> 0x<mepc hex> 0x<mtval hex>\r\n" and idles forever
+  - otherwise calls board hal_trap_halt(), then idles forever; QEMU board
+    prints "T:<cause hex> <mepc hex> <mtval hex>\r\n", CH32 halts
+    silently.
 Timer IRQs only flag scheduling; context switches happen at the next
 sched() point (syscalls, blocking console reads, exit/yield), never inside
 the trap handler.
@@ -56,7 +60,9 @@ Error codes (syscall.h, returned as negative values)
 ----------------------------------------------------
 ENOENT=2, ESRCH=3, EIO=5, EBADF=9, EFAULT=14, EBUSY=16, EEXIST=17,
 ENODEV=19, ENOTDIR=20, EISDIR=21, EINVAL=22, ENOSPC=28, EROFS=30,
-ENAMETOOLONG=36.
+ENAMETOOLONG=36. Canonical meanings, per-syscall producers and the
+Exxx shell strings are in docs/errors.txt. Note EISDIR is defined but
+currently returned by no path (type mismatches are -EINVAL).
 
 FD model and open-state encoding
 --------------------------------
@@ -68,18 +74,18 @@ There is no kernel pipe and no sys_redirect/dup/fcntl; userland owns
 redirection and sequential pipelines through the fd slots and its two
 16 B ring banks. Each 3-byte open state is:
   byte 0      offset bits 0..7
-  byte 1      id bits 0..7 (inode id 1..63, device pin 0..17)
+  byte 1      id byte (inode id 1..63 or device pin 0..17)
   byte 2      bits 0..2 offset bits 8..10 (offset 0..1024)
               bit 3 APPEND
               bit 4 DEVICE
-              bit 5 TTY
-              bit 6 ID_HI (id bit 8, reserved for wider ids)
+              bit 5 unused
+              bit 6 unused
               bit 7 VALID
 The inline helpers in rv32fs.h pack/unpack this state. Opening a device
-stores DEVICE plus TTY for ttyS0/ttyS1/stdin/stdout/stderr aliases and
-stores the HAL pin: gpio0..gpio15 -> 0..15, ttyS1 -> 17, ttyS0 and
-stdin/stdout/stderr -> 16. TTY pin >= 17 (ttyS1) returns -ENODEV on
-read/write; ttyS0 and the aliases are the polled console. GPIO writes
+sets DEVICE and stores the HAL pin: gpio0..gpio15 -> 0..15, ttyS1 -> 17,
+ttyS0 and stdin/stdout/stderr aliases -> 16. TTY is derived from pin >=16;
+pin >= 17 (ttyS1) returns -ENODEV on read/write, pin16 is the polled
+console. The old TTY and ID_HI bits were removed. GPIO writes
 configure OUTPUT and drive HIGH only when the first byte is '1' (other
 bytes LOW) on offset 0, mark offset 1, and return len; GPIO reads return
 one ASCII '0'/'1' on offset 0 and 0 thereafter.
@@ -97,27 +103,31 @@ return -ENAMETOOLONG from rv32fs. Faulting/invalid arguments return
 -EFAULT; invalid lengths/arguments return -EINVAL.
 
 int sys_open(const char *path, int flags)
-  sched(0); str_ok(path); finds the first free fd slot among 2..5 BEFORE
-  path resolution, creation or truncation. If no slot exists returns
-  -ENOSPC without mutating the filesystem. Resolves path as FILE; if
-  -ENOENT and flags CREATE (SYS_O_CREATE=2), creates it; if TRUNC
-  (SYS_O_TRUNC=4) and non-device, truncates to zero. Stores state (APPEND
-  bit for files when SYS_O_APPEND=8; DEVICE/TTY+pin for devices) and
+  str_ok(path); finds the first free fd slot among 2..5 BEFORE path
+  resolution, creation or truncation. If no slot exists returns -ENOSPC
+  without mutating the filesystem. Resolves path as FILE; if -ENOENT and
+  flags CREATE (SYS_O_CREATE=2), creates it (new files skip truncate); else
+  if TRUNC (SYS_O_TRUNC=4) and non-device, truncates to zero. Stores state
+  (APPEND bit for files when SYS_O_APPEND=8; DEVICE+pin for devices) and
   returns fd 2..5. Read/write permission bits are not enforced; O_READ=0
   and O_WRITE=1 are flags only.
 
 int sys_close(int fd)
-  sched(0); closes a valid slot fd 2..5 and clears its 3 bytes; else
+  closes a valid slot fd 2..5 and clears its 3 bytes; else
   -EBADF.
 
 int sys_lseek(int fd, int offset, int whence)
-  sched(0); valid non-device fd required (devices -ENODEV). whence is
+  valid non-device fd required (devices -ENODEV). whence is
   SEEK_SET=0, SEEK_CUR=1 or SEEK_END=2 (size from rv32fs_size), else
   -EINVAL. base + offset must be in 0..RV32FS_OPEN_OFFSET_MAX (1024);
   updates and returns the new offset.
 
 int sys_read(int fd, char *buf, int len)
-  sched(0); len==0 returns 0; negative len or null buf -> -EINVAL;
+  sched(0); len==0 returns 0; len<0 or (len>0 and buf==null) -> -EINVAL.
+  Link note: every in-firmware caller reads exactly one byte, so LTO
+  links a len=1 constprop clone (sys_read.constprop.0) and resolves the
+  gdb-probed sys_read symbol to it; probes must pass len=1, and a NULL
+  buffer then fails is_rw_ptr with -EFAULT instead of -EINVAL.
   validates writable range with is_rw_ptr(buf, len) -> -EFAULT. fd 0 reads
   one console byte (blocking/yielding). con_read only consumes terminal
   input when current_pid == kctx.fg_pid; a non-foreground caller schedules
@@ -129,8 +139,8 @@ int sys_read(int fd, char *buf, int len)
   - files: rv32fs_read(id, offset, buf, len); advances offset by bytes read.
 
 int sys_write(int fd, const char *buf, int len)
-  sched(0); negative len or (buf==null and len>0) -> -EINVAL; len>0
-  validates readable range with is_ro_ptr(buf, len) -> -EFAULT. fd 1
+  sched(0); negative len or (len>0 and buf==null) -> -EINVAL. No
+  source-range check (trusted userland buffers by construction). fd 1
   writes directly to con_write. fd 2..5:
   - files: rv32fs_write_at(id, APPEND ? -1 : offset, buf, len); advances
     offset for non-APPEND when successful.
@@ -140,46 +150,47 @@ int sys_write(int fd, const char *buf, int len)
     writes just return len.
 
 int sys_stat(const char *path, struct sys_stat *st)
-  sched(0); rejects null/empty path or null st; validates rw st and ro path;
-  rv32fs_stat_path fills {uint16 size; uint8 is_dir}. Directories and devices
-  report size 0; files report inode size (0..1024).
+  no kernel-side pointer checks (caller is trusted userland);
+  rv32fs_stat_path fills {uint16 size; uint8 is_dir} (null/empty paths fail
+  in rv32fs_find). Directories and devices report size 0; files report
+  inode size (0..1024).
 
 int sys_ps_info(int index)
-  sched(0); 0..MAX_PROCS-1 else -EINVAL; returns packed
+  no range check (applet loop bounds the index); returns packed
   (state & 7) | (cwd << 8) | (status << 16) for slot index.
 
 int sys_readdir(const char *path, int index, char *name, int name_len,
                 struct sys_stat *st)
-  sched(0); requires name nonnull, name_len>0 and writable name range;
-  optional st must be writable; optional path (null or empty selects cwd)
-  must pass str_ok. Resolves DIR (synthetic root/dev or persistent dir) and
+  optional path (null or empty selects cwd) must pass str_ok; name/st
+  buffers are trusted userland (str_cat bounds the copy by name_len).
+  Resolves DIR (synthetic root/dev or persistent dir) and
   calls rv32fs_readdir; returns 1 entry, 0 end, or negative errno. For file
   entries st carries size/is_dir; directories report is_dir=1.
 
 int sys_chdir(const char *path)
-  sched(0); null/empty path selects root; otherwise str_ok and resolve DIR;
+  null/empty path selects root; otherwise str_ok and resolve DIR;
   any resolution error is returned as -ENOENT. Stores proc.cwd; mount/cwd
   changes reset cwd to root in rv32fs_umount.
 
 int sys_getcwd(char *buf, int len)
-  sched(0); buf nonnull len>0, is_rw_ptr(buf, len); calls
+  buf nonnull len>0 else -EINVAL (rv32fs_getcwd writes buf[0] first); calls
   rv32fs_getcwd(cwd, buf, len) ("/", "/dev/" or /mount/... built from
   directory entries up to the mount root).
 
 int sys_remove(const char *path)
-  sched(0); str_ok; resolves FILE (-EINVAL if root/dev/dir via type).
+  str_ok; resolves FILE (-EINVAL if root/dev/dir via type).
   Scans all processes' fd slots: any valid non-device open whose id matches
   returns -EBUSY. Otherwise rv32fs_remove(id) erases directory entry, DATA
   records and inode record.
 
 int sys_rename(const char *oldpath, const char *newpath)
-  sched(0); str_ok both; resolves old path ANY type; delegates destination
+  str_ok both; resolves old path ANY type; delegates destination
   validation and rename to rv32fs_rename_path(cwd, id, newpath). Same-path
   rename is a successful no-op; existing other destination -> -EEXIST;
   cross-media destination -> -ENODEV; open fds keep the same id.
 
 int sys_mount(const char *path), int sys_umount(const char *path)
-  sched(0); optional path (null means all) validated if present. Mount
+  optional path (null means all) validated if present. Mount
   table has fixed entries / (root, synthetic), /dev (synthetic), /home and
   /etc (same 1 KiB internal media, distinct root inodes 1 and 2), and /sd0
   (separate media root inode 1). Explicit mount/umount of / or /dev: mount
@@ -188,19 +199,21 @@ int sys_mount(const char *path), int sys_umount(const char *path)
   unmounted mounts to root.
 
 int sys_mkdir(const char *path), int sys_rmdir(const char *path)
-  sched(0); str_ok path; rv32fs_mkdir/rmdir(cwd, path). mkdir existing ->
-  -EEXIST; parent read-only (/ or /dev or mount root write rules) -> -EROFS;
+  str_ok path; rv32fs_mkdir/rmdir(cwd, path). mkdir existing ->
+  -EEXIST; parent read-only (/ or /dev) -> -EROFS;
   mkdir component >7 -> -ENAMETOOLONG; rmdir rejects nonempty (-EEXIST),
-  non-dir (-ENOTDIR), root/dev/mount root/cwd (-EINVAL), missing (-ENOENT).
+  non-dir final component (-EINVAL via the DIR filter in rv32fs_find),
+  root/dev/mount root/cwd (-EINVAL), missing (-ENOENT).
 
 int sys_spawn(void (*entry)(void))
   sched(0); entry pointer must lie in text [_stext, _etext) else -EFAULT;
-  proc_spawn returns new pid or -ENOSPC. (No userland caller currently;
-  LTO/GC may drop it.)
+  proc_spawn returns new pid or -ENOSPC. No userland caller currently;
+  LTO/GC drops sys_spawn/proc_spawn/proc_exit/trampoline from the linked
+  image (proc_exit shares the isa_proc_trampoline section).
 int sys_kill(int pid, int sig)
-  sched(0); proc_kill validates sig 0..7 and live slot, sets pending bit.
+  proc_kill validates sig 0..7 and live slot, sets pending bit.
 int sys_wait(int pid)
-  sched(0); proc_wait(pid) for a child (parent must be current pid).
+  proc_wait(pid) for a child (parent must be current pid).
 void sys_yield(void)
   sched(1).
 void sys_exit(int status)
@@ -208,30 +221,34 @@ void sys_exit(int status)
 
 Address validation and memory ownership
 ---------------------------------------
+Validation follows a boundary model: checks live where untrusted data
+enters (syscall entry for lengths/nulls, str_ok for path strings, media
+classification in fs_page) and internal callers then trust invariants.
 range_ok(ptr, len, lo, hi) requires len >= 0, ptr in [lo, hi] and len <=
-hi - ptr. is_ro_ptr(s,len): text/rodata [_stext,_etext) or the entire uctx
-region [&uctx, &uctx + sizeof(uctx)). is_rw_ptr(s,len): uctx from
+hi - ptr. is_rw_ptr(s,len) (sys_read destinations only): uctx from
 &uctx.input_buffer through uctx end, or the current process's own stack
 slot via proc_stack_ok() (base..base+size, len fits). kctx/K/SCRATCH are
-never valid user buffers. str_ok(s,max) requires is_ro_ptr(s,max+1) and a
-NUL byte at some index 0..max. Syscall functions validate pointer/range
-arguments before touching memory; EFAULT is returned on failure. Syscall
-validation covers sys_open/remove/rename/mkdir/rmdir/mount/umount/stat/
-readdir/chdir/getcwd/read/write; sys_open checks fd availability before
-any filesystem mutation.
+never valid sys_read destinations. There is no is_ro check on sys_write
+sources. str_ok(s,max) requires s non-null and a NUL byte at some index
+0..max (bounded scan; paths are trusted userland tokens). EFAULT is
+returned on those failures. sys_open checks fd availability before any
+filesystem mutation. Media geometry is validated at build time
+(test/check_geom.py ELF gate) plus a minimal boot assert in rv32fs_init
+(callbacks non-null, volume pow2 in range) that panics with E005.
 
-All mutable kernel state is in struct kctx (92 B) plus one static
-fs_media_cur pointer (4 B) in .bss; no kernel pipe or spare padding exists.
+All mutable kernel state is in struct kctx (76 B); no kernel pipe or
+spare padding exists. HAL ops are called directly at link time; there is
+no kctx.hal pointer.
 kctx fields (offsets asserted in kctx.h):
-  +0x00 hal pointer; +0x04 hal_state[2] 8 B (board-defined; QEMU packed
-  GPIO nibbles, CH32 tick/flag state); +0x0c irq_count; +0x10 procs[2]
-  (16 B, 8 B per PCB: cwd@0, sp4@2, pending@3, blocked@4, state@5,
-  status@6, parent@7); +0x20 open_state[2][4][3] 24 B; +0x38 need_sched,
-  current_pid, fs_mounted, fg_pid; +0x3c fs_work 20 B (seq32, phys16, len,
-  kind, id, idx, mount, union inode6/dirent8/word4); +0x50 fs_seq[2] 8 B;
-  +0x58 fs_cursor[2] 2 B; pad to 92 B.
-Userland stacks/state are in struct uctx (408 B); see process.txt and
-userland.txt. Linker regions are exact/asserted: U region 408 B, K region
-256 B capacity with 232 B linked usage (136 B istack + 4 B fs_media_cur +
-92 B kctx). Filesystem policy lives in rv32fs.c; the kernel owns syscall
-ABI, validation, process/descriptor state and HAL binding.
+  +0x00 hal_state[2] 8 B (board-defined; QEMU packed GPIO nibbles, CH32
+  tick/flag state); +0x08 procs[2] (16 B, 8 B per PCB: cwd@0, sp4@2,
+  pending@3, blocked@4, state@5, status@6, parent@7);
+  +0x18 open_state[2][4][3] 24 B; +0x30 need_sched, current_pid,
+  fs_mounted (@+0x32), fg_pid (@+0x33); +0x34 fs_work 16 B (key16, phys16,
+  seq16, len8, mount8, union inode6/dirent8/word4); +0x44 fs_seq[2] 4 B;
+  +0x48 fs_cursor[2] 2 B; +0x4a irq_count 2 B.
+Userland stacks/state are in struct uctx (320 B); see process.txt and
+userland.txt. Linker regions are exact/asserted: U region 320 B, K region
+160 B capacity with 152 B linked usage (76 B istack + 76 B kctx).
+Filesystem policy lives in rv32fs.c; the kernel owns syscall ABI,
+validation, process/descriptor state and HAL binding.

@@ -37,9 +37,7 @@ struct uctx
     uint32_t bg_stack[BG_STACK_COUNT][PROC_STACK_SIZE / 4];
     char input_buffer[INPUT_LEN];
     uint8_t arg_off[SHELL_MAX_ARGS];
-    char num_buf[4];
     uint8_t input_len;
-    uint8_t esc;
     uint8_t in_fd;
     uint8_t out_fd;
     uint8_t ring_pos[2];
@@ -51,7 +49,7 @@ struct uctx
     uint8_t pipe_ring[2][PIPE_BYTES];
 };
 
-typedef char uctx_size_ok[(sizeof(struct uctx) == 356) ? 1 : -1];
+typedef char uctx_size_ok[(sizeof(struct uctx) == 320) ? 1 : -1];
 
 extern struct uctx uctx;
 

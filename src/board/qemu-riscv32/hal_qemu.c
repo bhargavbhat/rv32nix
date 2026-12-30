@@ -2,6 +2,7 @@
 #include "kctx.h"
 #include "isa.h"
 #include "rv32ftl.h"
+#include "rv32nix.h"
 
 static const uint32_t QEMU_UART_BASE = 0x10000000u;
 static volatile uint8_t *qemu_uart_reg(uint32_t offset)
@@ -32,10 +33,7 @@ static int qemu_console_getc(void)
     return *qemu_uart_reg(0);
 }
 
-static uint32_t qemu_ticks(void)
-{
-    return isa_read_cycle();
-}
+
 
 static const uint32_t QEMU_CLINT_BASE = 0x02000000u;
 static const uint32_t QEMU_CLINT_MTIMECMP_WORD = 0x4000u / 4u;
@@ -116,13 +114,27 @@ static int qemu_gpio_valid(int pin)
     return hal_gpio_valid_pin(pin);
 }
 
+void hal_panic(void)
+{
+    console_write("E005\r\n");
+}
+
+void hal_trap_halt(void)
+{
+    console_write("T:");
+    console_write_hex(isa_trap_cause());
+    console_write(" ");
+    console_write_hex((uint32_t)isa_trap_epc());
+    console_write(" ");
+    console_write_hex((uint32_t)isa_trap_info_word());
+    console_newline();
+}
+
 const struct hal_ops hal_ops =
 {
     .console_init = qemu_console_init,
     .console_putc = qemu_console_putc,
     .console_getc = qemu_console_getc,
-    .ticks = qemu_ticks,
-    .quantum_ticks = HAL_QUANTUM_MS * 2200000u,
     .timer_enable = qemu_timer_enable,
     .timer_irq = qemu_timer_irq,
     .gpio_configure = qemu_gpio_configure,
@@ -186,10 +198,10 @@ static int qemu_storage_erase(const void *context, uint32_t erase_index)
 const struct rv32ftl_media rv32fs_media =
 {
     .volume_bytes = 1024u,
-    .record_size = 64u,
-    .program_unit = 2u,
-    .record_shift = 6u,
-    .erased_byte = 0xFFu,
+    .record_size = RV32FS_RECORD_BYTES,
+    .program_unit = RV32FTL_PROGRAM_UNIT,
+    .record_shift = RV32FS_RECORD_SHIFT,
+    .erased_byte = RV32FTL_ERASED_BYTE,
     .rww = RV32FTL_RWW_SAFE,
     .context = &_storage_start,
     .init = qemu_storage_init,
@@ -201,10 +213,10 @@ const struct rv32ftl_media rv32fs_media =
 const struct rv32ftl_media rv32sd_media =
 {
     .volume_bytes = 4096u,
-    .record_size = 64u,
-    .program_unit = 2u,
-    .record_shift = 6u,
-    .erased_byte = 0xFFu,
+    .record_size = RV32FS_RECORD_BYTES,
+    .program_unit = RV32FTL_PROGRAM_UNIT,
+    .record_shift = RV32FS_RECORD_SHIFT,
+    .erased_byte = RV32FTL_ERASED_BYTE,
     .rww = RV32FTL_RWW_SAFE,
     .context = &_sd_start,
     .init = qemu_sd_init,

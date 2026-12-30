@@ -3,8 +3,7 @@
 
 void hal_init(void)
 {
-    kctx.hal = &hal_ops;
-    kctx.hal->console_init();
-    if (kctx.hal->timer_enable)
-        kctx.hal->timer_enable();
+    hal_ops.console_init();
+    if (hal_ops.timer_enable)
+        hal_ops.timer_enable();
 }

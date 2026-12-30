@@ -2,7 +2,7 @@
 #include "userland.h"
 #include "uapi.h"
 
-void put_u16(int v)
+int udec(int v, char *buf)
 {
     static const uint16_t divs[4] = { 1000, 100, 10, 1 };
     int n = 0;
@@ -21,46 +21,60 @@ void put_u16(int v)
         }
         if (digit != 0 || started != 0 || div == 1)
         {
-            uctx.num_buf[n++] = (char)('0' + digit);
+            buf[n++] = (char)('0' + digit);
             started = 1;
         }
     }
-    uout_write(uctx.num_buf, n);
+    return n;
+}
+
+void put_u16(int v)
+{
+    char buf[4];
+    int n = udec(v, buf);
+    uout_write(buf, n);
 }
 
 int u_copy_paths(const char *inpath, const char *outpath)
 {
     int in_fd = sys_open(inpath, SYS_O_READ);
     int out_fd;
-    int rc = 0;
+    int err = 0;
     if (in_fd < 0)
     {
-        u_error(U_DIAG_NOT_FOUND);
+        u_error(in_fd);
         return -1;
     }
     out_fd = sys_open(outpath, SYS_O_WRITE | SYS_O_CREATE | SYS_O_TRUNC);
     if (out_fd < 0)
-        rc = -1;
+        err = out_fd;
     else
     {
         for (;;)
         {
             char ch;
             int n = sys_read(in_fd, &ch, 1);
+            int wrote;
             if (n == 0)
                 break;
-            if (n < 0 || sys_write(out_fd, &ch, 1) < 0)
+            if (n < 0)
             {
-                rc = -1;
+                err = n;
+                break;
+            }
+            wrote = sys_write(out_fd, &ch, 1);
+            if (wrote < 0)
+            {
+                err = wrote;
                 break;
             }
         }
         sys_close(out_fd);
     }
     sys_close(in_fd);
-    if (rc < 0)
+    if (err < 0)
     {
-        u_error(U_DIAG_NOT_AVAILABLE);
+        u_error(err);
         return -1;
     }
     return 0;

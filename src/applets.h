@@ -10,7 +10,6 @@ enum
     UBOX_CP,
     UBOX_RM,
     UBOX_MV,
-    UBOX_RENAME,
     UBOX_MKDIR,
     UBOX_RMDIR,
     UBOX_MOUNT,

@@ -45,8 +45,8 @@ OPTFLAGS := -Oz -fconserve-stack -msave-restore \
             -fno-delete-null-pointer-checks
 endif
 
-FLASH_LIMIT := 12288
-SRAM_LIMIT  := 512
+FLASH_LIMIT := 9216
+SRAM_LIMIT  := 480
 
 WARNFLAGS := -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes \
              -Wmissing-prototypes -Wold-style-definition -Wcast-align \
@@ -70,14 +70,14 @@ QEMU_FLAGS := -machine virt -cpu $(QEMU_CPU) -display none -bios none -kernel $(
 ELF  := $(BUILD_DIR)/rv32nix.elf
 BIN  := $(BUILD_DIR)/rv32nix.bin
 OBJS := $(addprefix $(BUILD_DIR)/,$(ISA_ASRC:.s=.o)) \
-        $(BUILD_DIR)/kernel.o $(BUILD_DIR)/userland.o $(BUILD_DIR)/uhelp.o \
-        $(BUILD_DIR)/ubox.o $(BUILD_DIR)/rv32fs.o \
-        $(BUILD_DIR)/process.o $(BUILD_DIR)/hal.o $(BUILD_DIR)/board_hal.o
+        $(BUILD_DIR)/uhelp.o $(BUILD_DIR)/userland.o $(BUILD_DIR)/kernel.o \
+        $(BUILD_DIR)/ubox.o $(BUILD_DIR)/process.o $(BUILD_DIR)/hal.o \
+        $(BUILD_DIR)/board_hal.o $(BUILD_DIR)/rv32fs.o
 
 FORMAT_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/*.h \
                $(SRC_DIR)/isa/*/*.c $(SRC_DIR)/isa/*/*.h $(BOARD_DIR)/*/*.c)
 
-all: $(ELF) $(BIN) check-size
+all: $(ELF) $(BIN) check-size check-geom
 
 $(ELF): $(OBJS) $(BOARD_LDSCRIPT) $(SRC_DIR)/rv32nix.h
 	$(CC) $(ARCHFLAGS) $(LDFLAGS) -Wl,-T,$(BOARD_LDSCRIPT) \
@@ -116,6 +116,9 @@ check-size: $(ELF)
 		exit 1; \
 	fi
 
+check-geom: $(ELF)
+	@python3 test/check_geom.py --board=$(BOARD) $(ELF)
+
 $(BUILD_DIR)/%.o: $(ISA_DIR)/%.s | $(BUILD_DIR)
 	$(CC) $(ARCHFLAGS) -c $< -o $@
 
@@ -124,7 +127,8 @@ VPATH := $(SRC_DIR) $(ISA_DIR) $(BOARD_DIR)/$(BOARD)
 $(BUILD_DIR)/%.o: %.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/board_hal.o: $(BOARD_CSRC) $(SRC_DIR)/rv32ftl.h $(SRC_DIR)/config.h | $(BUILD_DIR)
+$(BUILD_DIR)/board_hal.o: $(BOARD_CSRC) $(SRC_DIR)/rv32ftl.h $(SRC_DIR)/config.h \
+	$(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h $(SRC_DIR)/kctx.h $(SRC_DIR)/isa.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/kernel.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
@@ -171,4 +175,4 @@ check-format:
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all run test ch32 release stack analyze size check-size format check-format clean
+.PHONY: all run test ch32 release stack analyze size check-size check-geom format check-format clean

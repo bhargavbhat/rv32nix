@@ -19,23 +19,23 @@ static inline void console_newline(void)
 }
 static inline void console_write_hex(uint32_t u)
 {
-    int shift = 28;
     if (u == 0)
     {
         hal_console_putc('0');
         return;
     }
-    while (shift > 0 && ((u >> shift) & 0x0Fu) == 0)
-        shift -= 4;
-    while (shift >= 0)
+    while ((u & 0xF0000000u) == 0)
+        u <<= 4;
+    do
     {
-        uint32_t d = (u >> shift) & 0x0Fu;
+        uint32_t d = u >> 28;
         hal_console_putc((char)(d < 10u ? '0' + d : 'a' + d - 10u));
-        shift -= 4;
+        u <<= 4;
     }
+    while (u != 0);
 }
 
 size_t strlen(const char *s);
 int str_cat(char *dst, int pos, int len, const char *src);
-void panic(const char *msg);
+void panic(void);
 void trap_handler(void);

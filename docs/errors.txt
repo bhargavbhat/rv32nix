@@ -1,0 +1,165 @@
+ERROR CODES
+===========
+
+Overview
+--------
+All kernel/syscall failures are returned as negative errno values from
+src/syscall.h. The shell/userland never prints per-reason text: every
+diagnostic or usage failure is the single raw console line "Exxx\r\n",
+where xxx is the absolute errno value as exactly three decimal digits
+(leading zeroes kept). Examples: ENOENT prints "E002", EFAULT "E014",
+EINVAL "E022", EROFS "E030". This file is the canonical list; keep it in
+sync with the enum in src/syscall.h and with the producers in
+src/kernel.c, src/rv32fs.c, src/process.c and src/userland.c.
+
+Formatting (userland)
+---------------------
+- u_error(int rc) in src/userland.c takes abs(rc), formats
+  1000 + abs(rc) with the shared udec() decimal formatter in
+  src/uhelp.c (no libgcc division), replaces the thousands digit with
+  'E', appends CR LF and raw-writes the 6 bytes to stdout
+  (sys_write(SYS_FD_STDOUT,...)). Raw stdout keeps diagnostics visible
+  even when the command's stdout is redirected or piped.
+- Callers pass the actual negative syscall return when one exists.
+  Synthetic values used by userland itself:
+    unknown command name (run_one)  -> -ENOENT (E002)
+    usage / syntax errors           -> -EINVAL (E022)
+      (wrong argc in applets, missing or operator redirection target)
+- There are no usage strings, no stderr text and no strerror table in
+  either image. QEMU trap pretty-printing is board HAL output only and
+  is not an Exxx diagnostic (see docs/kernel.txt).
+
+Code table (syscall.h enum, in numeric order)
+----------------------------------------------
+code  name          shell   meaning in rv32nix and principal producers
+----  ------------  ------  ------------------------------------------------
+2     ENOENT        E002    No such file or directory. Path walk finds no
+                            component/dir entry/device/mount (fs_walk,
+                            fs_dir_find, fs_get_inode, fs_dev_lookup);
+                            missing inode record (fs_load_inode);
+                            sys_chdir maps any resolution failure to
+                            -ENOENT. Also used synthetically for an
+                            unknown shell command.
+3     ESRCH         E003    No such process. proc_kill with out-of-range
+                            pid/sig or an UNUSED/ZOMBIE slot; proc_wait
+                            on an UNUSED slot. Shell: kill 9 4.
+5     EIO           E005    Input/output error. Media read/program/erase
+                            failure, malformed on-media record or inode
+                            (fs_page/fs_load_inode/fs_dir_find reject
+                            with -EIO), geometry/init failure mapped by
+                            rv32fs_init, missing DATA chunk on read,
+                            fs_rd/fs_emit seam failures. QEMU RAM media
+                            makes this rare outside injected faults.
+9     EBADF         E009    Bad file descriptor. fd not in 2..5 or slot
+                            not VALID (fd_open_state in sys_close,
+                            sys_lseek, sys_read, sys_write).
+14    EFAULT        E014    Bad address. str_ok fails (path NULL, longer
+                            than 28 chars, or not NUL-terminated within
+                            the bound), sys_read destination fails
+                            is_rw_ptr, or sys_spawn entry outside
+                            [_stext,_etext). Raised before any
+                            filesystem mutation. Buffer range checks are
+                            otherwise not performed (trusted userland).
+16    EBUSY         E016    Device or resource busy. sys_remove on a
+                            file with a valid non-device open fd in any
+                            process; umount of synthetic / or /dev.
+17    EEXIST        E017    File exists. mkdir/create destination name
+                            already present (fs_make), mv destination
+                            exists (other inode or other parent),
+                            rmdir on a non-empty directory.
+19    ENODEV        E019    No such device / inactive mount. fs_enter on
+                            an unmounted media mount; read/write of
+                            ttyS1 (pin 17); lseek on a device;
+                            cross-mount mv destination.
+20    ENOTDIR       E020    Not a directory. Path traversal continues
+                            through a regular file or a device node
+                            (extra component after a device, or a
+                            non-directory intermediate component) in
+                            fs_walk. Note: a final-component type
+                            mismatch (rm of a directory, rmdir of a
+                            file) is -EINVAL from rv32fs_find, not
+                            ENOTDIR.
+21    EISDIR        E021    Is a directory. Defined in syscall.h for ABI
+                            completeness but currently returned by no
+                            code path: the shell never prints E021 in
+                            the current tree (directory-as-file type
+                            mismatches return -EINVAL/E022, see above).
+22    EINVAL        E022    Invalid argument. Usage/syntax errors
+                            (synthetic, see Formatting); NULL/empty
+                            path where required; negative lengths;
+                            bad whence or out-of-range lseek target;
+                            type-filter mismatch in rv32fs_find
+                            (root/dev as FILE, device as DIR, file as
+                            DIR, dir as FILE); rmdir of root, /dev,
+                            cwd or mount root; mv of a mount root or
+                            into its own descendant; readdir/getcwd
+                            argument errors. Media geometry is validated
+                            at build time (test/check_geom.py ELF gate);
+                            the minimal runtime boot assert failure
+                            surfaces as the E005 panic, not EINVAL.
+28    ENOSPC        E028    No space left. sys_open with all four fd
+                            slots valid (checked before any create/
+                            truncate mutation); fs_emit finds no free
+                            record page; fs_alloc_inode finds no free
+                            inode id; write beyond the 1024 B max file
+                            size; proc_spawn with no free slot (no
+                            current shell caller).
+30    EROFS         E030    Read-only filesystem. Create/mkdir/append
+                            destination under synthetic / or /dev, or
+                            under a non-media parent (fs_walk
+                            want_parent and fs_select_node pass
+                            -EROFS to fs_enter; mount roots
+                            /home,/etc,/sd0 themselves are writable).
+36    ENAMETOOLONG  E036    File name too long. A path component longer
+                            than 7 chars (fs_walk), or a getcwd result
+                            that does not fit the caller's buffer.
+
+Codes never printed by the shell
+--------------------------------
+- RV32FTL_ERR_* (-1 IO, -2 RANGE, -3 READ_ONLY, -4 GEOMETRY, -5 FULL in
+  src/rv32ftl.h) are FTL-seam returns only. fs_rd16/fs_prog16/fs_erase
+  surface RV32FTL_ERR_RANGE for bad offsets; rv32fs.c maps media
+  failures to -EIO/-ENOSPC before anything reaches userland, so the
+  shell never prints E001/E003-from-FTL etc. for these.
+- Process exit/signal status (128 + signal for terminated processes,
+  SIGTSTP for stopped) is ps/wait state, not an error return.
+- Successful syscalls return >= 0 (fd number, byte count, new offset,
+  1/0 for readdir, or 0); readdir end-of-directory is 0, not an error.
+
+Per-syscall summary (which codes can surface)
+---------------------------------------------
+sys_open      EFAULT E028 E002 EROFS E017 E036 EIO E022 E030
+              (fs errors propagated; E028 before mutation on fd full)
+sys_close     EBADF
+sys_read      EFAULT EBADF ENODEV EIO (linked len=1 clone; see kernel.txt)
+sys_write     EINVAL EBADF ENODEV ENOSPC EIO EROFS
+sys_lseek     EBADF ENODEV EINVAL EIO (size lookup)
+sys_remove    EFAULT EINVAL (dir/root/dev type) E002 EBUSY EIO
+sys_rename    EFAULT E002 EINVAL E017 E019 EROFS EIO
+sys_stat      EINVAL E002 E036 EIO (FS layer; no kernel pointer checks)
+sys_readdir   EFAULT EINVAL + find codes EIO ENOENT
+sys_chdir     EFAULT; any resolution failure collapsed to E002
+sys_getcwd    EINVAL ENAMETOOLONG ENOENT (device cwd is also EINVAL)
+sys_mount     E002 (unknown/inactive name); / and /dev are
+              successful no-ops
+sys_umount    E002 EBUSY (for / and /dev)
+sys_mkdir     EFAULT EEXIST EROFS ENOSPC E036 EIO E002
+sys_rmdir     EFAULT EINVAL E002 EEXIST EIO
+sys_kill      ESRCH (bad pid/sig/slot)
+sys_spawn     EFAULT ENOSPC (sched/proc_spawn; no shell caller today)
+sys_wait      EINVAL ESRCH (no shell caller today)
+Applet usage errors (cp/rm/mv/mkdir/rmdir/kill/cat-on-raw-stdin)
+              E022 synthetic; unknown commands E002 synthetic.
+
+Invariants
+----------
+- Negative errno is the only error channel across the syscall seam;
+  userland applets print the forwarded code and return -1 to the shell,
+  which ignores applet return values.
+- Validation order matters and is observable: e.g. sys_open checks a
+  free fd slot before resolution so E028 leaves the filesystem
+  untouched; path str_ok failures are E014 even for otherwise-missing
+  paths.
+- Adding a code means: add it to the syscall.h enum, return it from the
+  producer, add a row here, and add/adjust a shell-level test expecting
+  the exact Exxx string. Do not add per-reason strings to userland.

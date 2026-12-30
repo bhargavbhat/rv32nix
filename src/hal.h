@@ -13,8 +13,6 @@ struct hal_ops
     void (*console_init)(void);
     void (*console_putc)(char c);
     int (*console_getc)(void);
-    uint32_t (*ticks)(void);
-    uint32_t quantum_ticks;
     void (*timer_enable)(void);
     int (*timer_irq)(uint32_t code);
     void (*gpio_configure)(int pin, int mode);
@@ -22,6 +20,9 @@ struct hal_ops
     int (*gpio_read)(int pin);
     int (*gpio_valid)(int pin);
 };
+
+void hal_trap_halt(void);
+void hal_panic(void);
 
 extern const struct hal_ops hal_ops;
 

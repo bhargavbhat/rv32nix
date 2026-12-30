@@ -3,14 +3,14 @@
 
 static int ubox_usage(void)
 {
-    uusage(u_arg(0));
+    u_error(-EINVAL);
     return -1;
 }
 
 static int ubox_simple(int argc, int cmd)
 {
     int rc;
-    if (argc < ((cmd == UBOX_MKDIR || cmd == UBOX_RMDIR) ? 2 : 3))
+    if (argc < (cmd >= UBOX_MKDIR ? 2 : 3))
         return ubox_usage();
     if (cmd == UBOX_MKDIR)
         rc = sys_mkdir(u_arg(1));
@@ -19,45 +19,30 @@ static int ubox_simple(int argc, int cmd)
     else
         rc = sys_rename(u_arg(1), u_arg(2));
     if (rc < 0)
-        u_error_path(rc);
+        u_error(rc);
     return rc;
 }
 
 static int ubox_echo(int argc)
 {
     int i;
-    const char *a;
-    if (argc > 1 && u_arg(1)[0] == '-' && u_arg(1)[1] == 'x' &&
-            u_arg(1)[2] == 0)
-    {
-        char ch;
-        static const char hex[] = "0123456789abcdef";
-        while (u_read_byte(-1, &ch) > 0)
-        {
-            unsigned int v = (unsigned int)(unsigned char)ch;
-            uctx.num_buf[0] = hex[v >> 4];
-            uctx.num_buf[1] = hex[v & 0x0Fu];
-            if (uout_write(uctx.num_buf, 2) < 0)
-                return -1;
-        }
-        if (unewline() < 0)
-            return -1;
-        return 0;
-    }
     for (i = 1; i < argc; i++)
     {
-        a = u_arg(i);
+        const char *a = u_arg(i);
+        int rc;
         if (i > 1)
             uspace();
-        if (uout_write(a, ulen(a)) < 0)
+        rc = uputs(a);
+        if (rc < 0)
         {
-            u_error(U_DIAG_NOT_AVAILABLE);
+            u_error(rc);
             return -1;
         }
     }
-    if (unewline() < 0)
+    i = unewline();
+    if (i < 0)
     {
-        u_error(U_DIAG_NOT_AVAILABLE);
+        u_error(i);
         return -1;
     }
     return 0;
@@ -65,26 +50,9 @@ static int ubox_echo(int argc)
 
 static int ubox_ls(int argc)
 {
-    int long_mode = 0;
-    int path_arg = 0;
     int index;
-    const char *path = "";
-    if (argc > 1)
-    {
-        const char *arg = u_arg(1);
-        if (arg[0] == '-' && arg[1] == 'l' && arg[2] == 0)
-        {
-            long_mode = 1;
-            if (argc > 2)
-                path_arg = 2;
-        }
-        else
-            path_arg = 1;
-    }
-    if (path_arg != 0)
-        path = u_arg(path_arg);
-    if (long_mode != 0 && path_arg != 0 &&
-            sys_stat(path, &uctx.tool.ls.st) == 0 &&
+    const char *path = argc > 1 ? u_arg(1) : "";
+    if (argc > 1 && sys_stat(path, &uctx.tool.ls.st) == 0 &&
             uctx.tool.ls.st.is_dir == 0)
     {
         put_u16(uctx.tool.ls.st.size);
@@ -100,82 +68,56 @@ static int ubox_ls(int argc)
         int is_dir;
         if (rc < 0)
         {
-            u_error(U_DIAG_NOT_FOUND);
+            u_error(rc);
             return rc;
         }
         if (rc == 0)
             break;
         is_dir = uctx.tool.ls.st.is_dir != 0;
-        if (long_mode != 0)
+        if (is_dir != 0)
         {
-            if (is_dir)
-                uputs("dir ");
-            else
-            {
-                put_u16(uctx.tool.ls.st.size);
-                uspace();
-            }
-        }
-        uputs(uctx.tool.ls.name);
-        if (is_dir)
+            uputs("dir ");
+            uputs(uctx.tool.ls.name);
             uputs("/");
-        if (long_mode != 0)
-            unewline();
+        }
         else
-            uputs("  ");
-    }
-    if (long_mode == 0)
+        {
+            put_u16(uctx.tool.ls.st.size);
+            uspace();
+            uputs(uctx.tool.ls.name);
+        }
         unewline();
+    }
     return 0;
 }
 
 static int ubox_cat(int argc)
 {
     int start = 1;
-    int number = 0;
-    int line = 0;
-    if (argc > 1 && scmp(u_arg(1), "-n") == 0)
-    {
-        number = 1;
-        start = 2;
-    }
     if (start >= argc && (int)uctx.in_fd == SYS_FD_STDIN)
         return ubox_usage();
-    for (;;)
+    do
     {
         int fd = -1;
         char ch = '\n';
-        int bol = 1;
         if (start < argc)
         {
             fd = sys_open(u_arg(start), SYS_O_READ);
             if (fd < 0)
-                u_error(U_DIAG_NOT_FOUND);
+                u_error(fd);
         }
         if (start >= argc || fd >= 0)
         {
             while (u_read_byte(fd, &ch) > 0)
-            {
-                if (number != 0 && bol != 0)
-                {
-                    line++;
-                    put_u16(line);
-                    uout_write("\t", 1);
-                    bol = 0;
-                }
                 uout_write(&ch, 1);
-                if (number != 0 && ch == '\n')
-                    bol = 1;
-            }
             if (ch != '\n')
                 unewline();
             if (fd >= 0)
                 sys_close(fd);
         }
         start++;
-        if (start >= argc)
-            break;
     }
+    while (start < argc);
     return 0;
 }
 
@@ -190,7 +132,7 @@ static int ubox_rm(int argc)
         int r = sys_remove(u_arg(i));
         if (r < 0)
         {
-            u_error(r == -EBUSY ? U_DIAG_BUSY : U_DIAG_NOT_FOUND);
+            u_error(r);
             rc = r;
         }
     }
@@ -208,12 +150,17 @@ __attribute__((noinline)) int ubox_main(int cmd, int argc)
         rc = sys_chdir(argc > 1 ? u_arg(1) : "/");
         if (rc < 0)
         {
-            u_error(U_DIAG_NOT_FOUND);
+            u_error(rc);
             return rc;
         }
         return 0;
     case UBOX_PWD:
-        sys_getcwd((char *)uctx.input_buffer, INPUT_LEN);
+        rc = sys_getcwd((char *)uctx.input_buffer, INPUT_LEN);
+        if (rc < 0)
+        {
+            u_error(rc);
+            return rc;
+        }
         uputs((char *)uctx.input_buffer);
         unewline();
         return 0;
@@ -229,8 +176,6 @@ __attribute__((noinline)) int ubox_main(int cmd, int argc)
         return ubox_rm(argc);
     case UBOX_MV:
         return ubox_simple(argc, UBOX_MV);
-    case UBOX_RENAME:
-        return ubox_simple(argc, UBOX_RENAME);
     case UBOX_MKDIR:
         return ubox_simple(argc, UBOX_MKDIR);
     case UBOX_RMDIR:
@@ -238,13 +183,12 @@ __attribute__((noinline)) int ubox_main(int cmd, int argc)
     case UBOX_MOUNT:
         rc = sys_mount(argc > 1 ? u_arg(1) : 0);
         if (rc < 0)
-            u_error(rc == -ENOENT ? U_DIAG_NOT_FOUND : U_DIAG_NOT_AVAILABLE);
+            u_error(rc);
         return rc;
     case UBOX_UMOUNT:
         rc = sys_umount(argc > 1 ? u_arg(1) : 0);
         if (rc < 0)
-            u_error(rc == -ENOENT ? U_DIAG_NOT_FOUND :
-                    (rc == -EBUSY ? U_DIAG_BUSY : U_DIAG_NOT_AVAILABLE));
+            u_error(rc);
         return rc;
     case UBOX_PS:
     {
@@ -272,7 +216,7 @@ __attribute__((noinline)) int ubox_main(int cmd, int argc)
         sig = u_arg(2)[0] - '0';
         rc = sys_kill(pid, sig);
         if (rc < 0)
-            u_error(U_DIAG_NOT_FOUND);
+            u_error(rc);
         return rc;
     }
     default:

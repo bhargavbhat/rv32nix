@@ -46,18 +46,23 @@ enum
     RV32FS_MAX_FILE_BYTES = 1024,
     RV32FS_HDR_BYTES = 8,
     RV32FS_RECORD_BYTES = 64,
+    RV32FS_RECORD_SHIFT = 6,
     RV32FS_PAYLOAD_BYTES = 56,
     RV32FS_DIR_SLOTS = 7,
     RV32FS_DIRENT_BYTES = 8
 };
+
+typedef char fs_record_pow2[((RV32FS_RECORD_BYTES & (RV32FS_RECORD_BYTES - 1)) == 0) ? 1 : -1];
+typedef char fs_dirent_pow2[((RV32FS_DIRENT_BYTES & (RV32FS_DIRENT_BYTES - 1)) == 0) ? 1 : -1];
+typedef char fs_record_shift_ok[((1 << RV32FS_RECORD_SHIFT) == RV32FS_RECORD_BYTES) ? 1 : -1];
+typedef char fs_record_layout_ok[((RV32FS_HDR_BYTES + RV32FS_PAYLOAD_BYTES) == RV32FS_RECORD_BYTES) ? 1 : -1];
+typedef char fs_dir_layout_ok[((RV32FS_DIRENT_BYTES * RV32FS_DIR_SLOTS) == RV32FS_PAYLOAD_BYTES) ? 1 : -1];
 
 enum
 {
     RV32FS_OPEN_BYTES = 3,
     RV32FS_OPEN_APPEND = 0x08,
     RV32FS_OPEN_DEVICE = 0x10,
-    RV32FS_OPEN_TTY = 0x20,
-    RV32FS_OPEN_ID_HI = 0x40,
     RV32FS_OPEN_VALID = 0x80,
     RV32FS_OPEN_OFFSET_MAX = 1024
 };
@@ -97,7 +102,6 @@ int rv32fs_node_local(int node);
 int rv32fs_make_node(int mount, int local);
 int rv32fs_is_dev(int node);
 int rv32fs_dev_pin(int node);
-int rv32fs_geom_chk(const struct rv32ftl_media *media);
 int rv32fs_init(void);
 int rv32fs_mount(const char *path);
 int rv32fs_umount(const char *path);
@@ -126,9 +130,8 @@ static __attribute__((always_inline)) inline void rv32fs_open_clear(uint8_t *ope
 static inline void rv32fs_open_set(uint8_t *open, uint16_t id, uint8_t flags)
 {
     open[0] = 0;
-    open[1] = (uint8_t)(id & 0xFFu);
-    open[2] = (uint8_t)((flags & 0xB8u) |
-                        ((id >> 8) != 0 ? RV32FS_OPEN_ID_HI : 0));
+    open[1] = (uint8_t)id;
+    open[2] = (uint8_t)(flags & 0x98u);
 }
 
 static inline int rv32fs_open_valid(const uint8_t *open)
@@ -136,15 +139,14 @@ static inline int rv32fs_open_valid(const uint8_t *open)
     return (open[2] & RV32FS_OPEN_VALID) != 0;
 }
 
-static __attribute__((always_inline)) inline uint16_t rv32fs_open_id(const uint8_t *open)
+static __attribute__((always_inline)) inline uint8_t rv32fs_open_id(const uint8_t *open)
 {
-    return (uint16_t)((uint16_t)open[1] |
-                      ((open[2] & RV32FS_OPEN_ID_HI) != 0 ? 0x100u : 0u));
+    return open[1];
 }
 
 static __attribute__((always_inline)) inline uint8_t rv32fs_open_flags(const uint8_t *open)
 {
-    return (uint8_t)(open[2] & 0x38u);
+    return (uint8_t)(open[2] & 0x18u);
 }
 
 static inline uint16_t rv32fs_open_offset(const uint8_t *open)

@@ -15,7 +15,7 @@ enum
 };
 
 static uint16_t fs_key(uint8_t kind,
-        uint8_t id, uint8_t idx)
+                       uint8_t id, uint8_t idx)
 {
     return (uint16_t)(((uint16_t)kind << 14) | ((uint16_t)id << 8) | idx);
 }
@@ -31,7 +31,7 @@ static const char *const fs_mount_names[4] =
 };
 
 static const char fs_dev_tail[] =
-    "ttyS0\0ttyS1\0stdin\0stdout\0stderr";
+    "ttyS0\0\0ttyS1\0\0stdin\0\0stdout\0stderr\0";
 
 __attribute__((noinline)) static int fs_mount_root(int mount)
 {
@@ -47,32 +47,24 @@ static const struct rv32ftl_media *fs_media(void)
 static void fs_dev_name(int i, char *out)
 {
     const char *s = fs_dev_tail;
-    char *p = out;
     if (i < RV32FS_DEV_COUNT)
     {
-        *p++ = 'g';
-        *p++ = 'p';
-        *p++ = 'i';
-        *p++ = 'o';
+        int n = 4;
+        out[0] = 'g';
+        out[1] = 'p';
+        out[2] = 'i';
+        out[3] = 'o';
         if (i >= 10)
         {
-            *p++ = '1';
+            out[n++] = '1';
             i -= 10;
         }
-        *p++ = (char)('0' + i);
-        *p = '\0';
+        out[n++] = (char)('0' + i);
+        out[n] = '\0';
         return;
     }
     i -= RV32FS_DEV_COUNT;
-    while (i-- > 0)
-    {
-        while (*s++ != '\0')
-        {
-        }
-    }
-    while ((*p++ = *s++) != '\0')
-    {
-    }
+    (void)str_cat(out, 0, 8, s + i * 7);
 }
 
 int rv32fs_node_mount(int node)
@@ -107,8 +99,6 @@ int rv32fs_dev_pin(int node)
 
 static int fs_active(int mount)
 {
-    if (mount < 0 || mount >= CFG_MAX_MOUNTS)
-        return 0;
     return (int)((kctx.fs_mounted >> (unsigned int)mount) & 1u);
 }
 
@@ -130,16 +120,12 @@ static int fs_enter(int mount, int err)
 static int fs_rd16(uint32_t off, uint16_t *v)
 {
     const struct rv32ftl_media *m = fs_media();
-    if (off > m->volume_bytes - 2u)
-        return RV32FTL_ERR_RANGE;
     return m->read16(m->context, off, v);
 }
 
 static __attribute__((noinline, noipa)) int fs_prog16(uint32_t off, uint16_t v)
 {
     const struct rv32ftl_media *m = fs_media();
-    if ((off & 1u) != 0 || off > m->volume_bytes - 2u)
-        return RV32FTL_ERR_RANGE;
     return m->program16(m->context, off, v);
 }
 
@@ -148,8 +134,6 @@ static int fs_erase(uint32_t page)
     const struct rv32ftl_media *m = fs_media();
     if (m->erase_block == 0)
         return 0;
-    if (page >= (m->volume_bytes >> 6))
-        return RV32FTL_ERR_RANGE;
     return m->erase_block(m->context, page);
 }
 
@@ -159,7 +143,6 @@ static int fs_page(uint16_t page)
     const struct rv32ftl_media *m = fs_media();
     uint32_t np = m->volume_bytes >> 6;
     uint16_t h[4];
-    uint16_t v;
     uint32_t base;
     uint8_t i;
     if ((uint32_t)page >= np)
@@ -171,17 +154,18 @@ static int fs_page(uint16_t page)
     if ((uint16_t)(h[0] & h[1] & h[2] & h[3]) == 0xFFFFu)
     {
         for (i = 8; i < RV32FS_RECORD_BYTES; i += 2)
-            if (m->read16(m->context, base + i, &v) != 0 || v != 0xFFFFu)
+            if (m->read16(m->context, base + i, &h[0]) != 0 ||
+                    h[0] != 0xFFFFu)
                 return 0;
         return 2;
     }
-    v = (uint16_t)(h[0] & 0xFF00u);
-    if ((uint8_t)h[0] != FS_COMMIT || h[3] != 0xFFFFu ||
-            (int)h[1] >= (int)np ||
-            (v != 0x4000u && v < 0x8000u) ||
-            (h[1] != 0 && v < 0xC000u))
+    if ((uint8_t)h[0] != FS_COMMIT || (int)h[1] >= (int)np)
         return 0;
-    w->key = (uint16_t)(v | (uint8_t)h[1]);
+    h[3] = (uint16_t)(h[0] & 0xFF00u);
+    if ((h[3] != 0x4000u && h[3] < 0x8000u) ||
+            (h[1] != 0 && h[3] < 0xC000u))
+        return 0;
+    w->key = (uint16_t)(h[3] | (uint8_t)h[1]);
     w->seq = h[2];
     return 1;
 }
@@ -228,7 +212,8 @@ static int fs_rd(uint32_t off, void *buf, uint32_t len)
     return 0;
 }
 
-static int fs_emit(uint16_t oldpage, uint16_t patch, const uint8_t *src)
+static int fs_emit(uint16_t oldpage, uint8_t off, uint8_t plen,
+                   const uint8_t *src)
 {
     struct rv32fs_work *w = &kctx.fs_work;
     uint16_t key = w->key;
@@ -263,15 +248,14 @@ static int fs_emit(uint16_t oldpage, uint16_t patch, const uint8_t *src)
     for (i = 0; i < RV32FS_PAYLOAD_BYTES; i += 2)
     {
         uint16_t word = 0;
-        uint32_t rel = (uint32_t)i - (uint32_t)(patch & 0xFFu);
-        uint32_t plen = (uint32_t)(patch >> 8);
+        uint32_t rel = (uint32_t)i - (uint32_t)off;
         if (oldpage != 0xFFFFu &&
                 fs_rd16(((uint32_t)oldpage << 6) + RV32FS_HDR_BYTES +
                         (uint32_t)i, &word) != 0)
             return -EIO;
-        if (rel < plen)
+        if (rel < (uint32_t)plen)
             word = (uint16_t)((word & 0xFF00u) | src[rel]);
-        if (rel + 1u < plen)
+        if (rel + 1u < (uint32_t)plen)
             word = (uint16_t)((word & 0x00FFu) | ((uint16_t)src[rel + 1u] << 8));
         if (fs_prog16(base + RV32FS_HDR_BYTES + (uint32_t)i, word) != 0)
             return -EIO;
@@ -295,7 +279,6 @@ static int fs_load_inode(uint8_t id)
             (unsigned int)(RV32FS_MAX_INODE - RV32FS_ROOT_INUM) ||
             (unsigned int)(type - RV32FS_INODE_FILE) >
             (unsigned int)(RV32FS_INODE_DIR - RV32FS_INODE_FILE) ||
-            w->u.inode.blocks != 0 || w->u.inode.spare != 0 ||
             w->u.inode.size >
             (uint16_t)((RV32FS_INODE_DIR - type) << 10))
         return -EIO;
@@ -309,7 +292,7 @@ static int fs_save_inode(uint8_t id)
     if (fs_scan(fs_key(FS_KIND_INODE, id, 0)) != 0)
         old = w->phys;
     w->key = fs_key(FS_KIND_INODE, id, 0);
-    return fs_emit(old, (uint16_t)(6u << 8), (const uint8_t *)&w->u.inode);
+    return fs_emit(old, 0, 4, (const uint8_t *)&w->u.inode);
 }
 
 static __attribute__((always_inline)) inline int fs_name_eq(const char *entry, const char *name)
@@ -326,22 +309,20 @@ static __attribute__((always_inline)) inline int fs_name_eq(const char *entry, c
     return 1;
 }
 
-static __attribute__((always_inline)) inline void fs_entry_fill(const char *name, uint8_t meta)
+__attribute__((noinline)) static void fs_entry_fill(const char *name, uint8_t meta)
 {
     struct rv32fs_work *w = &kctx.fs_work;
     int i;
-    int ended = name == 0;
     for (i = 0; i < 7; i++)
     {
         char c = 0;
-        if (ended == 0)
+        if (name != 0)
         {
-            c = name[i];
+            c = *name;
             if (c == '\0' || c == '/')
-            {
-                c = 0;
-                ended = 1;
-            }
+                name = 0;
+            else
+                name++;
         }
         w->u.entry.name[i] = c;
     }
@@ -370,8 +351,6 @@ static int fs_dir_find(uint8_t dir, const char *name, int sel)
             if (fs_rd(w->len, &w->u.entry, RV32FS_DIRENT_BYTES) != 0)
                 return -EIO;
             meta = w->u.entry.meta;
-            if (meta != 0 && ((meta & 0x80u) != 0 || (meta & 0x3Fu) == 0))
-                return -EIO;
             if (meta == 0)
             {
                 if (sel == FS_SEL_EMPTY)
@@ -401,16 +380,20 @@ static int fs_dir_find(uint8_t dir, const char *name, int sel)
     }
 }
 
-static int fs_dir_add(uint8_t dir, const char *name, uint8_t meta)
+static int fs_dir_emit(void)
 {
     struct rv32fs_work *w = &kctx.fs_work;
+    return fs_emit(w->phys, w->len, RV32FS_DIRENT_BYTES,
+                   (const uint8_t *)&w->u.entry);
+}
+
+__attribute__((noinline)) static int fs_dir_add(uint8_t dir, const char *name, uint8_t meta)
+{
     int rc = fs_dir_find(dir, 0, FS_SEL_EMPTY);
     if (rc < 0)
         return rc;
     fs_entry_fill(name, meta);
-    return fs_emit(w->phys,
-                   (uint16_t)(w->len | (RV32FS_DIRENT_BYTES << 8)),
-                   (const uint8_t *)&w->u.entry);
+    return fs_dir_emit();
 }
 
 static int fs_dir_remove(uint8_t dir, uint8_t inode)
@@ -423,32 +406,10 @@ static int fs_dir_remove(uint8_t dir, uint8_t inode)
         return rc < 0 ? rc : -ENOENT;
     page = w->phys;
     off = w->len;
+    w->phys = page;
+    w->len = off;
     fs_entry_fill(0, 0);
-    return fs_emit(page, (uint16_t)(off | (RV32FS_DIRENT_BYTES << 8)),
-                   (const uint8_t *)&w->u.entry);
-}
-
-static int fs_dir_index(uint8_t dir, int index, char *name, int name_len,
-                        struct sys_stat *st)
-{
-    struct rv32fs_work *w = &kctx.fs_work;
-    int rc = fs_dir_find(dir, 0, index);
-    if (rc <= 0)
-        return rc;
-    if (name != 0 && name_len > 0)
-        (void)str_cat(name, 0, name_len, w->u.entry.name);
-    if (st != 0)
-    {
-        st->size = 0;
-        st->is_dir = (uint8_t)((rc & FS_DIR_BIT) != 0);
-        if (st->is_dir == 0)
-        {
-            if (fs_load_inode((uint8_t)((unsigned int)rc & 0x3Fu)) != 0)
-                return -ENOENT;
-            st->size = w->u.inode.size;
-        }
-    }
-    return 1;
+    return fs_dir_emit();
 }
 
 static int fs_span_eq(const char *p, const char *s)
@@ -466,7 +427,7 @@ static int fs_span_eq(const char *p, const char *s)
 static __attribute__((always_inline)) inline int fs_mount_index(const char *p)
 {
     int m;
-    for (m = 1; m < 4; m++)
+    for (m = 0; m < 4; m++)
     {
         if (fs_span_eq(p, fs_mount_names[m]) != 0)
             return m;
@@ -486,17 +447,7 @@ static int fs_dev_lookup(const char *p, char *buf)
     return -ENOENT;
 }
 
-static int fs_select_node(int node)
-{
-    int mount = node >> RV32FS_MOUNT_SHIFT;
-    int rc;
-    if (node == RV32FS_DEV_DIR || rv32fs_is_dev(node) != 0)
-        return -EINVAL;
-    rc = fs_enter(mount, -EROFS);
-    if (rc != 0)
-        return rc;
-    return node & RV32FS_MOUNT_LOCAL_MASK;
-}
+static int fs_get_inode(int node);
 
 static int fs_walk(int cwd_node, const char *path, int want_parent,
                    const char **leaf)
@@ -528,49 +479,39 @@ static int fs_walk(int cwd_node, const char *path, int want_parent,
             return -ENAMETOOLONG;
         if (want_parent != 0 && *p == '\0')
         {
-            if (fs_span_eq(comp, ".") != 0 ||
-                    fs_span_eq(comp, "..") != 0)
+            if ((p - comp == 1 && comp[0] == '.') ||
+                    (p - comp == 2 && comp[0] == '.' && comp[1] == '.'))
                 return -EEXIST;
             rc = fs_enter(cur >> RV32FS_MOUNT_SHIFT, -EROFS);
             if (rc == 0)
                 *leaf = comp;
             return rc != 0 ? rc : cur;
         }
-        if (fs_span_eq(comp, ".") != 0)
+        if (p - comp == 1 && comp[0] == '.')
             continue;
-        if (fs_span_eq(comp, "..") != 0)
+        if (p - comp == 2 && comp[0] == '.' && comp[1] == '.')
         {
-            int local;
             if (cur == RV32FS_ROOT_NODE || cur == RV32FS_DEV_DIR)
             {
                 cur = RV32FS_ROOT_NODE;
                 continue;
             }
-            if (rv32fs_is_dev(cur) != 0)
-                return -ENOTDIR;
-            rc = fs_enter(cur >> RV32FS_MOUNT_SHIFT, -ENOTDIR);
-            if (rc != 0)
+            rc = fs_get_inode(cur);
+            if (rc < 0)
                 return rc;
-            local = cur & RV32FS_MOUNT_LOCAL_MASK;
-            if (local != fs_mount_root(cur >> RV32FS_MOUNT_SHIFT))
-            {
-                if (fs_load_inode((uint8_t)local) != 0)
-                    return -ENOENT;
-                local = w->u.inode.parent;
-            }
-            cur = (cur & ~RV32FS_MOUNT_LOCAL_MASK) | local;
+            cur = (cur & ~RV32FS_MOUNT_LOCAL_MASK) | w->u.inode.parent;
             continue;
         }
         if (cur == RV32FS_ROOT_NODE)
         {
-            if (fs_span_eq(comp, "dev") != 0)
+            rc = fs_mount_index(comp);
+            if (rc < 0)
+                return -ENOENT;
+            if (rc == 0)
             {
                 cur = RV32FS_DEV_DIR;
                 continue;
             }
-            rc = fs_mount_index(comp);
-            if (rc < 0)
-                return -ENOENT;
             if (fs_active(rc) == 0)
                 return -ENODEV;
             cur = (rc << RV32FS_MOUNT_SHIFT) | fs_mount_root(rc);
@@ -602,9 +543,14 @@ static int fs_walk(int cwd_node, const char *path, int want_parent,
 }
 static int fs_get_inode(int node)
 {
-    int local = fs_select_node(node);
-    if (local < 0)
-        return local;
+    int local;
+    int rc;
+    if (node == RV32FS_DEV_DIR || rv32fs_is_dev(node) != 0)
+        return -EINVAL;
+    rc = fs_enter(node >> RV32FS_MOUNT_SHIFT, -EROFS);
+    if (rc != 0)
+        return rc;
+    local = node & RV32FS_MOUNT_LOCAL_MASK;
     if (fs_load_inode((uint8_t)local) != 0)
         return -ENOENT;
     return local;
@@ -656,51 +602,35 @@ static int fs_erase_objects(uint8_t kind, uint8_t id)
     return 0;
 }
 
-static int fs_free_node(uint8_t local)
-{
-    int rc = fs_erase_objects(FS_KIND_DATA, local);
-    if (rc != 0)
-        return rc;
-    return fs_erase_objects(FS_KIND_INODE, local);
-}
-
 static int fs_make(int cwd_node, const char *path, uint8_t type)
 {
     struct rv32fs_work *w = &kctx.fs_work;
     const char *name;
-    int walk = fs_walk(cwd_node, path, 1, &name);
+    int rc = fs_walk(cwd_node, path, 1, &name);
+    uint8_t parent;
     int id;
-    int rc;
-    if (walk < 0)
-        return walk;
-    rc = fs_dir_find((uint8_t)(walk & RV32FS_MOUNT_LOCAL_MASK),
-                     name, FS_SEL_NAME);
     if (rc < 0)
         return rc;
+    parent = (uint8_t)(rc & RV32FS_MOUNT_LOCAL_MASK);
+    rc = fs_dir_find(parent, name, FS_SEL_NAME);
     if (rc != 0)
-        return -EEXIST;
+        return rc < 0 ? rc : -EEXIST;
     w->u.inode.size = 0;
     w->u.inode.type = type;
-    w->u.inode.parent = (uint8_t)(walk & RV32FS_MOUNT_LOCAL_MASK);
-    w->u.inode.blocks = 0;
-    w->u.inode.spare = 0;
+    w->u.inode.parent = parent;
     id = fs_alloc_inode();
     if (id < 0)
         return id;
     rc = fs_save_inode((uint8_t)id);
     if (rc == 0)
     {
-        rc = fs_dir_add((uint8_t)(walk & RV32FS_MOUNT_LOCAL_MASK),
-                        name,
-                        (uint8_t)(id |
-                                  (w->u.inode.type == RV32FS_INODE_DIR ?
-                                   FS_DIR_BIT : 0)));
+        rc = fs_dir_add(parent, name,
+                        (uint8_t)(id | (type == RV32FS_INODE_DIR ?
+                                        FS_DIR_BIT : 0)));
         if (rc != 0)
             (void)fs_erase_objects(FS_KIND_INODE, (uint8_t)id);
     }
-    if (rc != 0)
-        return rc;
-    return ((int)w->mount << RV32FS_MOUNT_SHIFT) | id;
+    return rc != 0 ? rc : (((int)w->mount << RV32FS_MOUNT_SHIFT) | id);
 }
 
 int rv32fs_create(int cwd_node, const char *path)
@@ -713,52 +643,47 @@ int rv32fs_mkdir(int cwd_node, const char *path)
     return fs_make(cwd_node, path, RV32FS_INODE_DIR);
 }
 
-int rv32fs_remove(int node)
+static int fs_detach(int local, uint8_t parent)
 {
-    struct rv32fs_work *w = &kctx.fs_work;
-    int local = fs_get_inode(node);
-    uint8_t parent;
-    int rc;
-    if (local < 0)
-        return local;
-    if (w->u.inode.type != RV32FS_INODE_FILE)
-        return -EISDIR;
-    parent = w->u.inode.parent;
-    rc = fs_dir_remove(parent, (uint8_t)local);
+    int rc = fs_dir_remove(parent, (uint8_t)local);
     if (rc != 0)
         return rc;
-    return fs_free_node((uint8_t)local);
+    rc = fs_erase_objects(FS_KIND_DATA, (uint8_t)local);
+    if (rc != 0)
+        return rc;
+    return fs_erase_objects(FS_KIND_INODE, (uint8_t)local);
+}
+
+__attribute__((noinline)) int rv32fs_remove(int node)
+{
+    struct rv32fs_work *w = &kctx.fs_work;
+    uint8_t local = (uint8_t)(node & RV32FS_MOUNT_LOCAL_MASK);
+    uint8_t parent = w->u.inode.parent;
+    return fs_detach(local, parent);
 }
 
 int rv32fs_rmdir(int cwd_node, const char *path)
 {
     struct rv32fs_work *w = &kctx.fs_work;
-    int id = fs_walk(cwd_node, path, 0, 0);
+    int id = rv32fs_find(cwd_node, path, RV32FS_DIR);
     int local;
     uint8_t parent;
     int rc;
     if (id < 0)
         return id;
     if (id == RV32FS_ROOT_NODE || id == RV32FS_DEV_DIR ||
-            id == cwd_node || rv32fs_is_dev(id) != 0)
+            id == cwd_node)
         return -EINVAL;
-    local = fs_get_inode(id);
-    if (local < 0)
-        return local;
+    local = id & RV32FS_MOUNT_LOCAL_MASK;
     if (local == fs_mount_root(w->mount))
         return -EINVAL;
-    if (w->u.inode.type != RV32FS_INODE_DIR)
-        return -ENOTDIR;
     parent = w->u.inode.parent;
     rc = fs_dir_find((uint8_t)local, 0, 0);
     if (rc < 0)
         return rc;
     if (rc != 0)
         return -EEXIST;
-    rc = fs_dir_remove(parent, (uint8_t)local);
-    if (rc != 0)
-        return rc;
-    return fs_free_node((uint8_t)local);
+    return fs_detach(local, parent);
 }
 
 __attribute__((noinline)) int rv32fs_rename_path(int cwd_node, int node, const char *newpath)
@@ -767,7 +692,7 @@ __attribute__((noinline)) int rv32fs_rename_path(int cwd_node, int node, const c
     const char *name;
     int local = fs_get_inode(node);
     int mount;
-    int parent;
+    uint8_t parent;
     uint8_t old_parent;
     uint8_t src_type;
     int rc;
@@ -781,7 +706,7 @@ __attribute__((noinline)) int rv32fs_rename_path(int cwd_node, int node, const c
     rc = fs_walk(cwd_node, newpath, 1, &name);
     if (rc < 0)
         return rc;
-    parent = rc & RV32FS_MOUNT_LOCAL_MASK;
+    parent = (uint8_t)(rc & RV32FS_MOUNT_LOCAL_MASK);
     if ((int)w->mount != mount)
         return -ENODEV;
     if (src_type == RV32FS_INODE_DIR)
@@ -800,96 +725,82 @@ __attribute__((noinline)) int rv32fs_rename_path(int cwd_node, int node, const c
         if (guard <= 0)
             return -EIO;
     }
-    rc = fs_dir_find((uint8_t)parent, name, FS_SEL_NAME);
+    rc = fs_dir_find(parent, name, FS_SEL_NAME);
     if (rc < 0)
         return rc;
     if (rc != 0)
     {
-        if ((rc & 0x3F) == local && parent == (int)old_parent)
+        if ((rc & 0x3F) == local && parent == old_parent)
             return 0;
         return -EEXIST;
     }
-    if (parent == (int)old_parent)
-    {
-        rc = fs_dir_find((uint8_t)parent, 0, fs_sel_inode(local));
-        if (rc <= 0)
-            return rc < 0 ? rc : -ENOENT;
-        fs_entry_fill(name, (uint8_t)rc);
-        return fs_emit(w->phys,
-                       (uint16_t)(w->len | (RV32FS_DIRENT_BYTES << 8)),
-                       (const uint8_t *)&w->u.entry);
-    }
-    rc = fs_dir_add((uint8_t)parent, name,
+    rc = fs_dir_remove(old_parent, (uint8_t)local);
+    if (rc != 0)
+        return rc;
+    rc = fs_dir_add(parent, name,
                     (uint8_t)(local |
                               (src_type == RV32FS_INODE_DIR ? FS_DIR_BIT : 0)));
     if (rc != 0)
         return rc;
-    rc = fs_dir_remove(old_parent, (uint8_t)local);
-    if (rc != 0)
-        return rc;
+    if (parent == old_parent)
+        return 0;
     if (fs_load_inode((uint8_t)local) != 0)
         return -EIO;
-    w->u.inode.parent = (uint8_t)parent;
+    w->u.inode.parent = parent;
     return fs_save_inode((uint8_t)local);
 }
-int rv32fs_truncate(int node)
+__attribute__((noinline)) int rv32fs_truncate(int node)
 {
     struct rv32fs_work *w = &kctx.fs_work;
-    int local = fs_get_inode(node);
-    int rc;
-    if (local < 0)
-        return local;
-    if (w->u.inode.type != RV32FS_INODE_FILE)
-        return -EINVAL;
-    rc = fs_erase_objects(FS_KIND_DATA, (uint8_t)local);
+    int local = node & RV32FS_MOUNT_LOCAL_MASK;
+    int rc = fs_erase_objects(FS_KIND_DATA, (uint8_t)local);
     if (rc != 0)
         return rc;
     w->u.inode.size = 0;
-    w->u.inode.blocks = 0;
     return fs_save_inode((uint8_t)local);
+}
+
+static void fs_chunk_pos(uint32_t start, uint8_t *idx, uint8_t *off)
+{
+    while (start >= RV32FS_PAYLOAD_BYTES)
+    {
+        start -= RV32FS_PAYLOAD_BYTES;
+        (*idx)++;
+    }
+    *off = (uint8_t)start;
 }
 
 int rv32fs_write_at(int node, int pos, const char *buf, int len)
 {
     struct rv32fs_work *w = &kctx.fs_work;
     int local = fs_get_inode(node);
+    const char *p = buf;
     uint32_t start;
     uint32_t end;
-    int left = len;
     uint8_t idx = 0;
     uint8_t off;
-    int rc;
     if (local < 0)
         return local;
-    if (len < 0 || (len > 0 && buf == 0))
-        return -EINVAL;
-    if (w->u.inode.type != RV32FS_INODE_FILE)
-        return -EINVAL;
     start = pos < 0 ? (uint32_t)w->u.inode.size : (uint32_t)pos;
     if (start > RV32FS_MAX_FILE_BYTES ||
-            (uint32_t)left > RV32FS_MAX_FILE_BYTES - start)
+            (uint32_t)len > RV32FS_MAX_FILE_BYTES - start)
         return -ENOSPC;
-    end = start + (uint32_t)left;
-    while (start >= RV32FS_PAYLOAD_BYTES)
-    {
-        start -= RV32FS_PAYLOAD_BYTES;
-        idx++;
-    }
-    off = (uint8_t)start;
-    while (left > 0)
+    end = start + (uint32_t)len;
+    fs_chunk_pos(start, &idx, &off);
+    while (len > 0)
     {
         uint8_t chunk = (uint8_t)(RV32FS_PAYLOAD_BYTES - off);
         uint16_t oldpage = 0xFFFFu;
-        if (chunk > (uint8_t)left)
-            chunk = (uint8_t)left;
+        int rc;
+        if (len < chunk)
+            chunk = (uint8_t)len;
         if (fs_scan(fs_key(FS_KIND_DATA, (uint8_t)local, idx)) != 0)
             oldpage = w->phys;
-        rc = fs_emit(oldpage, (uint16_t)(off | ((uint16_t)chunk << 8)),
-                     (const uint8_t *)buf);
+        rc = fs_emit(oldpage, off, chunk, (const uint8_t *)p);
         if (rc != 0)
             return rc;
-        buf += chunk;
-        left -= (int)chunk;
+        p += chunk;
+        len -= (int)chunk;
         off = (uint8_t)(off + chunk);
         if (off == RV32FS_PAYLOAD_BYTES)
         {
@@ -899,56 +810,41 @@ int rv32fs_write_at(int node, int pos, const char *buf, int len)
     }
     if (end > (uint32_t)w->u.inode.size)
     {
+        int rc;
         w->u.inode.size = (uint16_t)end;
         rc = fs_save_inode((uint8_t)local);
         if (rc != 0)
             return rc;
     }
-    return len;
+    return (int)(p - buf);
 }
 
 int rv32fs_read(int node, int pos, char *buf, int len)
 {
     struct rv32fs_work *w = &kctx.fs_work;
     int local = fs_get_inode(node);
-    uint32_t total = 0;
+    char *p = buf;
     uint32_t start;
     uint8_t idx = 0;
     uint8_t off;
-    uint8_t i;
     if (local < 0)
         return local;
-    if (pos < 0 || len < 0 || buf == 0)
-        return -EINVAL;
-    if (w->u.inode.type != RV32FS_INODE_FILE)
-        return -EINVAL;
     if ((uint32_t)pos >= (uint32_t)w->u.inode.size)
         return 0;
     if ((uint32_t)len > (uint32_t)w->u.inode.size - (uint32_t)pos)
         len = (int)((uint32_t)w->u.inode.size - (uint32_t)pos);
     start = (uint32_t)pos;
-    while (start >= RV32FS_PAYLOAD_BYTES)
-    {
-        start -= RV32FS_PAYLOAD_BYTES;
-        idx++;
-    }
-    off = (uint8_t)start;
-    while (total < (uint32_t)len)
+    fs_chunk_pos(start, &idx, &off);
+    while (len > 0)
     {
         uint8_t req = (uint8_t)(RV32FS_PAYLOAD_BYTES - off);
-        if (req > (uint8_t)((uint32_t)len - total))
-            req = (uint8_t)((uint32_t)len - total);
-        if (fs_scan(fs_key(FS_KIND_DATA, (uint8_t)local, idx)) != 0)
-        {
-            if (fs_rd(off, buf + total, req) != 0)
-                return -EIO;
-        }
-        else
-        {
-            for (i = 0; i < req; i++)
-                buf[total + (uint32_t)i] = '\0';
-        }
-        total += req;
+        if (len < req)
+            req = (uint8_t)len;
+        if (fs_scan(fs_key(FS_KIND_DATA, (uint8_t)local, idx)) == 0 ||
+                fs_rd(off, p, req) != 0)
+            return -EIO;
+        p += req;
+        len -= (int)req;
         off = (uint8_t)(off + req);
         if (off == RV32FS_PAYLOAD_BYTES)
         {
@@ -956,13 +852,13 @@ int rv32fs_read(int node, int pos, char *buf, int len)
             idx++;
         }
     }
-    return (int)total;
+    return (int)(p - buf);
 }
 
 int rv32fs_readdir(int dir_node, int index, char *name, int name_len,
                    struct sys_stat *st)
 {
-    if (name == 0 || name_len <= 0 || index < 0)
+    if (index < 0)
         return -EINVAL;
     if (st != 0)
     {
@@ -999,12 +895,29 @@ int rv32fs_readdir(int dir_node, int index, char *name, int name_len,
     if (rv32fs_is_dev(dir_node) != 0)
         return -EINVAL;
     {
+        struct rv32fs_work *w = &kctx.fs_work;
         int mount = dir_node >> RV32FS_MOUNT_SHIFT;
         int rc = fs_enter(mount, -EINVAL);
         if (rc != 0)
             return rc;
-        return fs_dir_index((uint8_t)(dir_node & RV32FS_MOUNT_LOCAL_MASK),
-                            index, name, name_len, st);
+        rc = fs_dir_find((uint8_t)(dir_node & RV32FS_MOUNT_LOCAL_MASK),
+                         0, index);
+        if (rc <= 0)
+            return rc;
+        if (name != 0 && name_len > 0)
+            (void)str_cat(name, 0, name_len, w->u.entry.name);
+        if (st != 0)
+        {
+            st->size = 0;
+            st->is_dir = (uint8_t)((rc & FS_DIR_BIT) != 0);
+            if (st->is_dir == 0)
+            {
+                if (fs_load_inode((uint8_t)((unsigned int)rc & 0x3Fu)) != 0)
+                    return -ENOENT;
+                st->size = w->u.inode.size;
+            }
+        }
+        return 1;
     }
 }
 
@@ -1030,8 +943,6 @@ int rv32fs_getcwd(int cwd_node, char *buf, int len)
     int cur;
     int mount;
     int rc;
-    if (buf == 0 || len <= 0)
-        return -EINVAL;
     buf[0] = '\0';
     if (cwd_node == RV32FS_ROOT_NODE)
     {
@@ -1074,11 +985,7 @@ int rv32fs_getcwd(int cwd_node, char *buf, int len)
     start = fs_prepend(buf, start, fs_mount_names[mount]);
     if (start < 0)
         return -ENAMETOOLONG;
-    {
-        int i;
-        for (i = 0; start + i < len; i++)
-            buf[i] = buf[start + i];
-    }
+    (void)str_cat(buf, 0, len, &buf[start]);
     return 0;
 }
 
@@ -1092,20 +999,18 @@ int rv32fs_size(int node)
 
 int rv32fs_stat_path(int cwd_node, const char *path, struct sys_stat *st)
 {
-    int id;
-    if (st == 0 || path == 0)
-        return -EINVAL;
-    id = rv32fs_find(cwd_node, path, RV32FS_ANY);
+    int id = rv32fs_find(cwd_node, path, RV32FS_ANY);
     if (id < 0)
         return id;
     st->size = 0;
-    st->is_dir = 0;
-    if (id == RV32FS_ROOT_NODE || id == RV32FS_DEV_DIR)
-        st->is_dir = 1;
-    else if (rv32fs_is_dev(id) == 0)
+    st->is_dir = (uint8_t)(id == RV32FS_ROOT_NODE ||
+                           id == RV32FS_DEV_DIR);
+    if (id != RV32FS_ROOT_NODE && id != RV32FS_DEV_DIR &&
+            rv32fs_is_dev(id) == 0)
     {
         st->size = kctx.fs_work.u.inode.size;
-        st->is_dir = kctx.fs_work.u.inode.type == RV32FS_INODE_DIR ? 1 : 0;
+        st->is_dir = (uint8_t)(kctx.fs_work.u.inode.type ==
+                               RV32FS_INODE_DIR);
     }
     return 0;
 }
@@ -1126,12 +1031,12 @@ static int fs_init_media(int which, int roots)
     int np;
     int blank = 1;
     int r;
+    uint16_t seq = 0;
+    uint8_t cursor = 0;
     w->mount = (uint8_t)(which != 0 ? RV32FS_MOUNT_SD0 : RV32FS_MOUNT_HOME);
     m = fs_media();
     if (m->init != 0 && m->init(m->context) != RV32FTL_OK)
         return -EIO;
-    kctx.fs_seq[which] = 0;
-    kctx.fs_cursor[which] = 0;
     np = (int)(m->volume_bytes >> 6);
     for (page = 0; page < np; page++)
     {
@@ -1141,12 +1046,14 @@ static int fs_init_media(int which, int roots)
         blank = 0;
         if (st != 1)
             continue;
-        if (w->seq >= kctx.fs_seq[which])
+        if (w->seq >= seq)
         {
-            kctx.fs_seq[which] = w->seq;
-            kctx.fs_cursor[which] = (uint8_t)page;
+            seq = w->seq;
+            cursor = (uint8_t)page;
         }
     }
+    kctx.fs_seq[which] = seq;
+    kctx.fs_cursor[which] = cursor;
     if (fs_scan(0x4000u) != 0)
     {
         if (fs_super_ok() == 0)
@@ -1164,40 +1071,18 @@ static int fs_init_media(int which, int roots)
         return -EIO;
     w->key = 0x4000u;
     w->u.word = 0x31534656u;
-    if (fs_emit(0xFFFFu, (uint16_t)(4u << 8),
-                (const uint8_t *)&w->u.word) != 0)
+    if (fs_emit(0xFFFFu, 0, 4, (const uint8_t *)&w->u.word) != 0)
         return -EIO;
     for (r = 1; r <= roots; r++)
     {
         w->u.inode.size = 0;
         w->u.inode.type = RV32FS_INODE_DIR;
         w->u.inode.parent = (uint8_t)r;
-        w->u.inode.blocks = 0;
-        w->u.inode.spare = 0;
         if (fs_save_inode((uint8_t)r) != 0)
             return -EIO;
     }
     return 0;
 }
-static int fs_mount_lookup(const char *path)
-{
-    const char *p = path;
-    int len = 0;
-    if (path == 0 || path[0] == '\0')
-        return -1;
-    if (p[0] == '/')
-        p++;
-    if (p[0] == '\0')
-        return RV32FS_MOUNT_ROOT;
-    while (p[len] != '\0' && p[len] != '/')
-        len++;
-    if (p[len] == '/' && p[len + 1] != '\0')
-        return -1;
-    if (fs_span_eq(p, "dev") != 0)
-        return RV32FS_MOUNT_DEV;
-    return fs_mount_index(p);
-}
-
 static void fs_unmount_one(int mount)
 {
     int i;
@@ -1211,69 +1096,79 @@ static void fs_unmount_one(int mount)
 }
 
 
-int rv32fs_mount(const char *path)
-{
-    int mount;
-    if (path == 0 || path[0] == '\0')
-    {
-        kctx.fs_mounted = (uint8_t)(kctx.fs_mounted | 0x0Eu);
-        return 0;
-    }
-    mount = fs_mount_lookup(path);
-    if (mount < 0)
-        return -ENOENT;
-    if (mount == RV32FS_MOUNT_ROOT || mount == RV32FS_MOUNT_DEV)
-        return 0;
-    if (fs_media_mount(mount) == 0)
-        return -ENOENT;
-    kctx.fs_mounted = (uint8_t)(kctx.fs_mounted |
-                                (uint8_t)(1u << (unsigned int)mount));
-    return 0;
-}
-
-int rv32fs_umount(const char *path)
+static int fs_mount_op(const char *path, int unmount)
 {
     int mount;
     int m;
     if (path == 0 || path[0] == '\0')
     {
-        for (m = RV32FS_MOUNT_HOME; m <= RV32FS_MOUNT_SD0; m++)
-            fs_unmount_one(m);
+        if (unmount == 0)
+            kctx.fs_mounted = (uint8_t)(kctx.fs_mounted | 0x0Eu);
+        else
+        {
+            for (m = RV32FS_MOUNT_HOME; m <= RV32FS_MOUNT_SD0; m++)
+                fs_unmount_one(m);
+        }
         return 0;
     }
-    mount = fs_mount_lookup(path);
+    {
+        const char *p = path;
+        if (p[0] == '/')
+            p++;
+        if (p[0] == '\0')
+            mount = RV32FS_MOUNT_ROOT;
+        else
+        {
+            mount = fs_mount_index(p);
+            if (mount >= 0)
+            {
+                while (*p != '\0' && *p != '/')
+                    p++;
+                if (p[0] == '/' && p[1] != '\0')
+                    mount = -1;
+                else if (mount == 0)
+                    mount = RV32FS_MOUNT_DEV;
+            }
+        }
+    }
     if (mount < 0)
         return -ENOENT;
     if (mount == RV32FS_MOUNT_ROOT || mount == RV32FS_MOUNT_DEV)
-        return -EBUSY;
+        return unmount != 0 ? -EBUSY : 0;
     if (fs_media_mount(mount) == 0)
         return -ENOENT;
-    fs_unmount_one(mount);
+    if (unmount != 0)
+        fs_unmount_one(mount);
+    else
+        kctx.fs_mounted = (uint8_t)(kctx.fs_mounted |
+                                    (uint8_t)(1u << (unsigned int)mount));
     return 0;
 }
 
-__attribute__((noinline))
-int rv32fs_geom_chk(const struct rv32ftl_media *media)
+int rv32fs_mount(const char *path)
 {
-    if (media == 0)
-        return -EINVAL;
-    if (media->read16 == 0 || media->program16 == 0 ||
-            media->record_size != RV32FS_RECORD_BYTES ||
-            media->program_unit != 2u ||
-            media->record_shift != 6u ||
-            media->erased_byte != 0xFFu ||
-            (uint32_t)(media->rww - RV32FTL_RWW_SAFE) > 1u)
-        return -EINVAL;
+    return fs_mount_op(path, 0);
+}
+
+int rv32fs_umount(const char *path)
+{
+    return fs_mount_op(path, 1);
+}
+
+static int fs_geom_min(const struct rv32ftl_media *media)
+{
+    if (media->read16 == 0 || media->program16 == 0)
+        return -1;
     if (media->volume_bytes < 128u || media->volume_bytes > 8192u ||
             (media->volume_bytes & (media->volume_bytes - 1u)) != 0)
-        return -EINVAL;
+        return -1;
     return 0;
 }
 
 int rv32fs_init(void)
 {
-    if (rv32fs_geom_chk(&rv32fs_media) != 0 ||
-            rv32fs_geom_chk(&rv32sd_media) != 0)
+    if (fs_geom_min(&rv32fs_media) != 0 ||
+            fs_geom_min(&rv32sd_media) != 0)
         return -EIO;
     if (fs_init_media(0, 2) != 0)
         return -EIO;

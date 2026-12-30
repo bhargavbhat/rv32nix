@@ -68,10 +68,13 @@ static void ch32_console_init(void)
                    ((uint32_t)CH32_GPIO_MODE_MASK << (CH32_USART1_RX_PIN * CH32_GPIO_PIN_BITS)))) |
                 ((uint32_t)CH32_GPIO_MODE_AF_PP_50MHZ << (CH32_USART1_TX_PIN * CH32_GPIO_PIN_BITS)) |
                 ((uint32_t)CH32_GPIO_MODE_IN_FLOATING << (CH32_USART1_RX_PIN * CH32_GPIO_PIN_BITS));
-    *ch32_reg16(CH32_USART1_BASE, CH32_USART_BRR) =
-        (uint16_t)((CH32_SYSCLK_HZ + CH32_UART_BAUD / 2u) / CH32_UART_BAUD);
-    *ch32_reg16(CH32_USART1_BASE, CH32_USART_CTLR1) =
-        CH32_USART_CTLR1_UE | CH32_USART_CTLR1_TE | CH32_USART_CTLR1_RE;
+    {
+        volatile uint16_t *usart = ch32_reg16(CH32_USART1_BASE, 0);
+        usart[CH32_USART_BRR] =
+            (uint16_t)((CH32_SYSCLK_HZ + CH32_UART_BAUD / 2u) / CH32_UART_BAUD);
+        usart[CH32_USART_CTLR1] =
+            CH32_USART_CTLR1_UE | CH32_USART_CTLR1_TE | CH32_USART_CTLR1_RE;
+    }
 }
 static void ch32_console_putc(char c)
 {
@@ -107,32 +110,19 @@ static const uint32_t CH32_PFIC_IENR0_WORD = 0x100u / 4u;
 static const uint32_t CH32_PFIC_IPRR0_WORD = 0x280u / 4u;
 static const uint32_t CH32_SYSTICK_IRQN = 12u;
 static const uint32_t CH32_SYSTICK_CODE = 12u;
-static uint32_t ch32_tick_now(void)
-{
-    if ((kctx.hal_state[1] & CH32_FLAG_STARTED) == 0)
-    {
-        *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CTLR) = 0;
-        *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CNT) = 0;
-        *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CMP) = CH32_STK_PERIOD - 1u;
-        *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CTLR) =
-            CH32_STK_STE | CH32_STK_STRE;
-        kctx.hal_state[1] |= CH32_FLAG_STARTED;
-    }
-    if ((kctx.hal_state[1] & CH32_FLAG_IRQ) == 0 &&
-            (*ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_SR) & CH32_STK_FLAG_BITS) != 0)
-        kctx.hal_state[0] += CH32_STK_PERIOD;
-    return kctx.hal_state[0] + *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CNT);
-}
-static uint32_t ch32_ticks(void)
-{
-    return ch32_tick_now();
-}
 static void ch32_timer_enable(void)
 {
-    (void)ch32_tick_now();
+    volatile uint32_t *stk = ch32_reg32(CH32_SYSTICK_BASE, 0);
+    if ((kctx.hal_state[1] & CH32_FLAG_STARTED) == 0)
+    {
+        stk[CH32_STK_CTLR] = 0;
+        stk[CH32_STK_CNT] = 0;
+        stk[CH32_STK_CMP] = CH32_STK_PERIOD - 1u;
+        stk[CH32_STK_CTLR] = CH32_STK_STE | CH32_STK_STRE;
+        kctx.hal_state[1] |= CH32_FLAG_STARTED;
+    }
     kctx.hal_state[1] |= CH32_FLAG_IRQ;
-    *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_CTLR) =
-        CH32_STK_STE | CH32_STK_STIE | CH32_STK_STRE;
+    stk[CH32_STK_CTLR] = CH32_STK_STE | CH32_STK_STIE | CH32_STK_STRE;
     *ch32_reg32(CH32_PFIC_BASE, CH32_PFIC_IENR0_WORD) |= 1u << CH32_SYSTICK_IRQN;
     __asm__ volatile("csrs mie, %0" ::"r"(CH32_MIE_STIE));
     __asm__ volatile("csrs mstatus, 0x08");
@@ -178,31 +168,30 @@ static int ch32_gpio_valid(int pin)
 static void ch32_gpio_configure(int pin, int mode)
 {
     uint32_t loc = ch32_pin_loc(pin);
+    uint32_t base;
     uint32_t bit;
-    volatile uint32_t *cfg;
     uint32_t shift;
     uint32_t nibble;
+    volatile uint32_t *cfg;
     if (loc == 0)
         return;
+    base = loc & ~0xFFu;
     bit = loc & 0xFFu;
     shift = (bit & CH32_GPIO_PIN_MASK) * CH32_GPIO_PIN_BITS;
-    cfg = ch32_reg32(loc & ~0xFFu, bit < CH32_GPIO_PINS_PER_CFG
-                     ? CH32_GPIO_CFGLR : CH32_GPIO_CFGHR);
+    cfg = (volatile uint32_t *)(uintptr_t)(base + ((bit & 8u) ? 4u : 0u));
     if (mode == GPIO_OUTPUT)
-    {
         nibble = CH32_GPIO_MODE_OUT_PP_50MHZ;
-    }
     else if (mode == GPIO_INPUT_PULLUP)
     {
         nibble = CH32_GPIO_MODE_IN_PULLUPDOWN;
-        *ch32_reg32(loc & ~0xFFu, CH32_GPIO_BSHR) = 1u << bit;
+        *(volatile uint32_t *)(uintptr_t)(base + 16u) = 1u << bit;
     }
     else
-    {
         nibble = CH32_GPIO_MODE_IN_FLOATING;
-    }
-    *cfg = (*cfg & ~((uint32_t)CH32_GPIO_MODE_MASK << shift)) | (nibble << shift);
+    *cfg = (*cfg & ~((uint32_t)CH32_GPIO_MODE_MASK << shift)) |
+           (nibble << shift);
 }
+
 static void ch32_gpio_write(int pin, int value)
 {
     uint32_t loc = ch32_pin_loc(pin);
@@ -221,13 +210,25 @@ static int ch32_gpio_read(int pin)
     return (int)((*ch32_reg32(loc & ~0xFFu, CH32_GPIO_INDR) >> (loc & 0xFFu)) & 1u);
 }
 
+void hal_trap_halt(void)
+{
+    for (;;)
+    {
+    }
+}
+
+void hal_panic(void)
+{
+    for (;;)
+    {
+    }
+}
+
 const struct hal_ops hal_ops =
 {
     .console_init = ch32_console_init,
     .console_putc = ch32_console_putc,
     .console_getc = ch32_console_getc,
-    .ticks = ch32_ticks,
-    .quantum_ticks = HAL_QUANTUM_MS * 6000u,
     .timer_enable = ch32_timer_enable,
     .timer_irq = ch32_timer_irq,
     .gpio_configure = ch32_gpio_configure,
@@ -344,10 +345,10 @@ static int ch32_storage_erase(const void *context, uint32_t erase_index)
 const struct rv32ftl_media rv32fs_media =
 {
     .volume_bytes = 1024u,
-    .record_size = 64u,
-    .program_unit = 2u,
-    .record_shift = 6u,
-    .erased_byte = 0xFFu,
+    .record_size = RV32FS_RECORD_BYTES,
+    .program_unit = RV32FTL_PROGRAM_UNIT,
+    .record_shift = RV32FS_RECORD_SHIFT,
+    .erased_byte = RV32FTL_ERASED_BYTE,
     .rww = RV32FTL_RWW_NONE,
     .context = &_storage_start,
     .init = 0,
@@ -359,10 +360,10 @@ const struct rv32ftl_media rv32fs_media =
 const struct rv32ftl_media rv32sd_media =
 {
     .volume_bytes = 1024u,
-    .record_size = 64u,
-    .program_unit = 2u,
-    .record_shift = 6u,
-    .erased_byte = 0xFFu,
+    .record_size = RV32FS_RECORD_BYTES,
+    .program_unit = RV32FTL_PROGRAM_UNIT,
+    .record_shift = RV32FS_RECORD_SHIFT,
+    .erased_byte = RV32FTL_ERASED_BYTE,
     .rww = RV32FTL_RWW_NONE,
     .context = &_sd_start,
     .init = 0,

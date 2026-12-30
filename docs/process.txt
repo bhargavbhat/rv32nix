@@ -21,12 +21,12 @@ src/isa.h          ISA seam; src/isa/riscv/ has RISC-V asm and isa_impl.h
 Constants
 ---------
 MAX_PROCS           = 2     pid 0 shell/fg + pid 1 background slot
-SHELL_STACK_SIZE    = 264   pid 0 shell stack in uctx.shell_stack
+SHELL_STACK_SIZE    = 212   pid 0 shell stack in uctx.shell_stack
 PROC_STACK_SIZE     = 24    background stack size (pid 1)
 BG_STACK_COUNT      = 1     background stack slots in uctx.bg_stack
 PROC_MAX_FDS        = 4     open-file slots per process (fds 2..5)
-SHELL_ARGS          = 5     max stored words per stage
-INPUT_LEN           = 32    line buffer (max 31 stored chars + NUL)
+SHELL_ARGS          = 3     max stored words per stage (command + 2 args)
+INPUT_LEN           = 24    line buffer (max 23 stored chars + NUL)
 NAME_LEN            = 8     name buffer (7 chars + NUL)
 PATH_LEN            = 28    max syscall path string length
 ISA_STACK_ALIGN     = 4     stack alignment (words)
@@ -40,42 +40,39 @@ Signals (syscall.h): 0 SIGHUP, 1 SIGINT, 2 SIGQUIT, 3 SIGKILL, 4 SIGTERM,
 
 Memory layout (verified by tests)
 ---------------------------------
-U region (408 B, link region proc_ram; QEMU 0x80008000, CH32 0x20000000):
-  struct uctx (408 B, .ubss):
-    +0x000 shell_stack[66]        264 B, pid 0 shell stack
-    +0x108 bg_stack[1][6]          24 B, pid 1 background stack
-    +0x120 input_buffer[32]        32 B, line/argv token storage
-    +0x140 arg_off[5]               5 B, command word offsets
-    +0x145 num_buf[4]               4 B, decimal/hex output scratch
-    +0x149 input_len, esc, in_fd, out_fd, in_ring, out_ring (6 B)
-    +0x14f ring_pos[2], ring_len[2], cmd_argc, cmd_stage, cmd_delim (7 B)
-    +0x156 padding                  2 B
-    +0x158 tool union              32 B, active-applet scratch
-    +0x178 pipe_ring[2][16]        32 B, alternating pipeline rings
+U region (320 B, link region proc_ram; QEMU 0x80008000, CH32 0x20000000):
+  struct uctx (320 B, .ubss):
+    +0x000 shell_stack[53]        212 B, pid 0 shell stack
+    +0x0d4 bg_stack[1][6]          24 B, pid 1 background stack
+    +0x0ec input_buffer[24]        24 B, line/argv token storage
+    +0x104 arg_off[3]               3 B, command word offsets
+    +0x107 input_len, in_fd, out_fd, ring_pos[2], ring_len[2],
+          cmd_argc, cmd_stage, cmd_delim (10 B); +0x111 padding (1 B)
+    +0x112 tool union              12 B, active-applet scratch
+    +0x11e pipe_ring[2][16]        32 B, alternating pipeline rings
+    +0x13e padding (2 B) to +0x140
   Writable syscall buffers start at input_buffer; stacks are validated
   separately by proc_stack_ok() and are not part of the global rw range.
 
-K region (256 B capacity in linker, 232 B linked usage; QEMU 0x80008680,
+K region (160 B capacity, 152 B linked usage; QEMU 0x80008680,
 CH32 0x20000680):
-  +0x000 istack                 136 B, NOLOAD interrupt stack
-  +0x088 fs_media_cur             4 B, static pointer in .bss
-  +0x08c kctx                    92 B (0x8000870c..0x80008768):
-    +0x00 hal pointer             4 B
-    +0x04 hal_state[2]            8 B (QEMU packed GPIO nibbles; CH32
+  +0x000 istack                 76 B, NOLOAD interrupt stack
+  +0x04c kctx                    76 B (0x800086cc..0x80008718):
+    +0x00 hal_state[2]            8 B (QEMU packed GPIO nibbles; CH32
                                        accumulated tick/flag state)
-    +0x0c volatile irq_count      4 B
-    +0x10 procs[2]               16 B (8 B PCB each)
-    +0x20 open_state[2][4][3]    24 B (3 B per fd slot)
-    +0x38 need_sched              1 B
-    +0x39 current_pid             1 B
-    +0x3a fs_mounted              1 B (bitmask)
-    +0x3b fg_pid                  1 B (foreground pid for console input)
-    +0x3c fs_work                20 B (FS scalar workspace + inode/dirent/word)
-    +0x50 fs_seq[2]               8 B (per-media 16-bit sequences)
-    +0x58 fs_cursor[2]            2 B (per-media round-robin page cursors)
-    +0x5a padding                 2 B to 92 B
-  `_bss_start == _istack_top`; `.bss` = 4 B fs_media_cur + 92 B kctx = 96 B;
-  linked SRAM = .ubss 408 + .bss 96 + .istack 136 = 640 B.
+    +0x08 procs[2]               16 B (8 B PCB each)
+    +0x18 open_state[2][4][3]    24 B (3 B per fd slot)
+    +0x30 need_sched              1 B
+    +0x31 current_pid             1 B
+    +0x32 fs_mounted              1 B (bitmask)
+    +0x33 fg_pid                  1 B (foreground pid for console input)
+    +0x34 fs_work                16 B (key16, phys16, seq16, len8, mount8,
+                                       union inode6/dirent8/word4 padded 8)
+    +0x44 fs_seq[2]               4 B (per-media 16-bit sequences)
+    +0x48 fs_cursor[2]            2 B (per-media round-robin page cursors)
+    +0x4a volatile irq_count      2 B
+  `_bss_start == _istack_top`; `.bss` = 76 B kctx;
+  linked SRAM = .ubss 320 + .bss 76 + .istack 76 = 472 B.
   Linker regions assert exact placement; start.s zeroes .bss and .proc_bss.
 
 Process control block
@@ -87,38 +84,39 @@ struct proc {            // 8-byte PCB, 2 per kctx.procs = 16 B
     uint8_t blocked;     // blocked signal mask (KILL/CONT bypass it)
     uint8_t state;       // PROC_*
     uint8_t status;      // exit status (ZOMBIE) / signal (STOPPED)
-    uint8_t parent;      // parent pid, 0xFF = none
+    uint8_t parent;      // legacy layout field; parent SIGCHLD notification removed
 };
 Field offsets: cwd@0, sp4@2, pending@3, blocked@4, state@5, status@6,
 parent@7.
 
 Signals (fixed actions only, no user handler table):
   HUP/INT/QUIT/KILL/TERM terminate: state ZOMBIE, status 128 + signal.
-  TSTP stops: state STOPPED, status SIGTSTP, raises SIGCHLD on live parent.
+  TSTP stops: state STOPPED, status SIGTSTP.
   CONT resumes a stopped slot (clears CONT/TSTP pending bits, state READY).
+  Parent SIGCHLD generation was removed with the unused spawn/wait path;
+  the parent byte remains for PCB layout compatibility.
   KILL and CONT bypass the blocked mask; others are masked while blocked.
   Delivery processes terminate signals first and uses else-if for TSTP, so
   if both are pending in one delivery the process becomes ZOMBIE, not STOPPED.
   proc_set_state() clears kctx.fg_pid to 0 when a process becomes ZOMBIE and
   fg_pid == current_pid; a background zombie leaves fg_pid unchanged.
-  SIGCHLD is raised on a live parent when a child stops/exits; CHLD is a
-  fixed notify bit and is cleared on delivery. No priorities, sleep queues,
-  alarm timers, process groups, or core dumps.
+  CHLD remains a fixed pending notification bit and is cleared on delivery.
+  No priorities, sleep queues, alarm timers, process groups, or core dumps.
 
 Stack mapping
 -------------
 proc_stack_base(pid) is &uctx.shell_stack[0] for pid 0 and
-&uctx.bg_stack[pid - 1][0] for pid 1; size is SHELL_STACK_SIZE (264) or
+&uctx.bg_stack[pid - 1][0] for pid 1; size is SHELL_STACK_SIZE (212) or
 PROC_STACK_SIZE (24). sp4 is a byte offset/4 from that base; compile-time
 asserts check sizes/alignment and that offsets fit uint8_t (<=255 words).
 No firmware stack sampling or instrumentation is linked. Static test-time
 estimates (objdump frames + call graph, including __riscv_save/restore
-helper prologues) are currently main 200/264 B and trap 92/136 B on both
-QEMU and CH32 ELFs. QEMU runtime probes are GDB-only: test_runtime_probes
+helper prologues) are currently main 204/212 B; trap 56/76 B QEMU and
+44/76 B CH32. QEMU runtime probes are GDB-only: test_runtime_probes
 paints unused shell stack below current SP and the idle interrupt stack with
-0xA5 markers while halted, runs shell workloads (ls -l /dev, file write/read/
+0xA5 markers while halted, runs shell workloads (ls /dev, file write/read/
 remove, 3-stage pipeline, ps, ls/mkdir/rmdir, GPIO write/read) and reports
-high-water shell 180/264 B and interrupt stack 84/136 B (trap frame 64 B).
+high-water shell 184/212 B and interrupt stack 52/76 B (trap frame 40 B).
 CH32 remains compile/link-verified only; runtime safety relies on the
 physical SRAM edges on CH32, linker region asserts, keep-small frames, and
 the static gates. Static estimates remain the conservative budget check.
@@ -127,10 +125,10 @@ Process lifecycle
 -----------------
 proc_init(int root_cwd):
   start.s zeroes .bss (including kctx) at boot; loops slots 0..MAX_PROCS-1
-  setting sp4 from stack size in 4-byte words, cwd=root_cwd, parent=0xFF.
-  Sets procs[0].state=RUNNING, current_pid=0, fg_pid=0, need_sched=0.
-  Pending, blocked, status, open_state, fs state and hal_state stay zero
-  from BSS.
+  setting sp4 from stack size in 4-byte words and cwd=root_cwd. Sets
+  procs[0].state=RUNNING, current_pid=0, fg_pid=0, need_sched=0.
+  Pending, blocked, status, parent, open_state, fs state and hal_state stay
+  zero from BSS.
 
 proc_spawn(void (*entry)(void)):
   scans slots 1..MAX_PROCS-1 for UNUSED; isa_ctx_init writes the initial
@@ -142,12 +140,13 @@ proc_spawn(void (*entry)(void)):
 
 proc_set_state(struct proc *p, state, status):
   stores state/status; if state == ZOMBIE && fg_pid == current_pid, clears
-  fg_pid to 0; raises SIGCHLD as a pending bit on a live parent. Called by
-  proc_exit and sched signal delivery.
+  fg_pid to 0. Called by proc_exit (when linked) and sched signal delivery.
 
 proc_exit(int status):
   proc_set_state(current, ZOMBIE, status), then loops sched(1) in place.
-  The slot remains ZOMBIE until reaped.
+  The slot remains ZOMBIE until reaped; placed in the
+  .text.isa_proc_trampoline section so it and isa_proc_trampoline are GC'd
+  together when sys_spawn/proc_spawn are unreferenced (current linked image).
 
 proc_wait(int pid):
   validates pid and that procs[pid].parent == current_pid (-EINVAL), then
@@ -187,7 +186,9 @@ void sched(int force):
        SIGKILL bypasses blocked; SIGCONT bypasses blocked and is consumed.
   3. Loop:
      - Promote every STOPPED slot with pending CONT to READY (clearing
-       CONT and TSTP pending bits).
+       CONT and TSTP pending bits) via the noinline leaf helper
+       proc_resume(struct proc *p), called for each slot from the loop;
+       this deduplicates the per-slot promotion code without a stack frame.
      - If !force && !need_sched: return without switching.
      - Round-robin next slots prev_pid+1 .. prev_pid+MAX_PROCS (mod 2) for
        the first slot in READY. If next == cur (current slot selected again),
@@ -212,8 +213,11 @@ Yield/preemption points:
   proc_kill(fg_pid, SIGTSTP), then sched(1); control bytes are not stored in
   the caller's buffer. The interactive shell runs as fg_pid 0 and normal
   line editing still receives all other bytes.
-- Every sys_* entry calls sched(0), letting a pending timer-IRQ flag or
-  signal trigger a switch at syscall boundaries.
+- Active console/file I/O syscalls sys_read and sys_write call sched(0);
+  metadata syscalls (open, close, stat, readdir, chdir, mount, umount,
+  mkdir, rmdir, rename, remove, getcwd, kill, lseek) no longer embed a
+  scheduling point, so a pending timer-IRQ flag/signal is delivered at the
+  next I/O/yield/exit point.
 - sys_yield() calls sched(1).
 - proc_exit loops sched(1) after marking the slot ZOMBIE.
 - Timer interrupts only increment kctx.irq_count and set need_sched=1;
@@ -222,19 +226,22 @@ Yield/preemption points:
 
 Timer interrupts (1 ms HAL quantum)
 -----------------------------------
-hal_ops exposes ticks(), quantum_ticks, timer_enable() (NULL = no timer)
-and timer_irq(code). hal.c binds kctx.hal=&hal_ops and invokes
-console_init + timer_enable if present. Current sched() does not poll a
-quantum: it uses need_sched set by timer_irq (and force from signals/yield/
-exit). quantum_ticks is board descriptor metadata:
+hal_ops exposes timer_enable() (may be NULL) and timer_irq(code); ticks()
+and quantum_ticks were removed as unused. hal.c calls hal_ops.console_init + timer_enable directly (link-time HAL, no runtime kctx.hal pointer). Current sched() does not
+poll a quantum: it uses need_sched set by timer_irq (and force from signals/
+yield/exit):
   QEMU: CLINT mtimecmp = mtime + 10000*HAL_QUANTUM_MS (10 MHz, 1 ms),
         MTIP cause code 7; timer_irq rearms and returns 1; timer_enable
-        sets mie.MTIE and mstatus.MIE bit; ticks() reads mcycle.
+        sets mie.MTIE and mstatus.MIE bit.
   CH32: SysTick clocked at HCLK/8 (48 MHz/8 = 6 MHz), CMP=5999; PFIC IRQ
-        12; ch32_timer_irq adds 6000 to hal_state[0], clears SysTick SR
-        and PFIC pending, returns 1; ticks() = hal_state[0] + CNT. This
-        backend is compile/link-verified only, not hardware-run.
-Traps run on the separate 136 B istack (mscratch swap in trap.s with
+        12; timer_irq adds 6000 to hal_state[0], clears SysTick SR and
+        PFIC pending, returns 1. This backend is compile/link-verified only,
+        not hardware-run.
+Trap diagnostics are board-provided via hal_trap_halt(): QEMU prints
+"T:<cause hex> <mepc hex> <mtval hex>\r\n"; CH32 halts silently. Board
+panic output is hal_panic(): QEMU prints "E005\r\n" on fs-init failure,
+CH32 halts silently. Core has no shared trap/panic formatting code.
+Traps run on the separate 76 B istack (mscratch swap in trap.s with
 lower-bound check against _istack_bottom); traps never grow a process
 stack.
 
@@ -248,14 +255,14 @@ Limitations and extension points
   checks are code-only (see docs/kernel.txt): ro pointers must be text/
   rodata or uctx; rw pointers must be uctx from input_buffer or the current
   process's own stack; kctx/K are never valid.
-- Stacks are small (shell 264 B, background 24 B), both 4-byte aligned and
+- Stacks are small (shell 212 B, background 24 B), both 4-byte aligned and
   at most 255 words so sp4 fits uint8_t. -msave-restore helpers use 4..12
   extra bytes and are accounted for in static estimates.
-- Two process slots are retained. Four-slot evaluation within the 640 B
+- Two process slots are retained. Four-slot evaluation within the 480 B
   SRAM budget: MAX_PROCS=4 / BG_STACK_COUNT=3 adds 48 B background stack
-  to U (408 -> 456 B, over its 408 B capacity) and adds 16 B procs plus
-  24 B open_state to kctx (92 -> 132 B), making K 136 + 4 + 132 = 272 B
-  (over its 256 B capacity); total linked SRAM would be 728 B > 640 B.
+  to U (320 -> 368 B, over its 320 B capacity) and adds 16 B procs plus
+  24 B open_state to kctx (76 -> 116 B), making K 76 + 116 = 192 B
+  (over its 160 B capacity); total linked SRAM would be 560 B > 480 B.
   Increasing slots therefore requires resizing/redesigning SRAM regions,
   not just changing MAX_PROCS; slot count stays 2.
 - Signals are fixed-action only; no handlers, priorities, sleep queues,

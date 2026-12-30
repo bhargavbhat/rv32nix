@@ -6,16 +6,7 @@
 struct uctx uctx __attribute__((section(".ubss")));
 
 static const char applet_names[] =
-    "echo\0cd\0pwd\0ls\0cat\0cp\0rm\0mv\0rename\0mkdir\0rmdir\0mount\0umount\0ps\0kill\0";
-
-static const char *const u_diag_text[] =
-{
-    "not found",
-    "not available",
-    "busy",
-    "exists",
-    "invalid op"
-};
+    "echo\0cd\0pwd\0ls\0cat\0cp\0rm\0mv\0mkdir\0rmdir\0mount\0umount\0ps\0kill\0";
 
 int ulen(const char *s)
 {
@@ -25,7 +16,7 @@ int ulen(const char *s)
     return n;
 }
 
-__attribute__((noinline)) int scmp(const char *a, const char *b)
+int scmp(const char *a, const char *b)
 {
     while (*a != '\0' && *a == *b)
     {
@@ -37,7 +28,7 @@ __attribute__((noinline)) int scmp(const char *a, const char *b)
 
 char *u_arg(int index)
 {
-    if (index < 0 || index >= (int)uctx.cmd_argc)
+    if ((unsigned int)index >= (unsigned int)uctx.cmd_argc)
         return 0;
     return &uctx.input_buffer[uctx.arg_off[index]];
 }
@@ -47,48 +38,15 @@ static void uraw_write(const char *s, int len)
     sys_write(SYS_FD_STDOUT, s, len);
 }
 
-__attribute__((noinline)) static void uraw_newline(void)
+void u_error(int rc)
 {
-    uraw_write("\r\n", 2);
-}
-
-static void uraw_line(const char *s)
-{
-    uraw_write(s, ulen(s));
-    uraw_newline();
-}
-
-void u_error(enum u_diag diag)
-{
-    uraw_line(u_diag_text[diag]);
-}
-
-void u_error_path(int rc)
-{
-    u_error(rc == -EEXIST ? U_DIAG_EXISTS :
-            (rc == -EROFS ? U_DIAG_NOT_AVAILABLE : U_DIAG_NOT_FOUND));
-}
-
-void uusage(const char *cmd)
-{
-    uraw_write("usage: ", 7);
-    if (cmd != 0)
-        uraw_write(cmd, ulen(cmd));
-    uraw_newline();
-}
-
-int uin_read(char *buf, int len)
-{
-    if (uctx.in_fd == UFD_RING)
-    {
-        int bank = (int)((uctx.cmd_stage - 1u) & 1u);
-        uint8_t *ring = uctx.pipe_ring[bank];
-        int n = 0;
-        while (n < len && uctx.ring_pos[bank] < uctx.ring_len[bank])
-            buf[n++] = (char)ring[uctx.ring_pos[bank]++];
-        return n;
-    }
-    return sys_read((int)uctx.in_fd, buf, len);
+    char buf[6];
+    int code = rc < 0 ? -rc : rc;
+    (void)udec(1000 + code, buf);
+    buf[0] = 'E';
+    buf[4] = '\r';
+    buf[5] = '\n';
+    uraw_write(buf, 6);
 }
 
 int uout_write(const char *buf, int len)
@@ -105,14 +63,26 @@ int uout_write(const char *buf, int len)
     return sys_write((int)uctx.out_fd, buf, len);
 }
 
-__attribute__((noinline)) int u_read_byte(int fd, char *ch)
+int u_read_byte(int fd, char *ch)
 {
-    return fd < 0 ? uin_read(ch, 1) : sys_read(fd, ch, 1);
+    if (fd >= 0)
+        return sys_read(fd, ch, 1);
+    if (uctx.in_fd == UFD_RING)
+    {
+        int bank = (int)((uctx.cmd_stage - 1u) & 1u);
+        if (uctx.ring_pos[bank] < uctx.ring_len[bank])
+        {
+            *ch = (char)uctx.pipe_ring[bank][uctx.ring_pos[bank]++];
+            return 1;
+        }
+        return 0;
+    }
+    return sys_read((int)uctx.in_fd, ch, 1);
 }
 
-void uputs(const char *s)
+int uputs(const char *s)
 {
-    uout_write(s, ulen(s));
+    return uout_write(s, ulen(s));
 }
 
 int unewline(void)
@@ -125,12 +95,9 @@ void uspace(void)
     uout_write(" ", 1);
 }
 
-__attribute__((noinline)) static void print_prompt(void)
+static void print_prompt(void)
 {
-    uputs("root@rv32nix:");
-    sys_getcwd((char *)uctx.input_buffer, INPUT_LEN);
-    uputs((char *)uctx.input_buffer);
-    uputs("# ");
+    uputs("#");
 }
 
 static int run_one(int argc)
@@ -143,7 +110,7 @@ static int run_one(int argc)
             return ubox_main(i, argc);
         name += ulen(name) + 1;
     }
-    u_error(U_DIAG_INVALID_OP);
+    u_error(-ENOENT);
     return -1;
 }
 
@@ -184,8 +151,8 @@ static void parse_stage(void)
 {
     char *p = &uctx.input_buffer[uctx.input_len];
     char *tok;
-    int argc = 0;
-    int delim = LEX_END;
+    uctx.cmd_argc = 0;
+    uctx.cmd_delim = LEX_END;
     uctx.in_fd = UFD_NONE;
     uctx.out_fd = UFD_NONE;
     for (;;)
@@ -193,31 +160,34 @@ static void parse_stage(void)
         tok = u_token(&p);
         if (tok == 0)
             break;
-        if (tok[1] == 0 && (tok[0] == '<' || tok[0] == '>' ||
-                            tok[0] == '|'))
+        if ((tok[1] == 0 && (tok[0] == '<' || tok[0] == '>' ||
+                             tok[0] == '|')) ||
+                (tok[0] == '>' && tok[1] == '>' && tok[2] == 0))
         {
             char op = tok[0];
+            int append = tok[1] == '>';
             char *fname;
             int fd;
             if (op == '|')
             {
-                delim = LEX_PIPE;
+                uctx.cmd_delim = LEX_PIPE;
                 break;
             }
             fname = u_token(&p);
             if (fname == 0 || fname[0] == '<' || fname[0] == '>' ||
                     fname[0] == '|')
             {
-                uusage(argc > 0 ? &uctx.input_buffer[uctx.arg_off[0]] : 0);
-                delim = LEX_ERR;
+                u_error(-EINVAL);
+                uctx.cmd_delim = LEX_ERR;
                 break;
             }
             fd = sys_open(fname, op == '<' ? SYS_O_READ :
-                          (SYS_O_WRITE | SYS_O_CREATE | SYS_O_TRUNC));
+                          (SYS_O_WRITE | SYS_O_CREATE |
+                           (append != 0 ? SYS_O_APPEND : SYS_O_TRUNC)));
             if (fd < 0)
             {
-                u_error(fd == -EROFS ? U_DIAG_NOT_AVAILABLE : U_DIAG_NOT_FOUND);
-                delim = LEX_ERR;
+                u_error(fd);
+                uctx.cmd_delim = LEX_ERR;
                 break;
             }
             {
@@ -227,15 +197,13 @@ static void parse_stage(void)
                 *slot = (uint8_t)fd;
             }
         }
-        else if (argc < SHELL_MAX_ARGS)
+        else if (uctx.cmd_argc < SHELL_MAX_ARGS)
         {
-            uctx.arg_off[argc] = (uint8_t)(tok - uctx.input_buffer);
-            argc++;
+            uctx.arg_off[uctx.cmd_argc] = (uint8_t)(tok - uctx.input_buffer);
+            uctx.cmd_argc++;
         }
     }
     uctx.input_len = (uint8_t)(p - uctx.input_buffer);
-    uctx.cmd_argc = (uint8_t)argc;
-    uctx.cmd_delim = (uint8_t)delim;
 }
 static void close_redirs(void)
 {
@@ -247,30 +215,12 @@ static void close_redirs(void)
 
 static void stage_prepare(void)
 {
-    uctx.esc = 0;
     if (uctx.in_fd == UFD_NONE)
-    {
-        if (uctx.cmd_stage == 0)
-            uctx.in_fd = SYS_FD_STDIN;
-        else
-        {
-            uctx.in_fd = UFD_RING;
-        }
-    }
+        uctx.in_fd = (uint8_t)(uctx.cmd_stage == 0 ? SYS_FD_STDIN :
+                               UFD_RING);
     if (uctx.out_fd == UFD_NONE)
-    {
-        if (uctx.cmd_delim == LEX_PIPE)
-        {
-            uctx.out_fd = UFD_RING;
-            uctx.ring_len[(uint8_t)(uctx.cmd_stage & 1u)] = 0;
-        }
-        else
-            uctx.out_fd = SYS_FD_STDOUT;
-    }
-    else if (uctx.cmd_delim == LEX_PIPE)
-        uctx.ring_len[(uint8_t)(uctx.cmd_stage & 1u)] = 0;
-    if (uctx.in_fd == UFD_RING)
-        uctx.ring_pos[(uint8_t)((uctx.cmd_stage - 1u) & 1u)] = 0;
+        uctx.out_fd = (uint8_t)(uctx.cmd_delim == LEX_PIPE ? UFD_RING :
+                                SYS_FD_STDOUT);
 }
 
 static void stage_cleanup(void)
@@ -283,13 +233,8 @@ static void stage_cleanup(void)
 __attribute__((noinline)) static void shell_reset(void)
 {
     uctx.input_len = 0;
-    uctx.esc = 0;
     uctx.in_fd = SYS_FD_STDIN;
     uctx.out_fd = SYS_FD_STDOUT;
-    uctx.ring_pos[0] = 0;
-    uctx.ring_pos[1] = 0;
-    uctx.ring_len[0] = 0;
-    uctx.ring_len[1] = 0;
 }
 
 static void run_line(void)
@@ -297,6 +242,9 @@ static void run_line(void)
     uctx.cmd_stage = 0;
     for (;;)
     {
+        uint8_t bank = (uint8_t)(uctx.cmd_stage & 1u);
+        uctx.ring_pos[bank] = 0;
+        uctx.ring_len[bank] = 0;
         parse_stage();
         if (uctx.cmd_delim == LEX_ERR)
         {
@@ -312,20 +260,11 @@ static void run_line(void)
         else
             close_redirs();
         if (uctx.cmd_delim == LEX_PIPE)
-        {
-            if (uctx.cmd_argc == 0)
-                uctx.ring_len[(uint8_t)(uctx.cmd_stage & 1u)] = 0;
             uctx.cmd_stage++;
-        }
         else
             break;
     }
     shell_reset();
-}
-
-static int shell_getc(void)
-{
-    return sys_read(SYS_FD_STDIN, &uctx.num_buf[0], 1);
 }
 
 void userland_run(void)
@@ -335,34 +274,20 @@ void userland_run(void)
     for (;;)
     {
         int c;
-        if (shell_getc() <= 0)
+        if (sys_read(SYS_FD_STDIN, (char *)uctx.tool.buf, 1) <= 0)
             continue;
-        c = (unsigned char)uctx.num_buf[0];
-        if (uctx.esc != 0)
-        {
-            if (uctx.esc == 1)
-                uctx.esc = c == '[' || c == 'O' ? 2 : 0;
-            else if (c == 27)
-                uctx.esc = 1;
-            else if ((unsigned)(c - 0x40) < 0x3F)
-                uctx.esc = 0;
-            continue;
-        }
-        if (c == 27)
-        {
-            uctx.esc = 1;
-            continue;
-        }
+        c = (unsigned char)uctx.tool.buf[0];
         if (c == '\r' || c == '\n')
         {
-            uraw_newline();
+            unewline();
             uctx.input_buffer[uctx.input_len] = '\0';
             if (uctx.input_len > 0)
             {
                 uctx.input_len = 0;
                 run_line();
             }
-            shell_reset();
+            else
+                shell_reset();
             print_prompt();
         }
         else if (c == 8 || c == 127)
@@ -377,7 +302,7 @@ void userland_run(void)
         else if ((unsigned)(c - 32) < 95 && uctx.input_len < INPUT_LEN - 1)
         {
             uctx.input_buffer[uctx.input_len++] = (char)c;
-            uraw_write(&uctx.num_buf[0], 1);
+            uraw_write((char *)uctx.tool.buf, 1);
         }
     }
 }

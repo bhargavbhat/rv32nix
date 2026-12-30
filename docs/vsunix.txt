@@ -3,12 +3,12 @@ RV32NIX VS UNIX V6, V7 AND 2.11BSD
 
 Scope
 -----
-"Today" means the current rv32nix tree: RV32EC+Zicsr kernel with a 640 B
-total linked two-region SRAM layout (static 96 B .bss + 408 B U region +
-136 B interrupt stack), 2 process slots, fixed-action signals, a 384-check
-QEMU/GDB/CH32 suite (metrics, validation, gates, scheduler, runtime probes),
-and CH32V003 compile/link support (12,280 B text; QEMU 12,100 B text; 12 KiB
-gate and 640 B SRAM gate). Historical columns describe the
+"Today" means the current rv32nix tree: RV32EC+Zicsr kernel with a 472 B
+total linked two-region SRAM layout (static 76 B .bss + 320 B U region +
+76 B interrupt stack), 2 process slots, fixed-action signals, a "#" prompt,
+a 396-check QEMU/GDB/CH32 suite (metrics, validation, gates, scheduler,
+runtime probes), and CH32V003 compile/link support (9,208 B text; QEMU
+9,164 B text; 9 KiB gate and 480 B SRAM gate). Historical columns describe the
 classic PDP-11 releases: UNIX V6 (1975), UNIX V7 (1979) and 2.11BSD
 (1991/1992, with later patch levels). This is a feature overview, not a
 POSIX compliance audit; "Partial" means limited or non-standard support.
@@ -32,7 +32,8 @@ True compute preemption      No                   Yes                Yes        
 Process slots                Fixed 2 (1 shell +   Dynamic process    Dynamic process    Dynamic process
                              1 background)        table, fork        table, fork        table, fork/vfork
 Process creation             sys_spawn(entry)     fork/exec/wait     fork/exec/wait     fork/vfork/execve/
-                             only, no argv/fork                      execve, env        wait3/wait4
+                             source only (GC'd);                     execve, env        wait3/wait4
+                             no argv/fork
 Process control              exit/wait/zombie/    exit/wait/zombie   exit/wait/zombie   exit/wait/zombie,
                              stop/continue;       no job control     no job control     sessions, pgrp,
                              no fork/exec                                                job control, rlimit
@@ -47,9 +48,9 @@ SIGSTOP/SIGCONT/job control  TSTP/CONT bits;      No                 No         
                              Ctrl+C/Ctrl+Z map
                              to INT/TSTP; no
                              fg/bg shell cmds
-SIGCHLD/SIGALRM              CHLD exists; no      No / Yes           No / Yes           Yes / Yes
+SIGCHLD/SIGALRM              CHLD bit only; no    No / Yes           No / Yes           Yes / Yes
 Ptrace/debugger               No (QEMU gdbstub)    No                 ptrace             ptrace, adb
-Multi-user accounts          No (cosmetic root@  Yes; /etc/passwd  Yes; /etc/passwd  Yes; shadow passwd,
+Multi-user accounts          No ("#" prompt      Yes; /etc/passwd  Yes; /etc/passwd  Yes; shadow passwd,
                              prompt, no login)   login/getty        login/getty        accounts, login
 UID/GID, file permissions    No                   Yes (9-bit mode)   Yes (9-bit mode)   Yes (+ quotas)
 Setuid / chroot              No                   Setuid yes         Setuid yes         Yes (+ chroot)
@@ -64,7 +65,7 @@ FS size                      64 B records = 8 B   hierarchy, mount   larger file
                              path; 7 dirents/record; inode ids 1..63 per media
 Directories                  Persistent dirs under  mkdir/rmdir, full  mkdir/rmdir, full  Full hierarchy,
                              /home /etc /sd0,        hierarchy          hierarchy          . and .., rename
-                             mkdir/rmdir/rename;
+                             mkdir/rmdir/mv (rename);
                              synthetic / and /dev
 Hard links / symlinks        No / No              Yes / No           Yes / No           Yes / Yes
 unlink/rename/stat/utimes    Yes / Yes / Yes /    unlink only        unlink, stat       unlink, rename,
@@ -73,7 +74,8 @@ Open files per process       4 file slots (2..5)  20 files           20 files   
                              + console fds (0/1)  per process        per process        flock/select
 Seek/append/truncate         sys_lseek SET/CUR/   lseek; append via  lseek; append,     lseek, truncate,
                              END; open TRUNC and  offset; truncate    O_TRUNC            ftruncate, append
-                             persistent O_APPEND
+                             persistent O_APPEND;
+                             shell >> append
 Pipes / FIFOs                Sequential stages    Pipes yes / no     Pipes yes / no     Pipes/FIFOs yes
                              via alternating      FIFOs no           FIFOs no           FIFOs yes
                              16 B rings; no FIFO
@@ -99,13 +101,13 @@ Loadable/ELF binaries        No (static kernel +  a.out overlay      a.out      
                              built-in applets)
 mmap/shared memory           No                   No                 No                 Shared text; no
                                                                                         mmap (PDP-11)
-Shell                        Tiny tokenizer; 15   Thompson sh:       Bourne sh: vars,   sh + csh: job control,
+Shell                        Tiny tokenizer; 14   Thompson sh:       Bourne sh: vars,   sh + csh: job control,
                              command names; < >   pipes, "", &        control flow, env  scripts, functions
-                             | sequential pipes;  background; no     redirection, no    aliases, history
-                             >> and ; are literal job control         job control        (csh)
-                             words; no vars/env/
+                             >> | sequential      background; no     redirection, no    aliases, history
+                             pipes; ; literal     job control        job control        (csh)
+                             word; no vars/env/
                              globs/quotes
-Shell redirection            < > and | in         < > >> | &         < > >> | &;        < > >> | &, ||, &&,
+Shell redirection            < > >> and | in      < > >> | &         < > >> | &;        < > >> | &, ||, &&,
                              sequential stages;                                          here-docs, grouping
                              diagnostics raw
                              console
@@ -114,7 +116,7 @@ Job control (fg/bg/Ctrl-Z)   Partial: fg_pid +     No                 No        
                              to INT/TSTP; no
                              fg/bg shell cmds
 Utilities                    echo cd pwd ls cat   ed, cc, as, ld,    ed, cc, as, ld,    Full 4.3BSD userland:
-                             cp rm mv/rename       ~V6 tool set       richer V7 tools    vi, cc, make, tar,
+                             cp rm mv            ~V6 tool set       richer V7 tools    vi, cc, make, tar,
                              mkdir rmdir mount                                         awk, sed, ftp, telnet,
                              umount ps kill; no                                        sendmail, UUCP, etc.
                              touch/wc/head/tail/
@@ -132,28 +134,35 @@ Init/login/getty             No (boots to shell)  init/getty/login   init/getty/
                                                                                         rc files, cron/at
 Boot media                   QEMU -kernel ELF /   RL/RK/RP disks,    Disk/tape          Disk/tape, network
                              CH32 flash           tape
-Test harness                 384 QEMU/GDB/CH32    Not standardized   Not standardized   Not standardized
+Test harness                 396 QEMU/GDB/CH32    Not standardized   Not standardized   Not standardized
                              checks; CH32
                              compile/link only
 
 Notes and interpretation
 ------------------------
+- rv32nix shell diagnostics are raw Exxx errno codes (e.g. E002/E022)
+  on the console, the prompt is "#", lines store at most 23 chars with at
+  most 3 words per stage, and line editing is bare (printable/backspace/
+  CR/LF only, ESC ignored). The rename applet alias was removed; mv
+  retains kernel rename support.
 - rv32nix deliberately keeps a single flat address space and code-only
   pointer checks (no MMU/PMP); V6/V7/2.11BSD rely on PDP-11 supervisor/user
-  memory management. Treat rv32nix's "root@" prompt as a shell label, not
+  memory management. Treat rv32nix's "#" prompt as a shell label, not
   an authentication or permission system.
 - rv32nix signals are fixed-action only: pending/blocked bytes, stop/
   continue/zombie states and a foreground pid exist; kernel console input
   maps Ctrl+C/Ctrl+Z to SIGINT/SIGTSTP for fg_pid, but there are no fg/bg
   shell commands and no userland handler table yet. SIGSTOP, SIGALRM,
   process groups, sessions and core dumps are absent.
-- rv32nix process creation is function-pointer spawn inside the kernel image,
+- rv32nix process creation is source-only function-pointer spawn inside the
+  kernel image (sys_spawn/proc_spawn/proc_exit/trampoline and sys_wait are
+  currently dropped by LTO/GC because no userland caller references them),
   with no fork/exec, argv/envp or loadable user binaries. Its filesystem is
   a persistent, best-effort V6-inspired record log: 64 B records (8 B header
   + 56 B payload), 1 KiB internal media shared by /home and /etc, separate
   /sd0 media (QEMU 4 KiB, CH32 1 KiB), 1024 B max files in 56 B chunks,
   7-character names, 28-character paths, inode ids 1..63 per media,
-  persistent directories with mkdir/rmdir, rewrite/remove/rename, mount and
+  persistent directories with mkdir/rmdir, rewrite/remove/mv-rename, mount and
   umount, plus synthetic read-only / and /dev (gpio0..gpio15, ttyS0 and
   aliases, ttyS1 stub). No permissions, hard/symbolic links, timestamps,
   caching or GC/compaction exist yet; deferred work includes GC/relocation,
@@ -164,9 +173,10 @@ Notes and interpretation
   shadow passwords and chroot. rv32nix is closer in spirit to a tiny V6-like
   userland/kernel subset sized for a 16 KiB flash / 2 KiB SRAM MCU.
 - Closest near-term rv32nix gaps versus V6/V7: background job wiring with
-  job control, append redirection and here-docs, fork/exec-style spawning
-  with argv/env, user signal handlers, shell quoting/control flow/scripts,
-  an editor, and filesystem GC/links/permissions/larger volumes.
+  job control (shell '>>' append is now supported; ';' and here-docs are
+  still absent), fork/exec-style spawning with argv/env, user signal
+  handlers, shell quoting/control flow/scripts, an editor, and filesystem
+  GC/links/permissions/larger volumes.
 - Biggest gaps versus 2.11BSD: sockets/TCP-IP networking, multi-user
   security, PTYs/termios, disk/tape drivers, full BSD userland, and virtual
   address-space separation. Future rv32nix targets (slattach/netd,
