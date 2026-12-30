@@ -53,15 +53,28 @@ size_t strlen(const char *s)
 
 struct kctx kctx;
 
-void trap_handler(void)
+void trap_handler(struct trap_frame *frame)
 {
     uint32_t cause = isa_trap_cause();
-    if (isa_trap_is_irq(cause) &&
-            hal_ops.timer_irq(isa_trap_code(cause)))
+    if (isa_trap_is_irq(cause))
     {
-        kctx.irq_count++;
-        kctx.need_sched = 1;
-        return;
+        uint32_t code = isa_trap_code(cause);
+        if (code == 3u)
+        {
+            isa_clear_soft_irq();
+            kctx.need_sched = 1;
+            if (kctx.preempt_count == 0)
+                (void)sched_trap_preempt(frame);
+            return;
+        }
+        if (hal_ops.timer_irq(code))
+        {
+            kctx.irq_count++;
+            kctx.need_sched = 1;
+            if (kctx.preempt_count == 0)
+                (void)sched_trap_preempt(frame);
+            return;
+        }
     }
     hal_trap_halt();
     for (;;)
@@ -81,10 +94,21 @@ int str_cat(char *dst, int pos, int len, const char *src)
     return pos;
 }
 
+static void preempt_hold(void)
+{
+    kctx.preempt_count++;
+}
+
+static void preempt_release(void)
+{
+    kctx.preempt_count--;
+}
+
 static uint8_t *fd_open_state(int fd)
 {
     uint8_t *open;
-    if (fd < SYS_FD_FIRST || fd >= SYS_FD_FIRST + PROC_MAX_FDS)
+    if (fd < SYS_FD_FIRST ||
+            fd >= SYS_FD_FIRST + proc_fd_count((int)kctx.current_pid))
         return 0;
     open = proc_open_state((int)kctx.current_pid, fd - SYS_FD_FIRST);
     if (open == 0 || rv32fs_open_valid(open) == 0)
@@ -92,7 +116,17 @@ static uint8_t *fd_open_state(int fd)
     return open;
 }
 
-int sys_open(const char *path, int flags)
+static int sys_open_inner(const char *path, int flags);
+__attribute__((noinline)) int sys_open(const char *path, int flags)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_open_inner(path, flags);
+    preempt_release();
+    return rc;
+}
+
+static int sys_open_inner(const char *path, int flags)
 {
     int id;
     uint8_t *open;
@@ -101,13 +135,13 @@ int sys_open(const char *path, int flags)
     if (!str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
     open = proc_open_state((int)kctx.current_pid, 0);
-    for (slot = 0; slot < PROC_MAX_FDS; slot++)
+    for (slot = 0; slot < proc_fd_count((int)kctx.current_pid); slot++)
     {
         if (rv32fs_open_valid(open) == 0)
             break;
         open += RV32FS_OPEN_BYTES;
     }
-    if (slot == PROC_MAX_FDS)
+    if (slot == proc_fd_count((int)kctx.current_pid))
         return -ENOSPC;
     id = rv32fs_find(proc_current()->cwd, path, RV32FS_FILE);
     if (id == -ENOENT && (flags & SYS_O_CREATE) != 0)
@@ -133,7 +167,17 @@ int sys_open(const char *path, int flags)
     return SYS_FD_FIRST + slot;
 }
 
+static int sys_close_inner(int fd);
 int sys_close(int fd)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_close_inner(fd);
+    preempt_release();
+    return rc;
+}
+
+static int sys_close_inner(int fd)
 {
     uint8_t *open;
     open = fd_open_state(fd);
@@ -143,7 +187,17 @@ int sys_close(int fd)
     return 0;
 }
 
+static int sys_lseek_inner(int fd, int offset, int whence);
 int sys_lseek(int fd, int offset, int whence)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_lseek_inner(fd, offset, whence);
+    preempt_release();
+    return rc;
+}
+
+static int sys_lseek_inner(int fd, int offset, int whence)
 {
     uint8_t *open;
     int base = 0;
@@ -176,7 +230,17 @@ int sys_lseek(int fd, int offset, int whence)
     return target;
 }
 
+static int sys_remove_inner(const char *path);
 int sys_remove(const char *path)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_remove_inner(path);
+    preempt_release();
+    return rc;
+}
+
+static int sys_remove_inner(const char *path)
 {
     int id;
     if (!str_ok(path, SYS_PATH_LEN))
@@ -185,8 +249,8 @@ int sys_remove(const char *path)
     if (id < 0)
         return id;
     {
-        uint8_t *open = &kctx.open_state[0][0][0];
-        uint8_t *end = open + MAX_PROCS * PROC_MAX_FDS * RV32FS_OPEN_BYTES;
+        uint8_t *open = &kctx.open_state[0][0];
+        uint8_t *end = open + OPEN_SLOTS * RV32FS_OPEN_BYTES;
         while (open < end)
         {
             if (rv32fs_open_valid(open) &&
@@ -199,7 +263,17 @@ int sys_remove(const char *path)
     return rv32fs_remove(id);
 }
 
+static int sys_rename_inner(const char *oldpath, const char *newpath);
 int sys_rename(const char *oldpath, const char *newpath)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_rename_inner(oldpath, newpath);
+    preempt_release();
+    return rc;
+}
+
+static int sys_rename_inner(const char *oldpath, const char *newpath)
 {
     int id;
     int cwd;
@@ -295,7 +369,13 @@ int sys_write(int fd, const char *buf, int len)
         return -EINVAL;
     if (fd == SYS_FD_STDOUT)
         return con_write(buf, len);
-    return sys_write_fd(fd, buf, len);
+    {
+        int rc;
+        preempt_hold();
+        rc = sys_write_fd(fd, buf, len);
+        preempt_release();
+        return rc;
+    }
 }
 
 int sys_read(int fd, char *buf, int len)
@@ -303,6 +383,7 @@ int sys_read(int fd, char *buf, int len)
     uint8_t *open;
     uint16_t flags;
     int id;
+    int rc;
     sched(0);
     if (len <= 0)
         return len < 0 ? -EINVAL : 0;
@@ -312,38 +393,52 @@ int sys_read(int fd, char *buf, int len)
         return -EFAULT;
     if (fd == SYS_FD_STDIN)
         return con_read(buf, 1);
+    open = fd_open_state(fd);
+    if (open == 0)
+        return -EBADF;
+    flags = rv32fs_open_flags(open);
+    id = (int)rv32fs_open_id(open);
+    if ((flags & RV32FS_OPEN_DEVICE) != 0 &&
+            id >= RV32FS_DEV_COUNT)
     {
-        int n;
-        open = fd_open_state(fd);
-        if (open == 0)
-            return -EBADF;
-        flags = rv32fs_open_flags(open);
-        id = (int)rv32fs_open_id(open);
-        if ((flags & RV32FS_OPEN_DEVICE) != 0)
+        if (id >= 17)
+            return -ENODEV;
+        return con_read(buf, len);
+    }
+    preempt_hold();
+    if ((flags & RV32FS_OPEN_DEVICE) != 0)
+    {
+        if (rv32fs_open_offset(open) != 0)
+            rc = 0;
+        else
         {
-            if (id >= RV32FS_DEV_COUNT)
-            {
-                if (id >= 17)
-                    return -ENODEV;
-                return con_read(buf, len);
-            }
-            if (rv32fs_open_offset(open) != 0)
-                return 0;
             buf[0] = (char)('0' + hal_gpio_read(id));
             rv32fs_open_set_offset(open, 1);
-            return 1;
+            rc = 1;
         }
-        {
-            uint16_t off = rv32fs_open_offset(open);
-            n = rv32fs_read(id, (int)off, buf, len);
-            if (n > 0)
-                rv32fs_open_set_offset(open, (uint16_t)(off + (uint16_t)n));
-        }
-        return n;
     }
+    else
+    {
+        uint16_t off = rv32fs_open_offset(open);
+        rc = rv32fs_read(id, (int)off, buf, len);
+        if (rc > 0)
+            rv32fs_open_set_offset(open, (uint16_t)(off + (uint16_t)rc));
+    }
+    preempt_release();
+    return rc;
 }
 
+static int sys_stat_inner(const char *path, struct sys_stat *st);
 int sys_stat(const char *path, struct sys_stat *st)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_stat_inner(path, st);
+    preempt_release();
+    return rc;
+}
+
+static int sys_stat_inner(const char *path, struct sys_stat *st)
 {
     return rv32fs_stat_path(proc_current()->cwd, path, st);
 }
@@ -356,7 +451,17 @@ int sys_ps_info(int index)
                  ((uint32_t)p->status << 16));
 }
 
+static int sys_readdir_inner(const char *path, int index, char *name, int name_len, struct sys_stat *st);
 int sys_readdir(const char *path, int index, char *name, int name_len, struct sys_stat *st)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_readdir_inner(path, index, name, name_len, st);
+    preempt_release();
+    return rc;
+}
+
+static int sys_readdir_inner(const char *path, int index, char *name, int name_len, struct sys_stat *st)
 {
     int cwd = proc_current()->cwd;
     int dir_inum;
@@ -371,7 +476,17 @@ int sys_readdir(const char *path, int index, char *name, int name_len, struct sy
     return rv32fs_readdir(dir_inum, index, name, name_len, st);
 }
 
+static int sys_chdir_inner(const char *path);
 int sys_chdir(const char *path)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_chdir_inner(path);
+    preempt_release();
+    return rc;
+}
+
+static int sys_chdir_inner(const char *path)
 {
     int id = RV32FS_ROOT_NODE;
     if (path != 0 && path[0] != '\0')
@@ -386,31 +501,81 @@ int sys_chdir(const char *path)
     return 0;
 }
 
+static int sys_getcwd_inner(char *buf, int len);
 int sys_getcwd(char *buf, int len)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_getcwd_inner(buf, len);
+    preempt_release();
+    return rc;
+}
+
+static int sys_getcwd_inner(char *buf, int len)
 {
     if (buf == 0 || len <= 0)
         return -EINVAL;
     return rv32fs_getcwd(proc_current()->cwd, buf, len);
 }
 
+static int sys_mount_inner(const char *path);
 int sys_mount(const char *path)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_mount_inner(path);
+    preempt_release();
+    return rc;
+}
+
+static int sys_mount_inner(const char *path)
 {
     return rv32fs_mount(path);
 }
 
+static int sys_umount_inner(const char *path);
 int sys_umount(const char *path)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_umount_inner(path);
+    preempt_release();
+    return rc;
+}
+
+static int sys_umount_inner(const char *path)
 {
     return rv32fs_umount(path);
 }
 
+static int sys_mkdir_inner(const char *path);
 int sys_mkdir(const char *path)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_mkdir_inner(path);
+    preempt_release();
+    return rc;
+}
+
+static int sys_mkdir_inner(const char *path)
 {
     if (!str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
     return rv32fs_mkdir(proc_current()->cwd, path);
 }
 
+static int sys_rmdir_inner(const char *path);
 int sys_rmdir(const char *path)
+{
+    int rc;
+    preempt_hold();
+    rc = sys_rmdir_inner(path);
+    preempt_release();
+    return rc;
+}
+
+static int sys_rmdir_inner(const char *path)
 {
     if (!str_ok(path, SYS_PATH_LEN))
         return -EFAULT;
@@ -420,10 +585,14 @@ int sys_rmdir(const char *path)
 int sys_spawn(void (*entry)(void))
 {
     uintptr_t e = (uintptr_t)entry;
+    int rc;
     sched(0);
     if (e < (uintptr_t)&_stext || e >= (uintptr_t)&_etext)
         return -EFAULT;
-    return proc_spawn(entry);
+    preempt_hold();
+    rc = proc_spawn(entry);
+    preempt_release();
+    return rc;
 }
 
 int sys_kill(int pid, int sig)
@@ -449,6 +618,7 @@ int sys_wait(int pid)
 int main(void)
 {
     hal_init();
+    isa_enable_soft_irq();
     if (rv32fs_init() != 0)
         panic();
     proc_init(RV32FS_ROOT_NODE);

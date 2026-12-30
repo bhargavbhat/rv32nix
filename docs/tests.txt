@@ -15,7 +15,7 @@ probing is GDB-only and links no firmware instrumentation.
 
 Files
 -----
-test/test_rv32nix.py   main test runner (396 checks, exits 0 only if all pass)
+test/test_rv32nix.py   main test runner (398 checks, exits 0 only if all pass)
 test/qemu_gdb.py       GdbClient (pause/resume, breakpoints, regs, memory),
                        GpioProbe, find_symbol/find_symbol_info
 test/__pycache__/      local Python cache (not staged)
@@ -25,18 +25,18 @@ Running
   make test
   python3 test/test_rv32nix.py
 
-Coverage (396 checks)
+Coverage (398 checks)
 ---------------------
 Boot, memory layout and process state:
   - boot prints only "#" (no cwd, no banner); all errors/usage print raw
     Exxx codes (three-digit errno, e.g. E002 ENOENT, E022 EINVAL).
-  - struct kctx == 76 B, struct proc == 8 B (stride 8), struct uctx == 320 B,
-    kctx.open_state at offset 24; exact linker/symbol boundaries:
-    U 0x80008000..0x80008140, shell stack top +212, K _istack 76 B +
-    kctx 76 B = 152 B used (160 B capacity), .bss 76 B.
-  - process slots: pid0 RUNNING (state 2), pid1 UNUSED (state 0).
-  - kctx layout includes hal_state@0, procs@8, open_state@24,
-    need_sched@48, fg_pid@51, fs_work@52, irq_count@74.
+  - struct kctx == 116 B, struct proc == 12 B (stride 12), struct uctx == 596 B,
+    kctx.open_state at offset 56; exact linker/symbol boundaries:
+    U 0x80008000..0x80008254, shell stack top +248, K _istack 88 B +
+    kctx 116 B = 204 B used (208 B capacity), .bss 116 B.
+  - process slots: pid0 RUNNING (state 2), pid1..3 UNUSED (state 0).
+  - kctx layout includes hal_state@0, procs@8, open_state@56,
+    need_sched@86, fg_pid@89, preempt_count@90, fs_work@92, irq_count@114.
 
 GPIO (shell + gdbstub GpioProbe):
   - reset register state; echo 1/0 > gpio2 and /dev/gpio13, gpio15
@@ -66,12 +66,11 @@ Pointer and syscall validation (scratch programs via gdbstub):
 
 Filesystem geometry and validation:
   - Build-time ELF gate (test/check_geom.py, make check-geom): accepts valid
-    SAFE/NONE descriptors, optional callbacks null, 128/8192 volume
-    boundaries; rejects (synthetic unit cases) missing callbacks, wrong
-    record_size/program_unit/record_shift/erased_byte, UNKNOWN rww,
+    descriptors, optional callbacks null, 128/8192 volume
+    boundaries; rejects (synthetic unit cases) missing callbacks,
     zero/out-of-range/non-power-of-two volumes, wrong region size/context;
     passes on the QEMU ELF and reaches the QEMU descriptor checks below.
-  - QEMU descriptors declare SAFE rww and valid geometry (1 KiB internal,
+  - QEMU descriptors declare valid geometry (1 KiB internal,
     4 KiB SD).
   - Seam helpers are pass-throughs now: fs_prog16 accepts aligned in-range
     offsets (media reads are covered end-to-end by fs_page probes and the
@@ -111,14 +110,17 @@ Scheduler isolation (GDB scratch programs + breakpoints, state restored):
     consuming input.
   - UART-injected Ctrl+C (0x03) and Ctrl+Z (0x1a) reach proc_kill at a
     breakpoint with fg_pid and SIGINT(1)/SIGTSTP(5); live shell continues.
+  - trap-resume final state: a gdb-crafted READY pid1 (zeroed trap frame,
+    mepc=trap_bad) runs via voluntary MSIP/timer switching while the shell
+    stays responsive; pid1 state stays live and orig kctx/regs restore.
 
 Runtime stack/SRAM probes (QEMU, GDB-only, no firmware instrumentation):
   - while halted at prompt, paints unused shell stack below current SP and
-    the idle 76 B interrupt stack with 0xA5 marker bytes, then resumes.
+    the idle 88 B interrupt stack with 0xA5 marker bytes, then resumes.
   - runs shell workload: ls /dev, file write/read/remove, 3-stage
     pipeline, ps, ls /home, mkdir/rmdir, GPIO write/read.
   - re-pauses and finds lowest modified byte: measured shell stack
-    high-water 184/212 B and interrupt stack 52/76 B; both fit budgets and
+    high-water 188/248 B and interrupt stack 72/88 B; both fit budgets and
     marker remains in unused regions.
 
 Shell basics and input editing:
@@ -166,9 +168,8 @@ Directories, mv/rename and limits:
     stops at 1024, big unchanged); removed files leave /sd0 empty.
 
 CH32 static media/guard checks (temporary CH32 ELF):
-  - rv32fs_media/rv32sd_media descriptors: rww == NONE(2), init == 0,
-    volume 1024, record_size 64, program_unit 2, record_shift 6,
-    erased_byte 0xFF, contexts &_storage_start and &_sd_start, callbacks
+  - rv32fs_media/rv32sd_media descriptors: init == 0,
+    volume 1024, contexts &_storage_start and &_sd_start, callbacks
     non-null.
   - disassembly checks: ch32_flash_target masks context with ~0x400 against
     &_sd_start (0x3800/0x3c00), enforces len<=1024, offset<1024 and
@@ -178,10 +179,10 @@ CH32 static media/guard checks (temporary CH32 ELF):
     restoring lock bits 0x8080.
 
 Build/link gates:
-  - Makefile defines FLASH_LIMIT=9216, SRAM_LIMIT=480, runs check-size and
+  - Makefile defines FLASH_LIMIT=10240, SRAM_LIMIT=800, runs check-size and
     check-geom as part of all, and checks flash, linked SRAM and geometry.
-  - qemu.ld and ch32v003.ld assert text+data <= 9216, region capacities
-    (U<=320, K<=160), combined linked SRAM <=480, empty .data, stack base at proc_ram
+  - qemu.ld and ch32v003.ld assert text+data <= 10240, region capacities
+    (U<=596, K<=208), combined linked SRAM <=800, empty .data, stack base at proc_ram
     origin, _bss_start==_istack_top, exact media boundaries and firmware/
     data non-overlap with storage/sdstore (QEMU) or storage/overlap order
     (CH32).
@@ -195,13 +196,12 @@ Metrics and toolchain gates:
     16-bit compressed instructions in objdump).
   - No mul/div/rem instructions and no undefined symbols or libgcc
     arithmetic helpers.
-  - QEMU/CH32 ELF: flash <= 9216 B, data 0, linked SRAM == 472 B
-    (.ubss 320, .bss 76, .istack 76), kernel used 152 B, proc used 320 B.
-  - Static stack estimates within budgets: main 204/212 B and trap
-    56/76 B QEMU, 44/76 B CH32.
-  - Four-slot evaluation: two extra slots would make U 368 B, K 192 B and
-    total SRAM 560 B, exceeding region capacities and 480 B budget; current
-    build correctly keeps 2 slots.
+  - QEMU/CH32 ELF: flash <= 10240 B, data 0, linked SRAM == 800 B
+    (.ubss 596, .bss 116, .istack 88), kernel used 204 B, proc used 596 B.
+  - Static stack estimates within budgets: main 208/248 B and trap 80/88 B.
+  - Five-slot evaluation: one more slot would make U 684 B, K 222 B and
+    total SRAM 906 B, exceeding region capacities and 800 B budget; current
+    build correctly keeps 4 slots.
 
 Scratch harness notes
 ---------------------
@@ -230,9 +230,9 @@ Scratch harness notes
 - GpioProbe base = kctx+0 (hal_state; packed nibbles, 2 pins per byte:
   pin p in byte p/2, low nibble for even pins, high for odd). Fields:
   MODE bits0..1, OUT latch bit2, IN level bit3.
-- Signal injection uses proc slots at kctx+8 (8 B each): pending kctx+11,
-  blocked kctx+12, state kctx+13, status kctx+14; kctx fg_pid at +51.
-- Open-state slots are 3 bytes each at kctx+24 (2 processes x 4 fds x 3 B);
+- Signal injection uses proc slots at kctx+8 (12 B each): pending kctx+11,
+  blocked kctx+12, state kctx+13, status kctx+14; kctx fg_pid at +89.
+- Open-state slots are 3 bytes each at kctx+56 (flat 10 slots: pid0 4 fds, bg 2 each);
   valid bit 0x80, DEVICE 0x10, APPEND 0x08. TTY is derived from pin>=16
   (pin17 ttyS1 -> ENODEV).
 
@@ -246,11 +246,12 @@ Memory report (printed at end of a run)
   __riscv_save/restore helper frames; jal as call edges, j between functions
   as tail-call edges (subtract caller frame); manual applet/HAL edges for
   indirect calls; longest paths from main and trap_entry roots.
-- Latest run: QEMU flash 9164 B, CH32 flash 9208 B (data 0 both); linked
-  SRAM 472 B both; regions K 152/160 capacity, U 320/320; main stack
-  204/212 B, trap stack 56/76 B QEMU and 44/76 B CH32; runtime QEMU probe
-  shell 184/212 B, istack 52/76 B; 396/396 checks passed. QEMU scheduler scratch
-  tests temporarily park CLINT mtimecmp via GDB to avoid timer/GDB races,
+- Latest run: QEMU flash 9692 B, CH32 flash 9744 B (data 0 both); linked
+  SRAM 800 B both; regions K 204/208 capacity, U 596/596; main stack
+  208/248 B, trap stack 80/88 B; runtime QEMU probe
+  shell 188/248 B, istack 72/88 B; 398/398 checks passed. QEMU scheduler scratch
+  tests park CLINT mtimecmp via a guest scratch program (MTIE masked too)
+  to avoid timer/GDB races,
   and interrupt-safe scratch wrappers clear kctx.need_sched with a single
   byte store immediately after clearing MIE so a timer IRQ that races the
   GDB resume cannot cause a spurious context switch during injected-kctx

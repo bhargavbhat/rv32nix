@@ -38,4 +38,5 @@ static inline void console_write_hex(uint32_t u)
 size_t strlen(const char *s);
 int str_cat(char *dst, int pos, int len, const char *src);
 void panic(void);
-void trap_handler(void);
+struct trap_frame;
+void trap_handler(struct trap_frame *frame);

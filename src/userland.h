@@ -49,7 +49,7 @@ struct uctx
     uint8_t pipe_ring[2][PIPE_BYTES];
 };
 
-typedef char uctx_size_ok[(sizeof(struct uctx) == 320) ? 1 : -1];
+typedef char uctx_size_ok[(sizeof(struct uctx) == 596) ? 1 : -1];
 
 extern struct uctx uctx;
 

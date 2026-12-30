@@ -170,28 +170,78 @@ static int fs_page(uint16_t page)
     return 1;
 }
 
-static int fs_scan(uint16_t key)
+enum
+{
+    FS_LOOP_BEST = 0,
+    FS_LOOP_FREE = 1,
+    FS_LOOP_ERASE = 2
+};
+
+struct fs_loop_res
+{
+    int page;
+    uint16_t seq;
+};
+
+static int fs_page_loop(int mode, uint16_t key, int which, uint16_t kindid,
+                        struct fs_loop_res *res)
 {
     struct rv32fs_work *w = &kctx.fs_work;
-    uint16_t best = 0;
-    int bp = -1;
     int pages = (int)(fs_media()->volume_bytes >> 6);
     int i;
+    res->page = -1;
+    res->seq = 0;
+    if (mode == FS_LOOP_FREE)
+    {
+        for (i = 0; i < pages; i++)
+        {
+            uint8_t page = kctx.fs_cursor[which];
+            int st;
+            kctx.fs_cursor[which] = (uint8_t)((page + 1) & (pages - 1));
+            st = fs_page(page);
+            if (st != 1)
+            {
+                if (st == 0 && fs_erase(page) != 0)
+                    return -EIO;
+                res->page = page;
+                return 1;
+            }
+        }
+        return 0;
+    }
     for (i = 0; i < pages; i++)
     {
-        if (fs_page((uint16_t)i) == 1 && w->key == key &&
-                (bp < 0 || w->seq > best))
+        int st = fs_page((uint16_t)i);
+        if (mode == FS_LOOP_BEST)
         {
-            best = w->seq;
-            bp = i;
+            if (st == 1 && w->key == key &&
+                    (res->page < 0 || w->seq > res->seq))
+            {
+                res->seq = w->seq;
+                res->page = i;
+            }
+            continue;
         }
+        if ((st & 1) != 0 && (w->key >> 8) == kindid &&
+                fs_erase((uint16_t)i) != 0)
+            return -EIO;
     }
-    w->key = key;
-    if (bp < 0)
-        return 0;
-    w->seq = best;
-    w->phys = (uint16_t)bp;
-    return 1;
+    if (mode == FS_LOOP_BEST)
+    {
+        w->key = key;
+        if (res->page < 0)
+            return 0;
+        w->seq = res->seq;
+        w->phys = (uint16_t)res->page;
+        return 1;
+    }
+    return 0;
+}
+
+static int fs_scan(uint16_t key)
+{
+    struct fs_loop_res res;
+    return fs_page_loop(FS_LOOP_BEST, key, 0, 0, &res);
 }
 
 static int fs_rd(uint32_t off, void *buf, uint32_t len)
@@ -217,27 +267,19 @@ static int fs_emit(uint16_t oldpage, uint8_t off, uint8_t plen,
 {
     struct rv32fs_work *w = &kctx.fs_work;
     uint16_t key = w->key;
-    int pages = (int)(fs_media()->volume_bytes >> 6);
     int which = (int)(w->mount == RV32FS_MOUNT_SD0);
     int i;
     uint32_t base;
     uint16_t seq;
-    for (i = 0; i < pages; i++)
     {
-        uint8_t page = kctx.fs_cursor[which];
-        int st;
-        kctx.fs_cursor[which] = (uint8_t)((page + 1) & (pages - 1));
-        st = fs_page(page);
-        if (st != 1)
-        {
-            if (st == 0 && fs_erase(page) != 0)
-                return -EIO;
-            w->phys = page;
-            break;
-        }
+        struct fs_loop_res res;
+        int found = fs_page_loop(FS_LOOP_FREE, key, which, 0, &res);
+        if (found < 0)
+            return found;
+        if (found == 0)
+            return -ENOSPC;
+        w->phys = (uint16_t)res.page;
     }
-    if (i == pages)
-        return -ENOSPC;
     seq = (uint16_t)(kctx.fs_seq[which] + 1u);
     kctx.fs_seq[which] = seq;
     w->seq = seq;
@@ -589,17 +631,9 @@ static int fs_alloc_inode(void)
 
 static int fs_erase_objects(uint8_t kind, uint8_t id)
 {
-    struct rv32fs_work *w = &kctx.fs_work;
-    uint16_t np = (uint16_t)(fs_media()->volume_bytes >> 6);
-    uint16_t page;
-    for (page = 0; page < np; page++)
-    {
-        if ((fs_page(page) & 1) != 0 &&
-                (w->key >> 8) == (uint16_t)(((uint16_t)kind << 6) | id) &&
-                fs_erase(page) != 0)
-            return -EIO;
-    }
-    return 0;
+    struct fs_loop_res res;
+    return fs_page_loop(FS_LOOP_ERASE, 0, 0,
+                        (uint16_t)(((uint16_t)kind << 6) | id), &res);
 }
 
 static int fs_make(int cwd_node, const char *path, uint8_t type)
@@ -1155,7 +1189,7 @@ int rv32fs_umount(const char *path)
     return fs_mount_op(path, 1);
 }
 
-static int fs_geom_min(const struct rv32ftl_media *media)
+static __attribute__((always_inline)) inline int fs_geom_min(const struct rv32ftl_media *media)
 {
     if (media->read16 == 0 || media->program16 == 0)
         return -1;

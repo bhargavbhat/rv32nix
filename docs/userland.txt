@@ -35,25 +35,25 @@ CFG_INPUT_LEN      = 24  line buffer size (max 23 stored chars)
 CFG_NAME_LEN       = 8   7-char name + NUL
 CFG_PATH_LEN       = 28  max syscall path string length (str_ok bound)
 CFG_MAX_MOUNTS     = 8   fixed mount table size
-CFG_MAX_PROCS      = 2   process slots (shell + 1 background)
-CFG_MAX_FDS        = 4   open fd slots per process (fds 2..5)
-CFG_SHELL_STACK    = 212 pid 0 shell stack
-CFG_PROC_STACK     = 24  background stack size
-CFG_BG_STACK_COUNT = 1   background stack slots
+CFG_MAX_PROCS      = 4   process slots (shell + 3 background)
+CFG_MAX_FDS        = 4   open fd slots for pid 0 (fds 2..5); bg pids get 2
+CFG_SHELL_STACK    = 248 pid 0 shell stack
+CFG_PROC_STACK     = 88  background stack size (shallow tasks)
+CFG_BG_STACK_COUNT = 3   background stack slots
 UFD_RING = 0xFF, UFD_NONE = 0xFD stream sentinels
 
-struct uctx (320 B .ubss, U region base, exact layout asserted):
-  +0x000 shell_stack[53]      212 B, pid 0 shell stack
-  +0x0d4 bg_stack[1][6]        24 B, background stack (pid 1)
-  +0x0ec input_buffer[24]      24 B, line/argv token storage (in-place)
-  +0x104 arg_off[3]             3 B, byte offsets of command words
-  +0x107 input_len, in_fd, out_fd, ring_pos[2], ring_len[2],
+struct uctx (596 B .ubss, U region base, exact layout asserted):
+  +0x000 shell_stack[62]      248 B, pid 0 shell stack
+  +0x0f8 bg_stack[3][22]      264 B, background stacks (pids 1..3, 88 B each)
+  +0x200 input_buffer[24]      24 B, line/argv token storage (in-place)
+  +0x218 arg_off[3]             3 B, byte offsets of command words
+  +0x21b input_len, in_fd, out_fd, ring_pos[2], ring_len[2],
         cmd_argc, cmd_stage, cmd_delim (10 B)
-  +0x111 padding (1 B, to align tool union)
-  +0x112 tool union            12 B, active-applet scratch
-  +0x11e pipe_ring[2][16]      32 B, alternating pipeline rings
-  +0x13e padding (2 B) -> ends +0x140 (320 B)
-Writable syscall buffers start at input_buffer (+0x0ec); stacks are
+  +1 B padding (to align tool union)
+  +0x226 tool union            12 B, active-applet scratch
+  +0x232 pipe_ring[2][16]      32 B, alternating pipeline rings
+  +2 B padding -> ends +0x254 (596 B)
+Writable syscall buffers start at input_buffer (+0x200); stacks are
 validated separately by proc_stack_ok and are not part of the global
 writable range. The old num_buf[4] and esc fields were removed;
 line-editing read/echo uses tool.buf[0] and the line parser keeps
@@ -241,10 +241,10 @@ umount [path]:
   resets cwds in unmounted mounts to root; "/" and "/dev" return -EBUSY
   (E016); any negative result prints actual rc.
 ps:
-  Ignores args; loops CFG_MAX_PROCS=2, packages sys_ps_info(index) bits
+  Ignores args; loops CFG_MAX_PROCS=4, packages sys_ps_info(index) bits
   (state low 3 bits, cwd mid, status high) and prints one line per slot:
   "<pid> <statechar>\r\n" with state map "URRSZZZZ" (0 U, 1 R, 2 R, 3 S,
-  4..7 Z). No header; prints pid 0 R, pid 1 U normally.
+  4..7 Z). No header; prints pid 0 R, pids 1..3 U normally.
 kill pid sig:
   Requires 2 args else E022. Parses one decimal character each for pid
   and sig (argv[0]-'0'); sys_kill; negative result prints actual rc

@@ -3,12 +3,12 @@ RV32NIX VS UNIX V6, V7 AND 2.11BSD
 
 Scope
 -----
-"Today" means the current rv32nix tree: RV32EC+Zicsr kernel with a 472 B
-total linked two-region SRAM layout (static 76 B .bss + 320 B U region +
-76 B interrupt stack), 2 process slots, fixed-action signals, a "#" prompt,
-a 396-check QEMU/GDB/CH32 suite (metrics, validation, gates, scheduler,
-runtime probes), and CH32V003 compile/link support (9,208 B text; QEMU
-9,164 B text; 9 KiB gate and 480 B SRAM gate). Historical columns describe the
+"Today" means the current rv32nix tree: RV32EC+Zicsr kernel with an 800 B
+total linked two-region SRAM layout (static 116 B .bss + 596 B U region +
+88 B interrupt stack), 4 process slots, fixed-action signals, a "#" prompt,
+a 398-check QEMU/GDB/CH32 suite (metrics, validation, gates, scheduler,
+runtime probes), and CH32V003 compile/link support (9,856 B text; QEMU
+9,812 B text; 10 KiB gate and 800 B SRAM gate). Historical columns describe the
 classic PDP-11 releases: UNIX V6 (1975), UNIX V7 (1979) and 2.11BSD
 (1991/1992, with later patch levels). This is a feature overview, not a
 POSIX compliance audit; "Partial" means limited or non-standard support.
@@ -25,12 +25,16 @@ MMU / memory protection      None (no MMU/PMP)    PDP-11 MMU, swap   PDP-11 MMU,
 Kernel execution             Bare metal, C99      PDP-11 asm/C       PDP-11 asm/C       asm/C, overlays,
                              freestanding, no SP  no threads         no threads         supervisor mode
                                                                                         networking (/netnix)
-Scheduler                    Cooperative +        Preemptive clock   Preemptive clock   Preemptive clock
-                             IRQ-flag timer at    slices, priorities slices, priorities slices, priorities
-                             syscall boundaries   sleep/wakeup       sleep/wakeup       sleep/wakeup, nice
-True compute preemption      No                   Yes                Yes                Yes
-Process slots                Fixed 2 (1 shell +   Dynamic process    Dynamic process    Dynamic process
-                             1 background)        table, fork        table, fork        table, fork/vfork
+Scheduler                    Preemptive 1 ms      Preemptive clock   Preemptive clock   Preemptive clock
+                             timer trap switch;   slices, priorities slices, priorities slices, priorities
+                             voluntary MSIP       sleep/wakeup       sleep/wakeup       sleep/wakeup, nice
+                             switches at syscall
+                             boundaries also
+True compute preemption      Yes (deferred while  Yes                Yes                Yes
+                             preempt_count holds
+                             FS syscall bodies)
+Process slots                Fixed 4 (1 shell +   Dynamic process    Dynamic process    Dynamic process
+                             3 background)        table, fork        table, fork        table, fork/vfork
 Process creation             sys_spawn(entry)     fork/exec/wait     fork/exec/wait     fork/vfork/execve/
                              source only (GC'd);                     execve, env        wait3/wait4
                              no argv/fork
@@ -70,7 +74,7 @@ Directories                  Persistent dirs under  mkdir/rmdir, full  mkdir/rmd
 Hard links / symlinks        No / No              Yes / No           Yes / No           Yes / Yes
 unlink/rename/stat/utimes    Yes / Yes / Yes /    unlink only        unlink, stat       unlink, rename,
                              No                                                         stat, utimes, fsck
-Open files per process       4 file slots (2..5)  20 files           20 files           Many; dup/fcntl/
+Open files per process       4 slots shell, 2 bg  20 files           20 files           Many; dup/fcntl/
                              + console fds (0/1)  per process        per process        flock/select
 Seek/append/truncate         sys_lseek SET/CUR/   lseek; append via  lseek; append,     lseek, truncate,
                              END; open TRUNC and  offset; truncate    O_TRUNC            ftruncate, append
@@ -134,7 +138,7 @@ Init/login/getty             No (boots to shell)  init/getty/login   init/getty/
                                                                                         rc files, cron/at
 Boot media                   QEMU -kernel ELF /   RL/RK/RP disks,    Disk/tape          Disk/tape, network
                              CH32 flash           tape
-Test harness                 396 QEMU/GDB/CH32    Not standardized   Not standardized   Not standardized
+Test harness                 398 QEMU/GDB/CH32    Not standardized   Not standardized   Not standardized
                              checks; CH32
                              compile/link only
 

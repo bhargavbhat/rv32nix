@@ -198,11 +198,6 @@ static int qemu_storage_erase(const void *context, uint32_t erase_index)
 const struct rv32ftl_media rv32fs_media =
 {
     .volume_bytes = 1024u,
-    .record_size = RV32FS_RECORD_BYTES,
-    .program_unit = RV32FTL_PROGRAM_UNIT,
-    .record_shift = RV32FS_RECORD_SHIFT,
-    .erased_byte = RV32FTL_ERASED_BYTE,
-    .rww = RV32FTL_RWW_SAFE,
     .context = &_storage_start,
     .init = qemu_storage_init,
     .read16 = qemu_storage_read16,
@@ -213,11 +208,6 @@ const struct rv32ftl_media rv32fs_media =
 const struct rv32ftl_media rv32sd_media =
 {
     .volume_bytes = 4096u,
-    .record_size = RV32FS_RECORD_BYTES,
-    .program_unit = RV32FTL_PROGRAM_UNIT,
-    .record_shift = RV32FS_RECORD_SHIFT,
-    .erased_byte = RV32FTL_ERASED_BYTE,
-    .rww = RV32FTL_RWW_SAFE,
     .context = &_sd_start,
     .init = qemu_sd_init,
     .read16 = qemu_storage_read16,

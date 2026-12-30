@@ -7,8 +7,21 @@ enum
     ISA_STACK_ALIGN = 4
 };
 
-extern void isa_ctx_switch(uint8_t *old_sp4, uintptr_t stack_base, uintptr_t new_sp);
-extern void isa_proc_trampoline(void);
+struct trap_frame
+{
+    uint32_t x1;
+    uint32_t x5;
+    uint32_t x6;
+    uint32_t x7;
+    uint32_t x10;
+    uint32_t x11;
+    uint32_t x12;
+    uint32_t x13;
+    uint32_t x14;
+    uint32_t x15;
+};
+
+typedef char trap_frame_size_ok[(sizeof(struct trap_frame) == 40) ? 1 : -1];
 
 static inline uintptr_t isa_read_sp(void)
 {
@@ -24,11 +37,43 @@ static inline uint32_t isa_read_cycle(void)
 }
 static inline uint8_t isa_ctx_init(uint32_t *stack_top, void (*entry)(void))
 {
-    uint32_t *frame = stack_top - 3;
-    frame[0] = (uint32_t)(uintptr_t)isa_proc_trampoline;
-    frame[1] = (uint32_t)(uintptr_t)entry;
-    frame[2] = 0;
-    return 3;
+    struct trap_frame *f = (struct trap_frame *)(stack_top - 10);
+    uint32_t *w = (uint32_t *)f;
+    int i;
+    (void)entry;
+    for (i = 0; i < 10; i++)
+        w[i] = 0;
+    return 10;
+}
+
+static inline void isa_trap_set_epc(uintptr_t v)
+{
+    __asm__ volatile("csrw mepc, %0" ::"r"(v));
+}
+static inline uintptr_t isa_read_mscratch(void)
+{
+    uintptr_t v;
+    __asm__ volatile("csrr %0, mscratch" : "=r"(v));
+    return v;
+}
+static inline void isa_write_mscratch(uintptr_t v)
+{
+    __asm__ volatile("csrw mscratch, %0" ::"r"(v));
+}
+static inline void isa_raise_soft_irq(void)
+{
+    uint32_t v = 0x08u;
+    __asm__ volatile("csrs mip, %0" ::"r"(v));
+}
+static inline void isa_enable_soft_irq(void)
+{
+    uint32_t v = 0x08u;
+    __asm__ volatile("csrs mie, %0" ::"r"(v));
+}
+static inline void isa_clear_soft_irq(void)
+{
+    uint32_t v = 0x08u;
+    __asm__ volatile("csrc mip, %0" ::"r"(v));
 }
 static inline uint32_t isa_trap_cause(void)
 {

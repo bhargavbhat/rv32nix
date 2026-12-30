@@ -97,8 +97,9 @@ code  name          shell   meaning in rv32nix and principal producers
                             at build time (test/check_geom.py ELF gate);
                             the minimal runtime boot assert failure
                             surfaces as the E005 panic, not EINVAL.
-28    ENOSPC        E028    No space left. sys_open with all four fd
-                            slots valid (checked before any create/
+28    ENOSPC        E028    No space left. sys_open with all of the
+                            caller's fd slots valid (4 for pid0, 2 for bg;
+                            checked before any create/
                             truncate mutation); fs_emit finds no free
                             record page; fs_alloc_inode finds no free
                             inode id; write beyond the 1024 B max file

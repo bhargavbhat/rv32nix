@@ -16,6 +16,7 @@ trap_entry:
     sw x15, 36(sp)
     la x5, _istack_bottom
     bltu sp, x5, trap_bad
+    mv a0, sp
     call trap_handler
     lw x1, 0(sp)
     lw x5, 4(sp)

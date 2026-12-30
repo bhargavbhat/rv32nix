@@ -45,8 +45,8 @@ OPTFLAGS := -Oz -fconserve-stack -msave-restore \
             -fno-delete-null-pointer-checks
 endif
 
-FLASH_LIMIT := 9216
-SRAM_LIMIT  := 480
+FLASH_LIMIT := 10240
+SRAM_LIMIT  := 800
 
 WARNFLAGS := -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes \
              -Wmissing-prototypes -Wold-style-definition -Wcast-align \

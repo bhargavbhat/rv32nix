@@ -11,41 +11,29 @@ import struct
 import subprocess
 import sys
 
-EXPECTED_RWW = {"qemu-riscv32": 1, "ch32v003": 2}  # SAFE, NONE
 # Board HAL callback symbols the core calls; timer_enable is included for
 # presence listing but is allowed to be absent (seam permits NULL).
 BOARD_CALLBACK_PREFIX = {"qemu-riscv32": "qemu", "ch32v003": "ch32"}
 CALLBACK_SUFFIXES = ["console_init", "console_putc", "console_getc",
                      "timer_irq", "gpio_configure", "gpio_write",
                      "gpio_read", "gpio_valid"]
-RECORD_SIZE = 64
-PROGRAM_UNIT = 2
-RECORD_SHIFT = 6
-ERASED_BYTE = 0xFF
 
 
 def is_pow2(v):
     return v > 0 and (v & (v - 1)) == 0
 
 
-def validate_media(name, f, expected_volume, expected_rww, expected_context):
-    """f: dict of descriptor fields. Returns list of error strings."""
+def validate_media(name, f, expected_volume, expected_context):
+    """f: dict of descriptor fields. Returns list of error strings.
+    Geometry constants (64 B records, 2 B program unit, shift 6, erased
+    0xFF) are compile-time enums by construction; the gate validates the
+    per-board data: volume, context, callbacks."""
     errs = []
     vol = f["volume_bytes"]
     if not is_pow2(vol) or vol < 128 or vol > 8192:
         errs.append(f"{name}: volume_bytes {vol} not pow2 in 128..8192")
     if expected_volume is not None and vol != expected_volume:
         errs.append(f"{name}: volume_bytes {vol} != region size {expected_volume}")
-    if f["record_size"] != RECORD_SIZE:
-        errs.append(f"{name}: record_size {f['record_size']} != {RECORD_SIZE}")
-    if f["program_unit"] != PROGRAM_UNIT:
-        errs.append(f"{name}: program_unit {f['program_unit']} != {PROGRAM_UNIT}")
-    if f["record_shift"] != RECORD_SHIFT:
-        errs.append(f"{name}: record_shift {f['record_shift']} != {RECORD_SHIFT}")
-    if f["erased_byte"] != ERASED_BYTE:
-        errs.append(f"{name}: erased_byte {f['erased_byte']:#x} != {ERASED_BYTE:#x}")
-    if f["rww"] != expected_rww:
-        errs.append(f"{name}: rww {f['rww']} != expected {expected_rww}")
     if f["read16"] == 0:
         errs.append(f"{name}: read16 is null")
     if f["program16"] == 0:
@@ -116,17 +104,11 @@ def symbols(elf_path, nm):
 def parse_media(img, addr):
     f = {}
     f["volume_bytes"] = img.u32(addr)
-    f["record_size"] = img.u16(addr + 4)
-    f["program_unit"] = img.u16(addr + 6)
-    f["record_shift"] = img.u16(addr + 8)
-    raw = img.read(addr + 10, 2)
-    f["erased_byte"] = raw[0]
-    f["rww"] = raw[1]
-    f["context"] = img.u32(addr + 12)
-    f["init"] = img.u32(addr + 16)
-    f["read16"] = img.u32(addr + 20)
-    f["program16"] = img.u32(addr + 24)
-    f["erase_block"] = img.u32(addr + 28)
+    f["context"] = img.u32(addr + 4)
+    f["init"] = img.u32(addr + 8)
+    f["read16"] = img.u32(addr + 12)
+    f["program16"] = img.u32(addr + 16)
+    f["erase_block"] = img.u32(addr + 20)
     return f
 
 
@@ -138,7 +120,7 @@ def main(argv):
             board = arg.split("=", 1)[1]
         elif not arg.startswith("--"):
             elf_path = arg
-    if board not in EXPECTED_RWW or elf_path is None:
+    if board not in BOARD_CALLBACK_PREFIX or elf_path is None:
         print("usage: check_geom.py --board=<board> <elf>", file=sys.stderr)
         return 2
     nm = os.environ.get("NM", "riscv64-unknown-elf-nm")
@@ -158,8 +140,7 @@ def main(argv):
                 ("rv32fs_media", storage_size, syms["_storage_start"]),
                 ("rv32sd_media", sd_size, syms["_sd_start"])):
             fields = parse_media(img, syms[name])
-            errs += validate_media(name, fields, size_sym,
-                                   EXPECTED_RWW[board], ctx_sym)
+            errs += validate_media(name, fields, size_sym, ctx_sym)
         if "hal_ops" in syms:
             ptrs = [img.u32(syms["hal_ops"] + 4 * i) for i in range(9)]
             errs += validate_hal_ops(ptrs)

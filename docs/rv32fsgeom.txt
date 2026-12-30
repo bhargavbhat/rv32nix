@@ -10,11 +10,11 @@ geometry shared by internal and SD media:
 
   64 B record = 8 B header + 56 B payload
   media volume = power-of-two count of 64 B records/erase blocks
-  validated at build time by test/check_geom.py (ELF gate) plus a minimal
+  validated at build time by test/check_geom.py (ELF gate: volume/context/
+  callbacks; geometry constants are compile-time enums) plus a minimal
   runtime boot assert (callbacks non-null, volume pow2/range):
-  read16/program16 non-null, record_size=64, program_unit=2, record_shift=6,
-  erased_byte=0xFF, rww=RV32FTL_RWW_SAFE or RV32FTL_RWW_NONE, and
-  volume_bytes power of two in 128..8192.
+  read16/program16 non-null and volume_bytes power of two in 128..8192
+  equal to the linker region, context at the linker storage symbols.
 
 Per-record header (little-endian half-words)
 --------------------------------------------
@@ -138,15 +138,16 @@ Open-state geometry (kernel RAM, not on media)
 3 B per open slot: byte0 offset[7:0], byte1 id[7:0], byte2:
   bits0..2 offset[10:8] (0..1024), bit3 APPEND, bit4 DEVICE, bit5 unused,
   bit6 unused, bit7 VALID. TTY is derived from device pin >=16 (pin17 ->
-  ENODEV). 2 processes x 4 slots x 3 B = 24 B in kctx.open_state.
+  ENODEV). Flat 10 slots (pid0 4 + bg 2 each) x 3 B = 30 B in kctx.open_state.
 
 Current implementation note
 ---------------------------
 All features above are active in v1 (multi-chunk 1024 B files, persistent
 directories, mounts, rename/remove/rmdir, truncated writes). Startup
 requires descriptors to pass the build-time ELF gate (volume 128..8192 B,
-power-of-two record count, 64 B records, 2 B program unit, erased 0xFF,
-rww SAFE/NONE) and validates SUPER "VFS1", root inodes (DIR, parent=self,
+power-of-two record count matching the linker region, context at the
+storage symbols, callbacks non-null), and validates SUPER "VFS1", root
+inodes (DIR, parent=self,
 size 0), record headers/blank pages, inode fields and dirent metadata;
 nonblank media without a valid SUPER/root is not reformatted. Larger
 records, compressed headers, sequence relocation/wear leveling, CRC and GC

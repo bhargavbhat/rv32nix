@@ -22,14 +22,9 @@ src/board/*/hal_*  const rv32fs_media / rv32sd_media descriptors and
 
 Media descriptor
 ----------------
-struct rv32ftl_media fields (src/rv32ftl.h):
-  uint32_t volume_bytes;   total addressable bytes (1024 or 4096)
-  uint16_t record_size;    logical record unit (64)
-  uint16_t program_unit;   minimum aligned program unit (2 bytes)
-  uint16_t record_shift;   log2(record_size) (6)
-  uint8_t  erased_byte;    erased flash value (0xFF)
-  uint8_t  rww;            read-while-write/execute overlap capability:
-                           RV32FTL_RWW_UNKNOWN=0, SAFE=1, NONE=2
+struct rv32ftl_media fields (src/rv32ftl.h, 24 B):
+  uint32_t volume_bytes;   total addressable bytes (1024 or 4096); the
+                           build gate checks it against the linker region
   const void *context;     board-private pointer (e.g. &_storage_start)
   int (*init)(const void *context);          optional; NULL = no init
   int (*read16)(const void *context, uint32_t offset, uint16_t *value);
@@ -50,15 +45,14 @@ Geometry rules and current helper behavior
 ------------------------------------------
 v1 requires 64 B records with power-of-two record counts and 2-byte
 program units (all record offsets/sizes use shift 6 and header layout
-8+56 bytes). Geometry is validated at build time by test/check_geom.py
-(make check-geom, every build): read16/program16 non-null;
-record_size==64; program_unit==2; record_shift==6; erased_byte==0xFF;
-rww is the board's expected RV32FTL_RWW_SAFE/RV32FTL_RWW_NONE; volume_bytes
+8+56 bytes). Those constants are compile-time enums (RV32FS_RECORD_BYTES,
+RV32FS_RECORD_SHIFT in rv32fs.h) used by every consumer, so they cannot
+drift. Per-board data is validated at build time by test/check_geom.py
+(make check-geom, every build): read16/program16 non-null; volume_bytes
 is a power of two in [128, 8192] equal to the linker region size; context
-points at the linker storage symbols. Board initializers take these values
-from shared enums (RV32FS_RECORD_BYTES, RV32FTL_PROGRAM_UNIT, ...).
-rv32fs_init() additionally runs a minimal runtime assert (callbacks +
-volume) and panics with E005 on failure.
+points at the linker storage symbols. rv32fs_init() additionally runs a
+minimal runtime assert (callbacks + volume; LTO currently folds it away)
+and panics with E005 on failure.
 fs_media() returns &rv32sd_media when kctx.fs_work.mount ==
 RV32FS_MOUNT_SD0 else &rv32fs_media. fs_enter sets fs_work.mount for media
 mounts; fs_init_media selects the descriptor explicitly, calls optional
@@ -73,24 +67,22 @@ construction; fs_rd keeps a single entry bound check on off+len):
     otherwise calls erase_block(page).
 Chunk/page arithmetic: records = volume_bytes >> 6; record offset =
 record_index << 6; erase_block argument is page index; boards erase one
-64 B page at offset erase_index << 6. erased_byte is 0xFF and blank
+64 B page at offset erase_index << 6. Erased media reads as 0xFF and blank
 detection uses full-record 0xFFFF half-word reads.
-rww declares whether programs/execute fetch can overlap the media window:
-QEMU marks SAFE because its RAM-backed media has no XIP conflict; CH32
-marks NONE and guards every flash program/erase target against code/flash
-regions (below).
+Overlap safety is enforced by the board callbacks themselves: QEMU's
+RAM-backed media has no XIP conflict; CH32 guards every flash
+program/erase target against code/flash regions (below).
 
 Media backends
 --------------
 QEMU (src/board/qemu-riscv32/hal_qemu.c):
-  rv32fs_media: volume_bytes=1024, record_size=64, program_unit=2,
-    record_shift=6, erased_byte=0xFF, rww=RV32FTL_RWW_SAFE,
-    context=&_storage_start; .init=qemu_storage_init fills 1024 bytes 0xFF
+  rv32fs_media: volume_bytes=1024, context=&_storage_start;
+    .init=qemu_storage_init fills 1024 bytes 0xFF
     at boot; read16 returns little-endian pair from byte array; program16
     writes two bytes; erase_block fills the 64 B page at erase_index<<6
     with 0xFF.
-  rv32sd_media: volume_bytes=4096, same geometry/callbacks,
-    rww=RV32FTL_RWW_SAFE, context=&_sd_start, .init=qemu_sd_init fills
+  rv32sd_media: volume_bytes=4096, same callbacks,
+    context=&_sd_start, .init=qemu_sd_init fills
     4096 bytes 0xFF.
   Linker (qemu.ld): NOLOAD storage 1024 B @0x80010000..0x80010400 and
   sdstore 4096 B @0x80010400..0x80011400; asserts exact boundaries.
@@ -98,12 +90,11 @@ QEMU (src/board/qemu-riscv32/hal_qemu.c):
   are re-formatted each QEMU run (not host-persistent).
 
 CH32V003 (src/board/ch32v003/hal_ch32v003.c):
-  rv32fs_media: volume_bytes=1024, record_size=64, program_unit=2,
-    record_shift=6, erased_byte=0xFF, rww=RV32FTL_RWW_NONE,
-    context=&_storage_start (0x3c00), init=NULL; read16 reads
+  rv32fs_media: volume_bytes=1024, context=&_storage_start (0x3c00),
+    init=NULL; read16 reads
     memory-mapped flash half-word at context+offset.
-  rv32sd_media: volume_bytes=1024, same geometry fields,
-    rww=RV32FTL_RWW_NONE, context=&_sd_start (0x3800), same callbacks.
+  rv32sd_media: volume_bytes=1024, context=&_sd_start (0x3800),
+    same callbacks.
   ch32_flash_target(context, offset, len) (noinline/noipa) guards all
     program/erase target addresses: it masks context with ~0x400 and
     requires equality with &_sd_start, allowing both &_sd_start and
@@ -119,9 +110,9 @@ CH32V003 (src/board/ch32v003/hal_ch32v003.c):
     restores lock bits with the same merged RMW (64 B page erase).
   Linker (ch32v003.ld): flash region 14336 B (0x0000..0x3800); sdstore
     NOLOAD 1024 B @0x3800..0x3c00; storage NOLOAD 1024 B @0x3c00..0x4000;
-    asserts firmware text+data <= 9216 B, _etext and data load end
+    asserts firmware text+data <= 10240 B, _etext and data load end
     <= _sd_start, _sd_end <= _storage_start, exact media boundaries,
-    region capacities and linked SRAM <= 480 B. This overlap safeguard
+    region capacities and linked SRAM <= 800 B. This overlap safeguard
     keeps executing firmware out of erased/programmed flash pages. Blank
     erased flash formats on first boot; subsequent boots scan existing
     records. CH32 backend is compile/link-verified only, not run on
@@ -134,19 +125,20 @@ scan/record workspace in kctx.fs_work (16 B), fs_seq[2] (4 B),
 fs_cursor[2] (2 B).
 There are no sector buffers, caches, page copies, or lookup tables on the
 stack or in SRAM. Media descriptors are const/rodata in flash. Current
-linked footprint is 472 B total SRAM including U region 320 B, istack
-76 B, .bss 76 B (kctx 76); see docs/build.txt.
+linked footprint is 800 B total SRAM including U region 596 B, istack
+88 B, .bss 116 B (kctx 116); see docs/build.txt.
 
 Porting notes / future media
 ----------------------------
 A new board implements the callbacks for its storage and defines
 rv32fs_media (and optionally rv32sd_media) with context pointing at its
-storage, valid geometry fields and explicit rww (SAFE or NONE), with
+storage and a volume matching its linker region, with
 program/erase callbacks enforcing their own target range/alignment guards
 against firmware/execute regions; no core C changes. Future EEPROM/SPI
-NOR/SD/NAND backends can use the descriptor fields (erase_block,
-program_unit, erased_byte, rww) and provide their own buffering/sync as
-needed; v1 FS assumes 64 B records and erases per record page, with
+NOR/SD/NAND backends can use the descriptor callback fields (init,
+read16, program16, erase_block) and provide their own buffering/sync as
+needed; v1 FS assumes 64 B records (compile-time enums) and erases per
+record page, with
 performance/wear improvements (GC, sequence relocation) deferred. Flash
 program callbacks must tolerate erased-before-program semantics because
 fs_emit erases stale/invalid pages before reusing them.

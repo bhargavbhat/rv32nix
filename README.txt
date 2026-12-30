@@ -21,20 +21,20 @@ Current State:
   3 words per stage (command + 2 args) and 23 stored input chars; line editing
   keeps printable echo, backspace and CR/LF only (ESC and other control bytes
   are ignored)
-- current sizing: QEMU text 9164 B, CH32 text 9208 B (both <=9216 B
-  9 KiB flash gate enforced by linker script assertions, make check-size, and
+- current sizing: QEMU text 9692 B, CH32 text 9744 B (both <=10240 B
+  10 KiB flash gate enforced by linker script assertions, make check-size, and
   the build-time geometry gate make check-geom;
   CH32 has 1 KiB internal + 1 KiB SD storage reserved below its 14 KiB
-  linker flash region); linked SRAM 472 B (320 B U region including 212 B
-  shell stack, 76 B .bss holding 76 B kctx, 76 B interrupt stack; K region
-  152/160 B used; static stack estimate main 204/212 B, trap 56/76 B QEMU
-  and 44/76 B CH32; QEMU GDB-only runtime probe high-water shell 184/212 B,
-  istack 52/76 B, no firmware instrumentation)
+  linker flash region); linked SRAM 800 B (596 B U region including 248 B
+  shell stack and 3x88 B background stacks, 116 B .bss holding 116 B kctx,
+  88 B interrupt stack; K region 204/208 B used; static stack estimate
+  main 208/248 B, trap 80/88 B; QEMU GDB-only runtime probe high-water
+  shell 188/248 B, istack 72/88 B, no firmware instrumentation)
 - Makefile OBJS order (uhelp, userland, kernel, ubox, process, hal,
   board_hal, rv32fs) is layout-tuned for the single LTO text block so
   -mrelax compresses more calls/jumps; preserve it when re-measuring
-- pow2 alignment invariants retained (64 B records, 8 B dirents/proc, mount
-  shift 6; static assertions cover proc/record/dirent pow2 sizes)
+- pow2 alignment invariants retained (64 B records, 8 B dirents, mount
+  shift 6; static assertions cover record/dirent pow2 sizes; PCB is 12 B)
 - HAL is bound at link time through const hal_ops and hal_core wrappers; no
   runtime kctx.hal pointer (hal_state starts at kctx offset 0)
 - shell append redirection '>>' uses SYS_O_CREATE|SYS_O_APPEND and
@@ -48,8 +48,9 @@ Current State:
   minimal boot assert in rv32fs_init),
   record headers/blank state, SUPER "VFS1", inode metadata and dirent
   metadata; kctx tracks fg_pid and console Ctrl+C/Ctrl+Z map to
-  SIGINT/SIGTSTP for the foreground pid; two process slots retained because
-  four slots would need 560 B linked SRAM (>480 B budget and region caps)
+  SIGINT/SIGTSTP for the foreground pid; four preemptive process slots
+  (timer-tick trap switching, voluntary MSIP switches for blocking paths);
+  a fifth slot would exceed the 800 B SRAM gate
 - shell prompt is "#" with no cwd or banner
 - console exposed as /dev/ttyS0 with stdin/stdout/stderr aliases; /dev
   also exposes 16 GPIO pins as /dev/gpio0..gpio15
