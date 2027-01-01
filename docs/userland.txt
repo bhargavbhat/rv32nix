@@ -5,25 +5,29 @@ Overview
 --------
 src/userland.c is a tiny busybox-style multicall userland linked into the
 kernel image. It contains the shell, builtins echo/cd/pwd, and an applet
-registry of 14 names: echo, cd, pwd, ls, cat, cp, rm, mv, mkdir, rmdir,
-mount, umount, ps, kill, sleep. The rename alias was removed; mv continues to
-call the kernel rename syscall. Userland includes only syscall.h,
-userland.h, applets.h and uapi.h; all filesystem, GPIO, console and process
-interactions go through sys_* calls. It never includes rv32nix.h, hal.h,
-rv32fs.h, or process.h.
+registry of 22 names: echo, cd, pwd, ls, cat, cp, rm, mv, mkdir, rmdir,
+mount, umount, ps, kill, sleep, date, uptime, true, false, test, jobs, fg.
+The rename alias was removed; mv continues to call the kernel rename
+syscall. session_run() is the getty stub: it runs /etc/rc once per boot
+then /etc/profile per login (both auto-created with a "true" default when
+missing), then enters the prompt loop — no banner, user or password.
+Userland includes syscall.h, userland.h, applets.h, uapi.h, process.h
+and kctx.h; filesystem/GPIO/console interactions go through sys_* calls
+(jobs/fg additionally read kctx.bg_pid/fg_pid directly).
 
 Files
 -----
 src/config.h       shared numeric limits as plain enums (no macros)
-src/userland.c     shell loop, bare backspace/printable line editing,
-                   tokenizer, stage parser/runner, builtins echo/cd/pwd,
-                   raw E-code diagnostics
+src/userland.c     shell loop (kernel canonical input; no local editor),
+                   tokenizer, stage parser/runner incl. bg jobs and
+                   concurrent pipe stage 2, builtins echo/cd/pwd
 src/ubox.c         consolidated applet implementations (echo, cd, pwd plus
-                   ls/cat/cp/rm/mv/mkdir/rmdir/mount/umount/ps/kill routing)
+                   ls/cat/cp/rm/mv/mkdir/rmdir/mount/umount/ps/kill/sleep/
+                   date/true/false/test/jobs/fg routing)
 src/uhelp.c        shared helpers: udec, put_u16, u_copy_paths
 src/applets.h      UBOX_* command enum and ubox_main prototype
 src/uapi.h         internal userland helper API (u_error, udec, put_u16, ...)
-src/userland.h     uctx/tool layout, constants, userland_run()
+src/userland.h     uctx/tool layout, constants, userland_run(), session_run()
 docs/              module documentation; core C has no comments
 
 Constants (config.h / userland.h)
@@ -49,16 +53,18 @@ Per-slot userland state (input_buffer[24], arg_off[3], input_len, in_fd,
 out_fd, ring_pos/len[2], cmd_argc/stage/delim) lives in struct proc
 (see process.txt), reached via utask (current-task pointer updated on
 every trap switch). The tool union (12 B) and pipe rings (2x16 B) are
-singleton .bss globals in userland.c (shell-only helpers; entry tasks
-must not call ubox helpers).
+singleton .bss globals in userland.c, now shared with bg/pipe tasks in
+their own slots (concurrent access is the pipe itself; tool transient
+races between a bg applet and the shell remain a documented v1 caveat).
 Writable syscall buffers: the current task's input_buffer, the tool
 transient, or the current task's own stack (proc_stack_ok). The old
-num_buf[4] and esc fields were removed; line-editing read/echo uses
-tool.buf[0].
+num_buf[4] and esc fields were removed; line editing is kernel-side
+(con_read canonical refill into the fg task's input_buffer).
 
 union tool_mem is an explicit 12 B scratch area reused because only one
 applet runs at a time in the shell process. Members:
-  buf[12]        raw bytes (shell line read/echo byte, applet scratch)
+  buf[12]        raw bytes (applet scratch; the shell reads input into a
+                   stack local, not tool.buf)
   ls             char name[8]; struct sys_stat st
   pwd/cat/cp/ps  use small stack locals; tool union is 12 B (CFG_TOOL_BYTES)
 Raw console diagnostics use a 6 B stack local in u_error, not tool scratch.
@@ -66,13 +72,17 @@ Raw console diagnostics use a 6 B stack local in u_error, not tool scratch.
 Stream layer (stdin/stdout and pipeline rings)
 ----------------------------------------------
 Applets read stdin and write stdout through userland wrappers:
-  uout_write(buf,len)  if out_fd == UFD_RING, append bytes to
-                       pipe_ring[out_ring] while ring_len < 16 (dropping
-                       overflow; returns bytes appended); else
-                       sys_write(out_fd,buf,len).
+  uout_write(buf,len)  if out_fd == UFD_RING, append bytes to the single
+                       circular 16 B pipe_ring: sequential mode drops
+                       overflow; concurrent mode blocks (chan 3) while
+                       full, discarding if the consumer died. Returns
+                       bytes appended; else sys_write(out_fd,buf,len).
   u_read_byte(fd,ch)   fd >= 0 -> sys_read(fd,ch,1); else if in_fd ==
-                       UFD_RING, read one ring byte into ch and return 0/1;
-                       otherwise sys_read((int)in_fd,ch,1).
+                       UFD_RING, read one ring byte into ch (concurrent
+                       mode blocks chan 4 while empty until EOF, then
+                       returns 0; sequential mode uses the ring_len
+                       snapshot and returns 0 at its end); otherwise
+                       sys_read((int)in_fd,ch,1).
   uputs(s)             returns uout_write(s,ulen(s)); shared word output
                        helper (echo uses it). unewline(), uspace() are
                        similar output helpers through uout_write.
@@ -100,28 +110,42 @@ full producer matrix in docs/errors.txt):
 
 Shell input loop
 ----------------
-userland_run() calls shell_reset() then prints the prompt "#" (no cwd, no
-boot banner or version printout).
-shell_reset() sets input_len=0, in_fd=stdin, out_fd=stdout (parser fields
-are reset by parse_stage; BSS leaves rings zero at boot). run_line()
-resets the current stage bank's ring_pos/ring_len at each stage start.
-The loop reads one byte at a time via
-sys_read(SYS_FD_STDIN, (char *)uctx.tool.buf, 1) (blocking; the kernel
-yields while the console is empty):
-  - NUL/read error: ignored.
-  - CR (13) or LF (10): echo CRLF raw; NUL-terminate input_buffer at
-    input_len; if nonempty, reset input_len=0 and call run_line(); then
-    shell_reset() and reprint the prompt (empty line just prints prompt).
-  - Backspace (8 or 127): if input_len>0, decrement, NUL-terminate and emit
-    "\b \b" raw; at empty buffer it does nothing (no output).
-  - Printable ASCII (32..126): store and echo one char while
-    input_len < INPUT_LEN-1 (23); further chars are silently ignored.
-  - All other control bytes (ESC, tab, etc.) are ignored and never stored
-    or echoed; there is no ESC/CSI/SS3 sequence parser. Kernel con_read
-    intercepts Ctrl+C (3) and Ctrl+Z (0x1a) for fg_pid and converts them
-    to SIGINT/SIGTSTP via proc_kill, so they never reach the shell buffer.
+session_run() (getty stub) runs /etc/rc once per boot and /etc/profile
+per login via run_file_lines() (missing files are created with a "true"
+default), then calls userland_run(), which resets and prints the prompt
+"#" (no cwd, no banner).
+Line editing is in the kernel (canonical con_read; see docs/kernel.txt):
+the shell loop simply reads bytes via sys_read(SYS_FD_STDIN, &ch, 1) into
+a stack local and appends them to input_buffer. EOF (Ctrl+D on empty
+line) reads as 0 and is ignored at the prompt. On '\n' it NUL-terminates,
+calls run_line() for nonempty lines (shell_reset() otherwise), calls
+bg_reap(), and reprints the prompt. shell_reset() clears input_len and
+the ring_pos/ring_len canonical-serve state — clearing ring state there
+is load-bearing: pipeline stages also use those fields, and stale values
+would make the kernel serve garbage instead of refilling.
 The shell does not exit; there is no exit applet or command. The prompt
 is printed after every accepted line; diagnostics use raw console stdout.
+
+Background jobs and concurrent pipelines
+----------------------------------------
+A trailing standalone `&` token (`cmd arg &`) runs the line in the free
+slot via sys_spawn_at(bg_runner,...) (one job at a time, kctx.bg_pid;
+a second is E028). The child re-parses its snapshot in its own slot;
+pipes inside a bg line execute sequentially in the child. `jobs` lists
+pid/state (reaping a finished child first); `fg` sets fg_pid to the
+child, waits it, restores fg_pid, and clears bg_pid; the prompt loop
+also reaps zombies before each prompt. Bg stdin reads spin (non-fg),
+output interleaves, and Ctrl+C during `fg` does not interrupt the child
+(nobody is reading the console while the shell waits).
+
+A two-stage pipeline (`a | b`, exactly one `|` token) runs concurrently
+when a slot is free: stage 2 is spawned into the free slot reading the
+16 B ring (blocking: producer sleeps chan 3 when full, consumer chan 4
+when empty and not EOF; stage 1 sets EOF and waits stage 2). Otherwise
+(including 3+ stages, or slot 2 busy with a bg job) pipelines run
+sequentially in the shell with the legacy snapshot ring semantics
+(overflow truncated). Interactive tty input consumed by stage 1 can
+corrupt the unparsed stage 2 text (canonical buffer is input_buffer).
 
 Tokenizer and stage parser
 -------------------------
@@ -164,23 +188,26 @@ stage_prepare() chooses stage streams:
   - Default in_fd: stage 0 -> SYS_FD_STDIN; later stages -> UFD_RING with
     in_ring=(stage-1)&1.
   - Explicit input redirection overrides that default for its stage.
-  - Default out_fd: if followed by '|' -> UFD_RING with
-    out_ring=stage&1; else SYS_FD_STDOUT.
+  - Default out_fd: if followed by '|' -> UFD_RING (the single circular
+    ring); else SYS_FD_STDOUT.
   - Explicit output redirection on a '|' stage replaces pipe output; the
-    next stage reads the bank reset above (empty input).
+    next stage then reads empty input (sequential) or waits for EOF
+    data that never comes beyond what was redirected (concurrent).
 stage_cleanup() closes any redirection fds 2..5 opened by parse_stage and
-restores in_fd=STDIN/out_fd=STDOUT. shell_reset() resets input_len, in_fd
-and out_fd only; parse_stage resets its own fields; BSS initializes both
-ring banks to zero.
+restores in_fd=STDIN/out_fd=STDOUT. shell_reset() resets input_len, in_fd,
+out_fd and the ring_pos/ring_len canonical-serve state; parse_stage
+resets its own fields; BSS initializes the ring to zero.
 run_one(argc) scans the compact applet_names blob linearly with scmp over
-14 names and calls ubox_main(i, argc). Unknown names print E002 and
+22 names and calls ubox_main(i, argc). Unknown names print E002 and
 return -1. Applet return values are ignored by the shell.
-Pipelines are sequential in the shell process: stage N writes directly to
-pipe_ring[N&1]; stage N+1 reads that same bank while potentially writing
+Pipelines: with a free slot and exactly one `|`, stage 2 is spawned
+concurrently (blocking ring, chan 3/4 sleep/wakeup, EOF on producer
+completion); otherwise stages run sequentially in the shell process:
+stage N writes directly to the single pipe_ring; stage N+1 reads it
+(while potentially writing
 the other bank. Each ring holds at most 16 B; output beyond 16 B is
-dropped (lossy), and an empty/overridden upstream stage yields empty
-input. There is no kernel pipe, no concurrent producer/consumer and no
-blocking pipe wait.
+dropped (lossy in sequential mode only), and an empty/overridden
+upstream stage yields empty input. There is no kernel pipe object.
 
 Applet summaries
 ----------------

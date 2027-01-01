@@ -10,26 +10,32 @@ Project goals are:
 - portability to other similar ISAs like ARM and MIPS
 
 Current State:
-- 15 commands supported: echo, cd, pwd, ls, cat, cp, rm, mv, mkdir, rmdir,
-  mount, umount, ps, kill and sleep (rename alias removed; mv retains rename);
+- 22 applet names supported: echo, cd, pwd, ls, cat, cp, rm, mv, mkdir,
+  rmdir, mount, umount, ps, kill, sleep, date, uptime, true, false, test,
+  jobs, fg (rename alias removed; mv retains rename); /etc is an alias of
+  /home; /etc/rc runs once at boot and /etc/profile per login (getty stub
+  session_run, no banner/login);
   removed commands are no longer linked; ls always prints detailed entries
   (`dir name/` or `size name`); echo -x, cat -n and ls -l were removed;
   diagnostics/usage print one raw line `Exxx` where `xxx` is the three-digit
   errno code (e.g. `E002` ENOENT, `E022` EINVAL)
-- shell supports '<', '>', '>>' redirection and sequential '|' pipelines
-  using a single circular 16 B ring; ';' and '>>>' remain literal words; at most
+- shell supports '<', '>', '>>' redirection, background jobs (`cmd &`,
+  jobs/fg), kernel canonical tty input (echo/erase/Ctrl+U/Ctrl+D in
+  con_read), and pipelines over a single circular 16 B ring: 2-stage
+  pipelines run concurrently with blocking full/empty semantics when a
+  slot is free, 3+ stages run sequentially; ';' and '>>>' remain literal words; at most
   3 words per stage (command + 2 args) and 23 stored input chars; line editing
   keeps printable echo, backspace and CR/LF only (ESC and other control bytes
   are ignored)
-- current sizing: QEMU text 10594 B, CH32 text 10602 B (both <=12288 B
+- current sizing: QEMU text 12270 B, CH32 text 12278 B (both <=12288 B
   12 KiB flash gate enforced by linker script assertions, make check-size, and
   the build-time geometry gate make check-geom;
   CH32 has 1 KiB internal + 1 KiB SD storage reserved below its 14 KiB
-  linker flash region); linked SRAM 1132 B (768 B U region of 3 uniform
-  256 B stacks, 260 B .bss holding 220 B kctx plus tool/ring, 104 B
-  interrupt stack; K region 364/384 B used; static stack estimate
-  main (boot/init path) 148/256 B, trap 96/104 B; QEMU GDB-only runtime
-  probe high-water shell 188/256 B, istack 80/104 B, no instrumentation)
+  linker flash region); linked SRAM 1136 B (768 B U region of 3 uniform
+  256 B stacks, 264 B .bss holding 220 B kctx plus tool/ring, 104 B
+  interrupt stack; K region 368/384 B used; static stack estimate
+  main (boot/init path) 132/256 B, trap 96/104 B; QEMU GDB-only runtime
+  probe high-water shell 232/256 B, istack 80/104 B, no instrumentation)
 - Makefile OBJS order (uhelp, userland, kernel, ubox, process, hal,
   board_hal, rv32fs) is layout-tuned for the single LTO text block so
   -mrelax compresses more calls/jumps; preserve it when re-measuring

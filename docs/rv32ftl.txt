@@ -125,8 +125,8 @@ scan/record workspace in kctx.fs_work (16 B), fs_seq[2] (4 B),
 fs_cursor[2] (2 B).
 There are no sector buffers, caches, page copies, or lookup tables on the
 stack or in SRAM. Media descriptors are const/rodata in flash. Current
-linked footprint is 1132 B total SRAM including U region 768 B, istack
-104 B, .bss 260 B (kctx 220 B); see docs/build.txt.
+linked footprint is 1136 B total SRAM including U region 768 B, istack
+104 B, .bss 264 B (kctx 220 B); see docs/build.txt.
 
 Porting notes / future media
 ----------------------------

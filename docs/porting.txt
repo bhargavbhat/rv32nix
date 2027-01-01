@@ -79,17 +79,17 @@ Stack contract
   4-byte words. No firmware stack painting, watermark or sched-entry check
   is linked. QEMU/CH32 tests estimate worst-case stack statically from
   objdump frames + call graph (including save/restore helper frames) and
-  gate both ELFs: main (boot/init path) 148/256 B and trap 96/104 B
+  gate both ELFs: main (boot/init path) 132/256 B and trap 96/104 B
   (48 B trap frame); the shell chain runs on stacks[1] and is covered
   by the runtime probe high-water
   currently. QEMU runtime probes are GDB-only (paint unused stack below
   SP/idle istack, run shell workloads, inspect lowest modified byte) and
-  measured shell 188/256 B and istack 80/104 B; CH32 remains
+  measured shell 232/256 B and istack 80/104 B; CH32 remains
   compile/link-verified only. Runtime safety
   is the physical SRAM edges on CH32 (shell stack starts at SRAM base,
   downward overflow faults), linker region asserts, the trap-entry istack
   lower-bound check, and static gates. Four process slots are supported
-  within the 1152 B interim SRAM gate (a fourth uniform slot would need 1024 B U + 424 B K = 1448 B).
+  within the 1152 B interim SRAM gate (a fourth uniform slot would need 1024 B U + 440 B K = 1464 B).
 - Stacks must be 4-byte addressable and fit in uint8_t sp4 units
   (<=255 words); static asserts check alignment and shell/bg sizes.
 - Stack grows downward on supported targets. On QEMU the 2 KB window is
@@ -195,7 +195,7 @@ Makefile variables select ISA and board:
   make                       default: ISA=riscv BOARD=qemu-riscv32
   make ch32                  make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
   make BOARD=ch32v003 BUILD_DIR=build/ch32v003 all
-  make test                  full 416-check QEMU+GDB/CH32 suite (metrics,
+  make test                  full 443-check QEMU+GDB/CH32 suite (metrics,
                              stack, validation, guards, gates, scheduler,
                              runtime probes); builds temporary CH32 ELF
 ARCHFLAGS = -march=rv32ec_zicsr -mabi=ilp32e -msmall-data-limit=512 -mrelax
@@ -263,13 +263,13 @@ for FS limits); GdbClient supports breakpoints, register get/set,
 continue_until_stop, chunked reads/writes and scratch helpers. CH32 is
 compile/link-verified only, not run on hardware; QEMU's memory window is a
 layout convention, not a hardware fault boundary. Current gates: flash
-text+data <= 12288 B both targets (QEMU 10594 B, CH32 10602 B; margins
-1694 B and 1686 B), linked SRAM <= 1152 B (currently 1132 B both; U 768,
-K used 364: istack 104 + .bss 260 (kctx 220 + tool/ring/utask)), static
-stack est main 148/256 B and trap 96/104 B. QEMU GDB-only runtime probes (no
-firmware instrumentation) measured shell 188/256 B and istack 80/104 B
+text+data <= 12288 B both targets (QEMU 12270 B, CH32 12278 B; margins
+18 B and 10 B — very thin), linked SRAM <= 1152 B (currently 1136 B both; U 768,
+K used 364: istack 104 + .bss 264 (kctx 220 + tool/ring/utask)), static
+stack est main 132/256 B and trap 96/104 B. QEMU GDB-only runtime probes (no
+firmware instrumentation) measured shell 232/256 B and istack 80/104 B
 under shell workloads. Pow2 alignment invariants retained: record 64 B,
 dirent 8 B, proc 8 B, mount shift 6, and static compile assertions cover
 proc/record/dirent pow2 sizes. CH32 flash region is 14336 B (0x3800) with 1 KiB
 sdstore + 1 KiB storage; 2 KiB storage reserved. Two process slots are
-kept: a fourth uniform slot would need 1024 B U + 424 B K = 1448 B > 1152 B budget.
+kept: a fourth uniform slot would need 1024 B U + 440 B K = 1464 B > 1152 B budget.

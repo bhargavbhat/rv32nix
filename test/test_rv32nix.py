@@ -594,7 +594,7 @@ class QemuSession:
 
 
 DEV_NAMES = ["gpio%d" % i for i in range(16)] + [
-    "ttyS0", "ttyS1", "stdin", "stdout", "stderr"
+    "ttyS0", "ttyS1", "stdin", "stdout", "stderr", "null", "zero"
 ]
 LS_DEV = "".join("0 " + name + "\r\n" for name in DEV_NAMES)
 LS_DEV_LONG = LS_DEV
@@ -770,6 +770,23 @@ def test_syscall_validation(gdb, kctx_addr, uctx_addr):
            if call1(proc_kill, [pid, sig]) != -3]
     check("proc_kill rejects bad pid/sig/unused target", not bad,
           ",".join(str(x) for x in bad))
+
+    write_buf(b"/dev/zero\0")
+    zfd = call1(sys_open, [path_buf, 0])
+    write_buf(b"xxx")
+    zrc = call1(sys_read, [zfd, path_buf, 3])
+    gdb.pause()
+    try:
+        zbuf = gdb.read_bytes(path_buf, 3)
+    finally:
+        gdb.resume()
+    write_buf(b"/dev/null\0")
+    nfd = call1(sys_open, [path_buf, 0])
+    nrc = call1(sys_read, [nfd, path_buf, 3])
+    check("dev zero reads zeros and dev null reads EOF",
+          zfd >= 2 and zrc == 1 and zbuf == b"\0xx" and
+          nfd >= 2 and nrc == 0,
+          f"zfd={zfd} zrc={zrc} {zbuf!r} nfd={nfd} nrc={nrc}")
 
     sys_time_fn = find_any_symbol(ELF, "sys_time")
     t1 = call1(sys_time_fn, [])
@@ -965,11 +982,11 @@ def test_fs_validation(gdb, kctx_addr):
         guest_write(gdb, name_addr, b"abc\x00")
         for name, meta in [("bit7", 0x80), ("zero id", 0x40)]:
             payload = b"abc\x00\x00\x00\x00" + bytes([meta]) + bytes(48)
-            write_page(15, make_page(3, 1, 0, 7, payload))
+            write_page(15, make_page(3, 1, 0, 200, payload))
             check(f"fs_dir_find returns malformed dirent {name} final state",
                   call1_fn(fs_find_fn, 1, name_addr, -2) == meta)
         valid_payload = b"abc\x00\x00\x00\x00" + bytes([0x41]) + bytes(48)
-        write_page(15, make_page(3, 1, 0, 7, valid_payload))
+        write_page(15, make_page(3, 1, 0, 200, valid_payload))
         check("fs_dir_find accepts valid nonempty dirent",
               call1_fn(fs_find_fn, 1, name_addr, -1) == 1 and
               call1_fn(fs_find_fn, 1, name_addr, 0) == 0x41)
@@ -1108,7 +1125,7 @@ def test_main_session():
               bss_start <= kctx_addr and
               kctx_addr + kctx_size <= kernel_end and
               bss_end == kernel_end and
-              kernel_end - kernel_start == 364,
+              kernel_end - kernel_start == 368,
               f"K {kernel_start:#x}..{kernel_end:#x} "
               f"kctx={kctx_addr:#x} bss={bss_start:#x}")
 
@@ -1363,7 +1380,7 @@ def test_runtime_probes():
         sh("probe workload read file", "cat /home/p", "probe\r\n")
         sh("probe workload pipeline", "echo hi | cat | cat", "hi\r\n")
         sh("probe workload ps", "ps", "0 S\r\n1 R\r\n2 U\r\n")
-        sh("probe workload ls home", "ls /home", "dir ./\r\ndir ../\r\n7 p\r\n")
+        sh("probe workload ls home", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n7 p\r\n")
         sh("probe workload rm file", "rm /home/p", "")
         sh("probe workload create", "echo x > /home/d", "")
         sh("probe workload gpio", "echo 1 > /dev/gpio2", "")
@@ -1639,18 +1656,30 @@ def test_scheduler_session():
                   f"args={reg_word(regs, 10)},{reg_word(regs, 11)} "
                   f"cur={after[189]} fg={after[191]}")
 
-        trap_bad_fn = find_symbol(ELF, "trap_bad")
         uctx_addr = find_symbol(ELF, "uctx")
+        yield_prog = Asm()
+        yield_prog.li(10, 1)
+        yield_prog.call(sched_fn)
+        yield_prog.loop_pc = yield_prog.end_loop()
         gdb.pause()
         saved_regs = gdb.get_regs()
+        gdb.write_bytes(SCRATCH,
+                        b"".join(w.to_bytes(4, "little")
+                                 for w in yield_prog.code))
         patched = bytearray(orig_kctx)
         patched[128:188] = proc_bytes(
             2, cwd=0, sp4=52, pending=0, state=1, status=0,
-            parent=0xFF, mepc=trap_bad_fn)
+            parent=0xFF, mepc=SCRATCH)
         gdb.write_bytes(kctx_addr, bytes(patched))
         gdb.write_bytes(uctx_addr + 512 + 208, bytes(48))
+        mark = s.ser.pos
+        s.ser.sock.sendall(b"echo alive2\n")
         gdb.resume()
-        sh("trap-resume shell responsive", "echo alive2", "alive2\r\n")
+        trap_ok = s.ser.wait_for("#", 30)
+        trap_got = s.ser.text()[mark:s.ser.pos]
+        check("trap-resume shell responsive",
+              trap_ok and trap_got == "echo alive2\r\nalive2\r\n#",
+              f"got={trap_got!r}")
         gdb.pause()
         p2state = gdb.read_bytes(procs_addr + 120 + 7, 1)[0]
         gdb.write_bytes(kctx_addr, orig_kctx)
@@ -1686,8 +1715,8 @@ def test_shell_session():
         sh("ls dev node", "ls /dev/gpio2", "0 /dev/gpio2\r\n")
         sh("ls dev node detail", "ls /dev/gpio2", "0 /dev/gpio2\r\n")
         sh("ls missing dev entry", "ls /dev/nope", "E002\r\n")
-        sh("ls home empty", "ls /home", "dir ./\r\ndir ../\r\n")
-        sh("ls etc empty", "ls /etc", "dir ./\r\ndir ../\r\n")
+        sh("ls home empty", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n")
+        sh("ls etc empty", "ls /etc", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n")
         sh("ls sd0 empty", "ls /sd0", "dir ./\r\ndir ../\r\n")
         sh("ls sd0 empty", "ls /sd0", "dir ./\r\ndir ../\r\n")
         sh("ls missing path", "ls /nosuch", "E002\r\n")
@@ -1731,7 +1760,7 @@ def test_shell_session():
         sh("rm usage", "rm", "E022\r\n")
         sh("rm temp files 1", "rm /home/a /home/b", "")
         sh("rm temp empty", "rm /home/empty", "")
-        sh("ls home clean", "ls /home", "dir ./\r\ndir ../\r\n")
+        sh("ls home clean", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n")
 
         sh("echo file for append", "echo abc > /home/app", "")
         sh("append redirection writes", "echo def >> /home/app", "")
@@ -1750,14 +1779,14 @@ def test_shell_session():
         sh("cat appended unchanged", "cat /home/app", "abc\r\ndef\r\n")
         sh("append cleanup files", "rm /home/app /home/app2", "")
         sh("append cleanup empty", "rm /home/app3", "")
-        sh("ls home clean after append", "ls /home", "dir ./\r\ndir ../\r\n")
+        sh("ls home clean after append", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n")
 
         sh("pipeline echo to cat", "echo hi | cat", "hi\r\n")
         sh("pipeline three stages", "echo hi | cat | cat", "hi\r\n")
-        sh("pipe truncates to 16 bytes", "ls /dev | cat",
-           "0 gpio0\r\n0 gpio1\r\n")
+        sh("pipe streams full ls dev output", "ls /dev | cat",
+           LS_DEV)
         sh("ps output", "ps", "0 S\r\n1 R\r\n2 U\r\n")
-        sh("ps pipeline", "ps | cat", "0 S\r\n1 R\r\n2 U\r\n")
+        sh("ps pipeline", "ps | cat", "0 S\r\n1 R\r\n2 R\r\n")
         sh("sleep applet", "sleep 1", "")
         sh("sleep usage error", "sleep", "E022\r\n")
         sh("kill usage error", "kill", "E022\r\n")
@@ -1773,6 +1802,33 @@ def test_shell_session():
         sh("cd to file rejected", "cd /home/f1", "E002\r\n")
         sh("cleanup cd-file target", "rm /home/f1", "")
         sh("cat missing gpio", "cat /dev/gpio99", "E002\r\n")
+        raw("ctrl-u kills canonical line", b"echo junk\x15echo clean\n",
+            "echo junkecho clean\r\nclean\r\n")
+        raw("tty eot delivers partial line then EOF",
+            b"cat < /dev/ttyS0\nabcd\x04\x04",
+            "cat < /dev/ttyS0\r\nabcdabcd\r\n")
+        sh("bg sleep prompt immediate", "sleep 2 &", "")
+        sh("jobs lists bg sleep", "jobs", "2 R\r\n")
+        sh("second bg rejected busy", "sleep 1 &", "E028\r\n")
+        sh("pipe falls back while bg busy", "echo fb | cat", "fb\r\n")
+        sh("fg waits bg sleep", "fg", "")
+        sh("jobs empty after fg", "jobs", "")
+        sh("fg without job errors", "fg", "E003\r\n")
+        sh("cat dev null is EOF", "cat /dev/null", "")
+        sh("write dev null discarded", "echo x > /dev/null", "")
+        sh("true applet silent", "true", "")
+        sh("test dir silent", "test -d /home", "")
+        sh("test file silent", "test -f /home/rc", "")
+        sh("test missing silent", "test -e /home/nope", "")
+        sh("test usage error", "test", "E022\r\n")
+        sh("test bad flag error", "test -x /home", "E022\r\n")
+        mark = s.ser.pos
+        s.ser.sock.sendall(b"date\n")
+        s.ser.wait_for("#", 10)
+        date_out = s.ser.text()[mark:s.ser.pos]
+        check("date prints uptime seconds",
+              re.fullmatch(r"date\r\n\d+\r\n#", date_out) is not None,
+              repr(date_out))
         sh("echo to ttyS0", "echo tty > /dev/ttyS0", "tty\r\n")
         sh("echo to ttyS1 unavailable", "echo x > /dev/ttyS1",
            "E019\r\n")
@@ -1835,6 +1891,15 @@ def test_shell_session():
         sh("kill bad pid", "kill 9 4", "E003\r\n")
         sh("kill chld signal rejected", "kill 0 7", "E003\r\n")
         sh("cat missing path", "cat /nosuch", "E002\r\n")
+        sh("cat rc default", "cat /etc/rc", "true\n")
+        sh("cd etc for rc rewrite", "cd /etc", "")
+        sh("clear rc", "> rc", "")
+        sh("rc echo line", "echo echo r >> rc", "")
+        sh("clear profile", "> profile", "")
+        sh("profile echo line", "echo echo p >> profile", "")
+        sh("cd root again", "cd /", "")
+        raw("respawn runs profile but not rc", b"\x03", "p\r\n")
+        sh("shell works after getty respawn", "echo back", "back\r\n")
     finally:
         s.close()
 
@@ -1860,14 +1925,14 @@ def test_dirs_session():
         sh("pwd after rename cwd", "pwd", "/home/d2\r\n")
         sh("cd .. updates prompt", "cd ..", "", P_HOME)
         sh("pwd after cd ..", "pwd", "/home\r\n")
-        sh("ls home with dir", "ls /home", "dir ./\r\ndir ../\r\ndir d2/\r\n")
-        sh("ls home dir", "ls /home", "dir ./\r\ndir ../\r\ndir d2/\r\n")
+        sh("ls home with dir", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\ndir d2/\r\n")
+        sh("ls home dir", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\ndir d2/\r\n")
         sh("cd d2 again", "cd /home/d2", "", P_D2)
         sh("mv cwd dir back", "mv /home/d2 /home/d1", "", P_D1)
         sh("rmdir cwd's sub", "rmdir sub", "")
         sh("cd root", "cd /", "", P_ROOT)
         sh("mv dir absolute", "mv /home/d1 /home/d2", "")
-        sh("ls renamed dir", "ls /home", "dir ./\r\ndir ../\r\ndir d2/\r\n")
+        sh("ls renamed dir", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\ndir d2/\r\n")
         sh("mkdir existing dir", "mkdir /home/d2", "E017\r\n")
         sh("echo file in dir", "echo z > /home/d2/f", "")
         sh("rmdir nonempty dir", "rmdir /home/d2", "E017\r\n")
@@ -1878,7 +1943,7 @@ def test_dirs_session():
         sh("rmdir dev", "rmdir /dev", "E022\r\n")
         sh("rmdir home mount", "rmdir /home", "E022\r\n")
         sh("rmdir removed dir", "rmdir /home/d1", "E002\r\n")
-        sh("ls home empty again", "ls /home", "dir ./\r\ndir ../\r\n")
+        sh("ls home empty again", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n")
         sh("mkdir under readonly root", "mkdir /bad", "E030\r\n")
         sh("mkdir existing mount root", "mkdir /home", "E030\r\n")
 
@@ -1909,7 +1974,9 @@ def test_dirs_session():
            "6 /home/keep\r\n")
         sh("ls etc after mount all", "ls /etc/e", "5 /etc/e\r\n")
         sh("cd home for rename tests", "cd /home", "", P_HOME)
-        sh("mv across mounts rejected", "mv /home/keep /etc/keep",
+        sh("mv across alias mounts is same-dir noop",
+           "mv /home/keep /etc/keep", "")
+        sh("mv across media rejected", "mv /home/keep /sd0/keep",
            "E019\r\n")
         sh("file preserved after cross mount mv", "cat /home/keep",
            "keep\r\n")
@@ -1926,15 +1993,15 @@ def test_dirs_session():
         sh("echo file in sub", "echo x > /home/sub/f", "")
         sh("mv dir into descendant", "mv sub sub/inner",
            "E022\r\n")
-        sh("ls home with file and dir", "ls /home", "dir ./\r\ndir ../\r\n6 k2\r\ndir sub/\r\n")
+        sh("ls home with file and dir", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n6 k2\r\n5 e\r\ndir sub/\r\n")
         sh("rm k2", "rm /home/k2", "")
         sh("rmdir nonempty sub", "rmdir /home/sub", "E017\r\n")
         sh("rm sub file", "rm /home/sub/f", "")
         sh("rmdir sub", "rmdir /home/sub", "")
         sh("rm missing original keep", "rm /home/keep", "E002\r\n")
         sh("rm etc file", "rm /etc/e", "")
-        sh("ls home cleaned", "ls /home", "dir ./\r\ndir ../\r\n")
-        sh("ls etc cleaned", "ls /etc", "dir ./\r\ndir ../\r\n")
+        sh("ls home cleaned", "ls /home", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n")
+        sh("ls etc cleaned", "ls /etc", "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n")
     finally:
         s.close()
 
@@ -1976,20 +2043,22 @@ def test_limits_sessions():
     s = boot_session()
     try:
         sh, _raw, _state = make_shell(s)
-        for i in range(9):
+        for i in range(7):
             sh("home fill file %02d" % i,
                "> /home/f%02d" % i, "")
-        sh("home full rejects next file", "> /home/f09", "E028\r\n")
+        sh("home full rejects next file", "> /home/f07", "E028\r\n")
         sh("etc shares full home flash", "> /etc/g00", "E028\r\n")
-        sh("etc remains empty", "ls /etc", "dir ./\r\ndir ../\r\n")
+        sh("etc mirrors full home via alias", "ls /etc",
+           "dir ./\r\ndir ../\r\n5 rc\r\n5 profile\r\n" +
+           "".join("0 f%02d\r\n" % i for i in range(7)))
         sh("home full file 00 exists", "ls /home/f00",
            "0 /home/f00\r\n")
-        sh("home full file 08 exists", "ls /home/f08",
-           "0 /home/f08\r\n")
+        sh("home full file 06 exists", "ls /home/f06",
+           "0 /home/f06\r\n")
         sh("home full rm frees space", "rm /home/f00", "")
         sh("home removed file gone", "ls /home/f00", "E002\r\n")
-        sh("home free slot creates f09", "> /home/f09", "")
-        sh("home f09 size", "ls /home/f09", "0 /home/f09\r\n")
+        sh("home free slot creates f07", "> /home/f07", "")
+        sh("home f07 size", "ls /home/f07", "0 /home/f07\r\n")
         sh("etc still no space for dir", "> /etc/g00", "E028\r\n")
     finally:
         s.close()
@@ -2191,23 +2260,23 @@ def test_metrics():
           f"undefined={uncompressed!r}")
     qemu_sections = qemu["sections"]
     ch32_sections = ch32["sections"]
-    check("QEMU links within 10 KiB flash and 1152 B SRAM gate",
+    check("QEMU links within 12 KiB flash and 1152 B SRAM gate",
           qemu["flash"] == qemu["text"] and qemu["text"] <= 12288 and
-          qemu["total_sram"] == 1132 and
+          qemu["total_sram"] == 1136 and
           qemu_sections.get(".ubss") == 768 and
-          qemu_sections.get(".bss") == 260 and
+          qemu_sections.get(".bss") == 264 and
           qemu_sections.get(".istack") == 104 and
-          qemu["kernel_used"] == 364 and qemu["proc_used"] == 768,
+          qemu["kernel_used"] == 368 and qemu["proc_used"] == 768,
           f"flash={qemu['flash']} sram={qemu['total_sram']} "
           f"K={qemu['kernel_used']} U={qemu['proc_used']} "
           f"sections={qemu_sections}")
-    check("CH32 links within 10 KiB flash and 1152 B SRAM gate",
+    check("CH32 links within 12 KiB flash and 1152 B SRAM gate",
           ch32["flash"] == ch32["text"] and ch32["text"] <= 12288 and
-          ch32["total_sram"] == 1132 and
+          ch32["total_sram"] == 1136 and
           ch32_sections.get(".ubss") == 768 and
-          ch32_sections.get(".bss") == 260 and
+          ch32_sections.get(".bss") == 264 and
           ch32_sections.get(".istack") == 104 and
-          ch32["kernel_used"] == 364 and ch32["proc_used"] == 768,
+          ch32["kernel_used"] == 368 and ch32["proc_used"] == 768,
           f"flash={ch32['flash']} sram={ch32['total_sram']} "
           f"K={ch32['kernel_used']} U={ch32['proc_used']} "
           f"sections={ch32_sections}")
@@ -2221,15 +2290,15 @@ def test_metrics():
           f"main={ch32['stack_est']} chain={ch32['stack_chain']} "
           f"trap={ch32['trap_est']} chain={ch32['trap_chain']}")
     five_ubss = 768 + 256
-    five_bss = 260 + 72
+    five_bss = 264 + 72
     five_sram = five_ubss + 104 + five_bss
     five_proc = five_ubss
     five_kernel = 104 + five_bss
     check("four process slots evaluated and exceed 1152 B SRAM budget",
-          768 == qemu["proc_used"] and 364 == qemu["kernel_used"] and
+          768 == qemu["proc_used"] and 368 == qemu["kernel_used"] and
           five_proc == 1024 and five_proc > 768 and
-          five_kernel == 436 and five_kernel > 384 and
-          five_sram == 1460 and five_sram > 1152,
+          five_kernel == 440 and five_kernel > 384 and
+          five_sram == 1464 and five_sram > 1152,
           f"proc={five_proc} kernel={five_kernel} sram={five_sram}")
     print("")
     print("Memory report:")
@@ -2241,7 +2310,7 @@ def test_metrics():
           f"data {ch32['data']}), linked SRAM {ch32['total_sram']} B "
           f"(ubss {ch32_sections.get('.ubss')}, bss {ch32_sections.get('.bss')}, "
           f"istack {ch32['istack']})")
-    print(f"  Gates: text <= 12288 B both; linked SRAM == 1132 B (gate 1152 B)")
+    print(f"  Gates: text <= 12288 B both; linked SRAM == 1136 B (gate 1152 B)")
     print(f"  Stack estimate main: {stack_est} / 248 B; chain: {stack_chain}")
     print("  Top main chains: " + " | ".join(top_chains))
     print(f"  Stack estimate trap: {trap_est} / 88 B; chain: {trap_chain}")

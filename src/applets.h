@@ -17,6 +17,13 @@ enum
     UBOX_PS,
     UBOX_KILL,
     UBOX_SLEEP,
+    UBOX_DATE,
+    UBOX_UPTIME,
+    UBOX_TRUE,
+    UBOX_FALSE,
+    UBOX_TEST,
+    UBOX_JOBS,
+    UBOX_FG,
     UBOX_COUNT
 };
 

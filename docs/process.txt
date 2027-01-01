@@ -11,16 +11,22 @@ same 4 fds, same per-slot userland state. Signals are fixed-action
 terminate-only ("signals-lite"): pending terminate bits zombie the
 process at delivery; TSTP/CONT/CHLD bits are cleared and ignored (there
 is no blocked mask and no stop/resume machinery). State 3 (PROC_SLEEP)
-is used only by proc_wait() sleeping on channel 1 (see Scheduler).
+is used by blocking waits on sleep channels 1 (proc_wait), 3 (pipe
+producer, ring full) and 4 (pipe consumer, ring empty); see Scheduler.
 Switching happens in the trap handler via trap frames
 (src/isa/riscv/trap.s, 48 B frame including s0/s1); switch.s only
 supplies the compiler's -msave-restore prologue helpers.
 
 Boot model (init):
   main() runs on slot 0's stack as the boot context and becomes init:
-  init_run() (kernel.c) spawns userland_run() into the first free slot,
+  init_run() (kernel.c) spawns session_run() (the getty stub) into the
+  first free slot,
   records it in fg_pid, and proc_wait()s for it; on zombie it reaps and
-  respawns a fresh shell. Ctrl+C therefore kills and respawns the shell
+  respawns a fresh session. session_run() (userland.c) runs /etc/rc
+  once per boot (kctx.boot_done, recreated with a `true` default when
+  missing), then /etc/profile on every login, then falls into
+  userland_run(). There is no banner, username or password. Ctrl+C
+  therefore kills and respawns the shell
   instead of wedging the system. Orphaned children are reparented to
   pid 0 on zombie transition, so init can always reap them.
 
@@ -30,7 +36,8 @@ src/process.h/.c   offsets/constants, task layout, process table,
                    sched(), signals
 src/kctx.h         kernel context struct (hal state, tasks, sched bytes,
                    mounted bits, FS workspace/sequence/cursors)
-src/userland.h     uctx stacks struct, tool transient, userland_run()
+src/userland.h     uctx stacks struct, tool transient, userland_run(),
+                   session_run()
 src/isa.h          ISA seam; src/isa/riscv/ has RISC-V asm and isa_impl.h
 
 Constants
@@ -66,7 +73,7 @@ CH32 0x20000000):
   Writable syscall buffers: the current task's input_buffer, the tool
   transient, or the current task's own stack (is_rw_ptr/proc_stack_ok).
 
-K region (384 B capacity, 364 B linked usage; QEMU 0x80008680,
+K region (384 B capacity, 368 B linked usage; QEMU 0x80008680,
 CH32 0x20000680):
   +0x000 istack                104 B, NOLOAD interrupt stack
   +0x058 .bss (268 B): utask ptr, tool, pipe rings, then kctx (220 B):
@@ -78,10 +85,11 @@ CH32 0x20000680):
                                         union inode6/dirent8/word4 padded 8)
     +0xda fs_seq[2]               4 B (per-media 16-bit sequences)
     +0xde fs_cursor[2]            2 B (per-media round-robin page cursors)
-    +0xe2 padding                 2 B (alignment to 220 B)
-  Linked SRAM = .ubss 768 + .bss 260 + .istack 104 = 1132 B.
+    +0xe2 boot_done               1 B (rc already ran this boot)
+    +0xe3 bg_pid                  1 B (single background job pid, 0xFF=none)
+  Linked SRAM = .ubss 768 + .bss 264 + .istack 104 = 1136 B.
   Linker regions assert exact placement; start.s zeroes .bss and
-  .proc_bss. (1132 B is the interim uniform-slot layout; the 1024 B
+  .proc_bss. (1136 B is the interim uniform-slot layout; the 1024 B
   target needs 216 B stacks after chain slimming — see Limitations.)
 
 Process control block
@@ -116,10 +124,15 @@ Signals (signals-lite, fixed actions only, no user handler table):
   status=chan under preempt_count, drops the count and sched(1)s; it
   loops until the state leaves PROC_SLEEP (peer switch, in-place wakeup,
   or delivery), restoring RUNNING from READY on return. proc_wakeup(chan)
-  marks sleepers on chan READY. Only proc_wait uses it (channel 1, woken
-  by the zombie transition in proc_set_state); console input does not
-  sleep — con_read spin-yields with sched(1), since its poll must not
-  depend on timer ticks (deferred RX-interrupt wakeup).
+  marks sleepers on chan READY. Users: proc_wait (chan 1, woken by the
+  zombie transition in proc_set_state, which also wakes 3/4), pipe
+  producer (chan 3 when the 16 B ring is full) and pipe consumer
+  (chan 4 when empty and not EOF). Callers must check the condition and
+  sleep atomically: increment preempt_count before checking, and
+  proc_sleep_locked sets PROC_SLEEP while still held — a lost wakeup
+  here deadlocks (found by test). Console input does not sleep —
+  con_read's canonical refill spin-yields with sched(1) between polls,
+  since it must not depend on timer ticks (deferred RX-interrupt wakeup).
 
 Stack mapping
 -------------
@@ -127,7 +140,7 @@ proc_stack_base(pid) is &uctx.stacks[pid][0] for every pid; size is
 CFG_STACK_BYTES (256) for all slots. sp4 is a byte offset/4 from that
 base; compile-time asserts check alignment. Static test-time estimates
 (objdump frames + call graph, including __riscv_save/restore prologues):
-main (boot/init path) 148/256 B; trap 96/104 B. The shell's own chain
+main (boot/init path) 132/256 B; trap 96/104 B. The shell's own chain
 (~208 B from userland_run plus the 48 B trap frame at full depth) fits
 the 256 B uniform stack; the estimator roots at main, so runtime debug
 probes paint stacks[1] (the shell slot) for high-water measurement.
@@ -284,10 +297,12 @@ Limitations and extension points
   depth) fits, with the 48 B frame included. Shrinking stacks to 216 B
   (for a 1024 B total) requires the chain trim of ~16 B (fs_page inline
   into its callers) plus the trap-frame-in-stack accounting above.
-- Singleton tool/ring globals are shell-only by convention: entry tasks
-  must not call ubox helpers (they would share the shell's tool/ring
-  state). True per-slot userland state for bg applets is out of budget
-  at 1024 B SRAM.
+- Singleton tool/ring globals are shared by convention: bg applet tasks
+  and concurrent pipe stage 2 run in their own slots but use the same
+  tool transient and pipe ring (the ring is the point — it is the pipe).
+  A bg job and a concurrent pipeline cannot overlap in practice: only
+  slot 2 is free, so a busy slot 2 makes pipelines fall back to
+  sequential execution, and a second bg job is rejected (E028).
 - No memory protection/MMU; all processes share one address space. Runtime
   checks are code-only (see docs/kernel.txt): sys_read destinations must be
   the current task's input_buffer, the tool transient, or the current
@@ -296,14 +311,20 @@ Limitations and extension points
   -msave-restore helpers use 4..12 extra bytes and are accounted for in
   static estimates.
 - Three uniform slots are supported within the interim 1152 B SRAM gate
-  (linked 1132 B). A fourth slot would add a 256 B stack + 60 B task,
+  (linked 1136 B). A fourth slot would add a 256 B stack + 60 B task,
   exceeding the gate; see docs/build.txt.
 - Signals are signals-lite (fixed terminate actions only; no handlers,
   no stop/cont, no blocked mask). No fork/exec: proc_spawn(entry) is the
-  only creation path (used by init for the shell and by gdb tests);
-  spawned tasks inherit the spawner's cwd and get 4 fds. Shell bg jobs
-  do not exist in this design (no `&` job control; `jobs`/`fg`/`wait`
-  applets are absent — proc_wait(pid) is used by init for the shell).
+  only creation path (used by init for the shell, `cmd &` background
+  jobs, and concurrent pipeline stage 2; sys_spawn_at() snapshots a
+  command line into the child's input_buffer atomically under a
+  preempt hold); spawned tasks inherit the spawner's cwd and get 4 fds.
+  One bg job at a time (kctx.bg_pid): `jobs` lists it, `fg` waits it
+  (setting fg_pid to the child while waiting). Limitations: bg stdin
+  reads spin forever (no SIGTTIN), bg output interleaves byte-wise,
+  Ctrl+C during `fg` waits in the shell (nobody reads the console), and
+  a bg job orphaned by shell death is reparented to init and leaks its
+  slot until it exits (init only reaps the shell).
 - sys_dup(fd) copies the 3-byte open state to the first free slot
   (snapshot semantics: a later lseek on one fd does not move the other);
   it measures in under the 12 KiB flash gate. On-media '.'/'..' entries

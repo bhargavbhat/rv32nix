@@ -70,7 +70,7 @@ section, so Makefile OBJS link order controls code layout. The order is
 start/trap/switch, then uhelp, userland, kernel, ubox, process, hal,
 board_hal, rv32fs. This clusters hot helpers with their callers so
 -Wl,--relax can select more 2-byte compressed calls/tail jumps (QEMU
-10594 B, CH32 10602 B currently). Keep the order when adding/removing
+12270 B, CH32 12278 B currently). Keep the order when adding/removing
 objects and recheck both ELF sizes.
 
 Source layout
@@ -105,7 +105,7 @@ make run
       -chardev stdio,id=ser0 -serial chardev:ser0
   Interactive shell prompt: "#" (no cwd). Supported commands are
   echo, cd, pwd (builtins) and ls, cat, cp, rm, mv, mkdir, rmdir,
-  mount, umount, ps, kill (14 names; rename alias removed). Operators are
+  mount, umount, ps, kill, sleep, date, uptime, true, false, test, jobs, fg (22 names; rename alias removed). Operators are
   <, >, >> (append) and | only (space-separated exact tokens; >> must be
   the whole token). Lines store at most 23 chars and at most 3 words
   (command + 2 args); diagnostics are raw Exxx error codes.
@@ -116,7 +116,7 @@ make test
   builds a temporary CH32V003 ELF and checks metrics/stack bounds for both
   targets, geometry/record validation, CH32 flash guards, build/link failure
   probes, isolated scheduler behavior, and GDB-only runtime stack probes.
-  Latest run: 416/416 checks pass.
+  Latest run: 443/443 checks pass.
 make stack
   Compiles C units without LTO into build/stack with -fstack-usage and
   prints resulting .su reports.
@@ -158,17 +158,17 @@ CH32 is compile/link-verified only, not run on hardware.
 
 Latest measured metrics (printed by make test)
 ----------------------------------------------
-  QEMU ELF: flash/text 10594 B (data 0), linked SRAM 1132 B
-            (.ubss 768, .bss 260, .istack 104)
-  CH32 ELF: flash/text 10602 B (data 0), linked SRAM 1132 B
-            (.ubss 768, .bss 260, .istack 104)
-  Gates: flash <= 12288 B on both targets (margins 1694/1686 B — thin;
+  QEMU ELF: flash/text 12270 B (data 0), linked SRAM 1136 B
+            (.ubss 768, .bss 264, .istack 104)
+  CH32 ELF: flash/text 12278 B (data 0), linked SRAM 1136 B
+            (.ubss 768, .bss 264, .istack 104)
+  Gates: flash <= 12288 B on both targets (margins 18/10 B — very thin — thin;
   the uniform-slot layout costs ~450 B over the asymmetric one);
   linked SRAM <= 1152 B (interim uniform-slot gate; 1024 B target
   needs 216 B stacks after chain slimming). Regions: U 768/768 B,
-  K 364/384 B capacity (104 B istack + 260 B .bss).
+  K 368/384 B capacity (104 B istack + 264 B .bss).
   Stack estimates (static objdump call graph, roots main and
-  trap_entry): main (boot/init path) 148/256 B; trap 96/104 B
+  trap_entry): main (boot/init path) 132/256 B; trap 96/104 B
   (48 B trap frame). The shell's own chain runs on stacks[1] (spawned
   by init) and is covered by the runtime probe high-water below.
   Runtime QEMU probe (test_runtime_probes; GDB-only): paints unused
@@ -185,7 +185,7 @@ Latest measured metrics (printed by make test)
 
 Memory map (QEMU virt, 2 KB + media windows)
 --------------------------------------------
-0x80000000  .text (rom)            10594 B, _stext.._etext
+0x80000000  .text (rom)            12270 B, _stext.._etext
 0x80008000  U region (proc_ram) 768/768 B   _proc_start.._proc_end
   uctx (768 B, .ubss, _stack_bottom = 0x80008000):
   +0x000 stacks[3][64] 768 B (3 uniform 256 B stacks; slot 0 hosts the
@@ -193,7 +193,7 @@ Memory map (QEMU virt, 2 KB + media windows)
 0x80008400  _gp / __global_pointer$ (relaxation not used)
 0x80008680  K region (kernel_ram, 384 B capacity) _kernel_start.._kernel_end
   +0x000 istack 104 B (_istack_bottom.._istack_top = 0x800086e8)
-  +0x068 _bss_start = 0x800086e8; .bss 260 B: utask ptr, tool transient,
+  +0x068 _bss_start = 0x800086e8; .bss 264 B: utask ptr, tool transient,
     pipe rings, then kctx 220 B at 0x800086dc..0x800087b8:
         +0x00 hal_state[2] 8; +0x08 procs[3] 180 (60 B task each: mepc@0,
         cwd@4, sp4@5, pending@6, state@7, status@8, parent@9,
@@ -201,15 +201,15 @@ Memory map (QEMU virt, 2 KB + media windows)
         +0xbc need_sched, +0xbd current_pid, +0xbe fs_mounted, +0xbf fg_pid,
         +0xc0 preempt_count@192; +0xc4 fs_work@196 16 (key2, phys2, seq2,
         len1, mount1, union 8); +0xd4 fs_seq[2]@212 4; +0xd8 fs_cursor[2]@216
-        2; +0xda padding@218 2; ends +0xdc (220 B).
-  Linked kernel usage 364/384 B.
+        2; +0xda boot_done@218, bg_pid@219; ends +0xdc (220 B).
+  Linked kernel usage 368/384 B.
 0x80010000  storage NOLOAD 1024 B (0x80010000..0x80010400) rv32fs_media
 0x80010400  sdstore NOLOAD 4096 B (0x80010400..0x80011400) rv32sd_media
-.bss = utask + tool + pipe rings + kctx (260 B); no kctx.hal pointer.
+.bss = utask + tool + pipe rings + kctx (264 B); no kctx.hal pointer.
 
 Memory map (CH32V003, flash 0x00000000 / SRAM 0x20000000..0x20000800)
 --------------------------------------------------------------------
-0x00000000  .text 10602 B inside 14336 B flash code region
+0x00000000  .text 12278 B inside 14336 B flash code region
             0x0000..0x3800 (<=12288 B gate)
 0x00003800  sdstore NOLOAD 1024 B (0x3800..0x3c00) rv32sd_media
 0x00003c00  storage NOLOAD 1024 B (0x3c00..0x4000) rv32fs_media

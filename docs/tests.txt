@@ -15,7 +15,7 @@ probing is GDB-only and links no firmware instrumentation.
 
 Files
 -----
-test/test_rv32nix.py   main test runner (416 checks, exits 0 only if all pass)
+test/test_rv32nix.py   main test runner (443 checks, exits 0 only if all pass)
 test/qemu_gdb.py       GdbClient (pause/resume, breakpoints, regs, memory),
                        GpioProbe, find_symbol/find_symbol_info
 test/__pycache__/      local Python cache (not staged)
@@ -25,21 +25,22 @@ Running
   make test
   python3 test/test_rv32nix.py
 
-Coverage (416 checks)
+Coverage (443 checks)
 ---------------------
 Boot, memory layout and process state:
   - boot prints only "#" (no cwd, no banner); all errors/usage print raw
     Exxx codes (three-digit errno, e.g. E002 ENOENT, E022 EINVAL).
   - struct kctx == 220 B, struct proc == 60 B (stride 60), struct uctx == 768 B,
-    kctx.open_state is per-proc at proc+11; exact linker/symbol boundaries:
+    kctx.open_state is per-proc at proc+10; exact linker/symbol boundaries:
     U 0x80008000..0x80008300, stack top +256, K _istack 104 B +
-    kctx 220 B; K 364 B used (384 B capacity), .bss 260 B.
+    kctx 220 B; K 368 B used (384 B capacity), .bss 264 B.
   - process slots: pid0 init SLEEP (idle in proc_wait) or READY/RUNNING,
     pid1 shell RUNNING/READY/SLEEP, pid2 UNUSED (states read at
     proc+7, stride 60).
   - kctx layout includes hal_state@0, procs@8 (stride 60),
     need_sched@188, current_pid@189, fs_mounted@190, fg_pid@191,
-    preempt_count@192, fs_work@196, fs_seq@212, fs_cursor@216.
+    preempt_count@192, fs_work@196, fs_seq@212, fs_cursor@216,
+    boot_done@218, bg_pid@219.
 
 GPIO (shell + gdbstub GpioProbe):
   - reset register state; echo 1/0 > gpio2 and /dev/gpio13, gpio15
@@ -131,6 +132,34 @@ Timer and signals:
     (pid 1) kills it and init respawns a fresh shell (pending cleared,
     state RUNNING/READY/SLEEP for the fresh idle shell); shell works after respawn.
 
+Boot session/rc, alias and Tier0 applets (shell + scratch):
+  - /etc is an alias of /home (same root inode/media): writes via /etc are
+    visible in /home, ls /etc mirrors /home incl. rc+profile; mv across
+    the alias mounts succeeds (same-dir no-op), mv to /sd0 still E019.
+  - session_run getty stub: /etc/rc and /etc/profile are auto-created
+    ("true") at boot; profile re-runs on every shell respawn (Ctrl+C)
+    while rc does not (boot_done); boot output is still just "#".
+  - /dev/null reads EOF and discards writes; /dev/zero reads zero bytes
+    (scratch, bounded; shell cat loops forever by design); ls /dev ends
+    with null/zero. date/uptime print monotonic seconds; true is silent;
+    test -e/-f/-d are silent, bad flag/usage -> E022.
+
+TTY canonical discipline and jobs/pipes (shell):
+  - Line editing is kernel-side now (con_read refill): the existing
+    backspace/ESC/tab/23-char-truncation shell checks exercise it;
+    Ctrl+U kills the buffered line (silent); Ctrl+D delivers a partial
+    line, a second Ctrl+D gives EOF (cat < /dev/ttyS0 ends).
+  - Background jobs: `sleep 2 &` returns the prompt immediately, `jobs`
+    lists "2 R", a second bg job -> E028, `fg` waits and clears (fg with
+    no job -> E003), concurrent pipe falls back to sequential while the
+    bg job holds slot 2. Known race found+fixed: pipe full/empty checks
+    must hold preempt_count across check+sleep (lost-wakeup deadlock).
+  - Concurrent 2-stage pipelines: producer/consumer blocks on chans
+    3/4; `ls /dev | cat` now streams the full listing (no 16 B
+    truncation), `ps | cat` shows the stage-2 child (pid2 R). 3-stage
+    pipelines stay sequential. Empty pipeline stages (`| cat`, `echo a |`)
+    terminate via EOF propagation.
+
 Scheduler isolation (GDB scratch programs + breakpoints, state restored):
   - pending TSTP is ignored under signals-lite (state unchanged,
     pending cleared at delivery).
@@ -144,9 +173,10 @@ Scheduler isolation (GDB scratch programs + breakpoints, state restored):
     consuming input.
   - UART-injected Ctrl+C (0x03) and Ctrl+Z (0x1a) reach proc_kill at a
     breakpoint with fg_pid and SIGINT(1)/SIGTSTP(5); live shell continues.
-  - trap-resume final state: a gdb-crafted READY pid1 (zeroed trap frame,
-    mepc=trap_bad) runs via voluntary MSIP/timer switching while the shell
-    stays responsive; pid1 state stays live and orig kctx/regs restore.
+  - trap-resume final state: a gdb-crafted READY pid2 (zeroed trap frame,
+    mepc=a scratch yield loop calling sched(1)) runs via voluntary MSIP
+    switching while the shell stays responsive (input preloaded before
+    resume); orig kctx/regs restore and the live shell still works.
 
 Runtime stack/SRAM probes (QEMU, GDB-only, no firmware instrumentation):
   - while halted at prompt, paints unused shell stack below current SP and
@@ -154,7 +184,7 @@ Runtime stack/SRAM probes (QEMU, GDB-only, no firmware instrumentation):
   - runs shell workload: ls /dev, file write/read/remove, 3-stage
     pipeline, ps, ls /home, mkdir/rmdir, GPIO write/read.
   - re-pauses and finds lowest modified byte: measured shell stack
-    high-water 188/256 B and interrupt stack 80/104 B; both fit budgets and
+    high-water 232/256 B and interrupt stack 80/104 B; both fit budgets and
     marker remains in unused regions.
 
 Shell basics and input editing:
@@ -230,13 +260,13 @@ Metrics and toolchain gates:
     16-bit compressed instructions in objdump).
   - No mul/div/rem instructions and no undefined symbols or libgcc
     arithmetic helpers.
-  - QEMU/CH32 ELF: flash <= 12288 B, data 0, linked SRAM == 1132 B
-    (.ubss 768, .bss 260, .istack 104), kernel used 364 B, proc used 768 B.
+  - QEMU/CH32 ELF: flash <= 12288 B, data 0, linked SRAM == 1136 B
+    (.ubss 768, .bss 264, .istack 104), kernel used 368 B, proc used 768 B.
   - Static stack estimates within budgets: main (boot/init path)
-    148/256 B and trap 96/104 B (48 B trap frame); shell depth is covered
+    132/256 B and trap 96/104 B (48 B trap frame); shell depth is covered
     by the runtime probe on stacks[1].
   - Four-slot evaluation: one more uniform slot would make U 1024 B,
-    K 424 B and total SRAM 1448 B, exceeding region capacities and the
+    K 440 B and total SRAM 1464 B, exceeding region capacities and the
     1152 B budget; current build correctly keeps 3 slots.
 
 Scratch harness notes
@@ -283,10 +313,10 @@ Memory report (printed at end of a run)
   __riscv_save/restore helper frames; jal as call edges, j between functions
   as tail-call edges (subtract caller frame); manual applet/HAL edges for
   indirect calls; longest paths from main and trap_entry roots.
-- Latest run: QEMU flash 10594 B, CH32 flash 10602 B (data 0 both); linked
-  SRAM 1132 B both; regions K 364/384 capacity, U 768/768; main stack
-  148/256 B, trap stack 96/104 B; runtime QEMU probe
-  shell 188/256 B, istack 80/88 B (test budget; region 104 B); 416/416 checks passed. QEMU scheduler scratch
+- Latest run: QEMU flash 12270 B, CH32 flash 12278 B (data 0 both); linked
+  SRAM 1136 B both; regions K 368/384 capacity, U 768/768; main stack
+  132/256 B, trap stack 96/104 B; runtime QEMU probe
+  shell 232/256 B, istack 80/88 B (test budget; region 104 B); 443/443 checks passed. QEMU scheduler scratch
   tests park CLINT mtimecmp via a guest scratch program (MTIE masked too)
   to avoid timer/GDB races,
   and interrupt-safe scratch wrappers clear kctx.need_sched with a single

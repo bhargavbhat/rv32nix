@@ -82,4 +82,5 @@ int sys_kill(int pid, int sig);
 int sys_wait(int pid);
 uint32_t sys_time(void);
 void sys_yield(void);
+int sys_spawn_at(void (*entry)(void), const char *line, int len);
 void sys_exit(int status);

@@ -308,10 +308,12 @@ static int sys_rename_inner(const char *oldpath, const char *newpath)
     return rv32fs_rename_path(cwd, id, newpath);
 }
 
-__attribute__((noinline)) static int con_read(char *buf, int len)
+static int con_write(const char *buf, int len);
+
+static int con_line_refill(struct proc *cur)
 {
-    int i = 0;
-    while (i < len)
+    int n = 0;
+    for (;;)
     {
         int c;
         if (kctx.current_pid != kctx.fg_pid)
@@ -331,7 +333,69 @@ __attribute__((noinline)) static int con_read(char *buf, int len)
             sched(1);
             continue;
         }
-        buf[i++] = (char)c;
+        if (c == 8 || c == 127)
+        {
+            if (n > 0)
+            {
+                n--;
+                (void)con_write("\b \b", 3);
+            }
+            continue;
+        }
+        if (c == 21)
+        {
+            n = 0;
+            continue;
+        }
+        if (c == 4 && n == 0)
+        {
+            cur->ring_len = 0xFF;
+            return 1;
+        }
+        if (c == 4 || c == '\r' || c == '\n')
+        {
+            if (c != 4)
+            {
+                (void)con_write("\r\n", 2);
+                cur->input_buffer[n++] = '\n';
+            }
+            cur->ring_len = (uint8_t)n;
+            cur->ring_pos = 0;
+            return 1;
+        }
+        if ((unsigned)(c - 32) < 95 && n < CFG_INPUT_LEN - 1)
+        {
+            cur->input_buffer[n++] = (char)c;
+            (void)con_write((const char *)&c, 1);
+        }
+    }
+}
+
+__attribute__((noinline)) static int con_read(char *buf, int len)
+{
+    int i = 0;
+    struct proc *cur = proc_current();
+    while (i < len)
+    {
+        if (kctx.current_pid != kctx.fg_pid)
+        {
+            sched(1);
+            continue;
+        }
+        if (cur->ring_len == 0xFF)
+        {
+            cur->ring_len = 0;
+            return i;
+        }
+        if (cur->ring_len == 0 &&
+                con_line_refill(cur) != 0)
+            continue;
+        buf[i++] = cur->input_buffer[cur->ring_pos++];
+        if (cur->ring_pos >= cur->ring_len)
+        {
+            cur->ring_len = 0;
+            cur->ring_pos = 0;
+        }
     }
     return len;
 }
@@ -377,6 +441,8 @@ static int sys_write_fd(int fd, const char *buf, int len)
         int pin = (int)rv32fs_open_id(open);
         if (pin >= RV32FS_DEV_COUNT)
         {
+            if (pin >= 21)
+                return len;
             if (pin >= 17)
                 return -ENODEV;
             return con_write(buf, len);
@@ -429,6 +495,15 @@ int sys_read(int fd, char *buf, int len)
     if ((flags & RV32FS_OPEN_DEVICE) != 0 &&
             id >= RV32FS_DEV_COUNT)
     {
+        if (id == 21)
+            return 0;
+        if (id == 22)
+        {
+            int i;
+            for (i = 0; i < len; i++)
+                buf[i] = 0;
+            return len;
+        }
         if (id >= 17)
             return -ENODEV;
         return con_read(buf, len);
@@ -640,6 +715,27 @@ int sys_wait(int pid)
     return proc_wait(pid);
 }
 
+int sys_spawn_at(void (*entry)(void), const char *line, int len)
+{
+    int pid;
+    int i;
+    struct proc *p;
+    if (len < 0 || len > CFG_INPUT_LEN - 1)
+        return -EINVAL;
+    preempt_hold();
+    pid = proc_spawn(entry);
+    if (pid >= 0)
+    {
+        p = &kctx.procs[pid];
+        for (i = 0; i < len; i++)
+            p->input_buffer[i] = line[i];
+        p->input_buffer[len] = '\0';
+    }
+    preempt_release();
+    return pid;
+}
+
+
 __attribute__((used)) uint32_t sys_time(void)
 {
     return hal_time_ms();
@@ -649,7 +745,7 @@ static void init_run(void)
 {
     for (;;)
     {
-        int pid = proc_spawn(userland_run);
+        int pid = proc_spawn(session_run);
         if (pid < 0)
         {
             sched(1);

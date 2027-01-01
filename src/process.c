@@ -127,6 +127,8 @@ static __attribute__((noinline, noipa)) void proc_set_state(struct proc *p, uint
                 kctx.procs[i].parent = 0;
         }
         proc_wakeup(1);
+        proc_wakeup(3);
+        proc_wakeup(4);
     }
 }
 
@@ -172,11 +174,15 @@ void proc_sleep_locked(int chan)
     {
         kctx.preempt_count--;
         sched(1);
-        kctx.preempt_count++;
         if (cur->state != PROC_SLEEP)
             break;
+        kctx.preempt_count++;
+        if (cur->state != PROC_SLEEP)
+        {
+            kctx.preempt_count--;
+            break;
+        }
     }
-    kctx.preempt_count--;
     if (cur->state == PROC_READY)
         cur->state = PROC_RUNNING;
 }

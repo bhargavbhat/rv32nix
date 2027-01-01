@@ -3,13 +3,13 @@ RV32NIX VS UNIX V6, V7 AND 2.11BSD
 
 Scope
 -----
-"Today" means the current rv32nix tree: RV32EC+Zicsr kernel with a 1132 B
-linked SRAM layout (768 B uniform stacks + 260 B .bss + 104 B interrupt
+"Today" means the current rv32nix tree: RV32EC+Zicsr kernel with a 1136 B
+linked SRAM layout (768 B uniform stacks + 264 B .bss + 104 B interrupt
 stack), 3 uniform process slots (pid 0 init spawns/respawns the shell in
 slot 1), signals-lite (terminate-only fixed actions), a "#" prompt,
-a 416-check QEMU/GDB/CH32 suite (metrics, validation, gates, scheduler,
-runtime probes), and CH32V003 compile/link support (10,594 B text QEMU;
-10,602 B CH32; 12 KiB flash gate and 1152 B interim SRAM gate). Historical columns describe the
+a 443-check QEMU/GDB/CH32 suite (metrics, validation, gates, scheduler,
+runtime probes), and CH32V003 compile/link support (12,270 B text QEMU;
+12,278 B CH32; 12 KiB flash gate and 1152 B interim SRAM gate). Historical columns describe the
 classic PDP-11 releases: UNIX V6 (1975), UNIX V7 (1979) and 2.11BSD
 (1991/1992, with later patch levels). This is a feature overview, not a
 POSIX compliance audit; "Partial" means limited or non-standard support.
@@ -42,7 +42,7 @@ Process creation             proc_spawn(entry)    fork/exec/wait     fork/exec/w
 Process control              exit/wait/zombie,    exit/wait/zombie   exit/wait/zombie   exit/wait/zombie,
                              init respawn,        no job control     no job control     sessions, pgrp,
                              orphan reparenting;                                           job control, rlimit
-                             no job control
+                             one bg job (jobs/fg)
 Signals                      Signals-lite:        ~15 traditional;   ~15 traditional;   4.3BSD set (~31),
                              HUP INT QUIT KILL    catch/ignore       catch/ignore       catch/ignore/block,
                              TERM terminate;      no TSTP/CONT/CHLD  no TSTP/CONT/CHLD  job-control signals
@@ -54,7 +54,7 @@ SIGSTOP/SIGCONT/job control  None (TSTP/CONT      No                 No         
                              ignored); fg_pid
                              console gating;
                              Ctrl+C terminates
-                             fg; no fg/bg cmds
+                             fg; lite bg/fg below
 SIGCHLD/SIGALRM              No CHLD generation;  No / Yes           No / Yes           Yes / Yes
                              no alarm
 Ptrace/debugger               No (QEMU gdbstub)    No                 ptrace             ptrace, adb
@@ -85,9 +85,12 @@ Seek/append/truncate         sys_lseek SET/CUR/   lseek; append via  lseek; appe
                              END; open TRUNC and  offset; truncate    O_TRUNC            ftruncate, append
                              persistent O_APPEND;
                              shell >> append
-Pipes / FIFOs                Sequential stages    Pipes yes / no     Pipes yes / no     Pipes/FIFOs yes
-                             via single circular  FIFOs no           FIFOs no           FIFOs yes
-                             16 B ring; no FIFO
+Pipes / FIFOs                2-stage concurrent   Pipes yes / no     Pipes yes / no     Pipes/FIFOs yes
+                             blocking (chan 3/4   FIFOs no           FIFOs no           FIFOs yes
+                             sleep/wakeup) over
+                             single circular
+                             16 B ring; 3+ stages
+                             sequential; no FIFO
 IPC beyond pipes             Signals/wait only    Signals, pipes     Signals, pipes     Sockets (UNIX/INET),
                                                                                         pipes, flock, signals
 Networking                   None (netd/SLIP      None in kernel     None in kernel     TCP/IP, UDP, ICMP,
@@ -119,19 +122,24 @@ Shell                        Tiny tokenizer; 14   Thompson sh:       Bourne sh: 
                              word; no vars/env/
                              globs/quotes
 Shell redirection            < > >> and | in      < > >> | &         < > >> | &;        < > >> | &, ||, &&,
-                             sequential stages;                                          here-docs, grouping
+                             2-stage concurrent,                                          here-docs, grouping
+                             3+ sequential; & bg
                              diagnostics raw
                              console
-Job control (fg/bg/Ctrl-Z)   None: fg_pid console No                 No                 Yes (4BSD job control)
-                             gating only;
-                             Ctrl+C terminates fg;
-                             no fg/bg cmds
+Job control (fg/bg/Ctrl-Z)   Lite: one bg job     No                 No                 Yes (4BSD job control)
+                             (`cmd &`, jobs, fg)
+                             on slot 2; fg_pid
+                             gating; Ctrl+C
+                             terminates shell fg;
+                             no Ctrl+Z stop
 Utilities                    echo cd pwd ls cat   ed, cc, as, ld,    ed, cc, as, ld,    Full 4.3BSD userland:
                              cp rm mv            ~V6 tool set       richer V7 tools    vi, cc, make, tar,
                              mkdir rmdir mount                                         awk, sed, ftp, telnet,
-                             umount ps kill; no                                        sendmail, UUCP, etc.
-                             touch/wc/head/tail/
-                             tail/stat/od/dd/grep/exit
+                             umount ps kill sleep                                      sendmail, UUCP, etc.
+                             date uptime true
+                             false test jobs fg;
+                             no touch/wc/head/
+                             tail/stat/od/dd/grep
 Editor                       None yet (ed is next) ed                ed (and v7 tools)  ed, ex/vi, more
 C compiler/toolchain         Cross GCC 12.2 C99   PDP-11 cc/as/ld    PDP-11 cc/as/ld    cc, libc, ANSI patches
                              RV32EC+Zicsr, -flto; (pre-ANSI)         (pre-ANSI)         in later 2.11 patches

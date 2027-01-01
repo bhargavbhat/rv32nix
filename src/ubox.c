@@ -1,6 +1,7 @@
 #include "applets.h"
 #include "uapi.h"
 #include "process.h"
+#include "kctx.h"
 
 static int ubox_usage(void)
 {
@@ -236,6 +237,87 @@ __attribute__((noinline)) int ubox_main(int cmd, int argc)
         while ((uint32_t)(sys_time() - start) < ms)
             sys_yield();
         return 0;
+    }
+    case UBOX_DATE:
+    case UBOX_UPTIME:
+    {
+        uint32_t ms = sys_time();
+        uint32_t sec = 0;
+        while (ms >= 1000u)
+        {
+            ms -= 1000u;
+            sec++;
+        }
+        put_u16((uint16_t)sec);
+        unewline();
+        return 0;
+    }
+    case UBOX_TRUE:
+        return 0;
+    case UBOX_FALSE:
+        return -1;
+    case UBOX_TEST:
+    {
+        int mode;
+        int ok;
+        const char *flag;
+        if (argc < 3)
+            return ubox_usage();
+        flag = u_arg(1);
+        if (flag[0] != '-' || flag[2] != '\0')
+            return ubox_usage();
+        if (flag[1] == 'e')
+            mode = 0;
+        else if (flag[1] == 'f')
+            mode = 1;
+        else if (flag[1] == 'd')
+            mode = 2;
+        else
+            return ubox_usage();
+        if (sys_stat(u_arg(2), &tool.ls.st) != 0)
+            return -1;
+        ok = mode == 0 ||
+             (mode == 1 && tool.ls.st.is_dir == 0) ||
+             (mode == 2 && tool.ls.st.is_dir != 0);
+        return ok != 0 ? 0 : -1;
+    }
+    case UBOX_JOBS:
+    {
+        static const char states[] = "URRSZZZZ";
+        int st;
+        bg_reap();
+        st = bg_state();
+        if (st == PROC_UNUSED)
+            return 0;
+        put_u16(kctx.bg_pid);
+        uspace();
+        uout_write(&states[(unsigned int)st & 7u], 1);
+        unewline();
+        return 0;
+    }
+    case UBOX_FG:
+    {
+        int target = (int)kctx.bg_pid;
+        int frc;
+        int st = bg_state();
+        if (st == PROC_ZOMBIE)
+        {
+            (void)sys_wait(target);
+            kctx.bg_pid = 0xFF;
+            return 0;
+        }
+        if (st == PROC_UNUSED)
+        {
+            u_error(-ESRCH);
+            return -1;
+        }
+        kctx.fg_pid = (uint8_t)target;
+        frc = sys_wait(target);
+        kctx.fg_pid = kctx.current_pid;
+        kctx.bg_pid = 0xFF;
+        if (frc < 0)
+            u_error(frc);
+        return frc;
     }
     default:
         return -1;

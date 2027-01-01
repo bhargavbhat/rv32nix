@@ -14,3 +14,5 @@ int unewline(void);
 void uspace(void);
 void put_u16(int v);
 int u_copy_paths(const char *inpath, const char *outpath);
+int bg_state(void);
+void bg_reap(void);

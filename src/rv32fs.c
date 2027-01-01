@@ -31,12 +31,12 @@ static const char *const fs_mount_names[4] =
 };
 
 static const char fs_dev_tail[] =
-    "ttyS0\0\0ttyS1\0\0stdin\0\0stdout\0stderr\0";
+    "ttyS0\0\0ttyS1\0\0stdin\0\0stdout\0stderr\0null\0\0\0zero\0\0\0";
 
 __attribute__((noinline)) static int fs_mount_root(int mount)
 {
-    return mount == RV32FS_MOUNT_ETC ? RV32FS_ETC_ROOT_INUM :
-           RV32FS_ROOT_INUM;
+    (void)mount;
+    return RV32FS_ROOT_INUM;
 }
 
 static const struct rv32ftl_media *fs_media(void)
@@ -94,7 +94,9 @@ int rv32fs_dev_pin(int node)
     int i = node - RV32FS_DEV_BASE;
     if (i < RV32FS_DEV_COUNT)
         return i;
-    return i == 17 ? 17 : 16;
+    if (i == 17 || i >= 21)
+        return i;
+    return 16;
 }
 
 static int fs_active(int mount)
@@ -741,7 +743,8 @@ __attribute__((noinline)) int rv32fs_rename_path(int cwd_node, int node, const c
     if (rc < 0)
         return rc;
     parent = (uint8_t)(rc & RV32FS_MOUNT_LOCAL_MASK);
-    if ((int)w->cur_mount != mount)
+    if (((int)w->cur_mount == RV32FS_MOUNT_SD0) !=
+            (mount == RV32FS_MOUNT_SD0))
         return -ENODEV;
     if (src_type == RV32FS_INODE_DIR)
     {
@@ -1212,7 +1215,7 @@ int rv32fs_init(void)
     if (fs_geom_min(&rv32fs_media) != 0 ||
             fs_geom_min(&rv32sd_media) != 0)
         return -EIO;
-    if (fs_init_media(0, 2) != 0)
+    if (fs_init_media(0, 1) != 0)
         return -EIO;
     if (fs_init_media(1, 1) != 0)
         return -EIO;

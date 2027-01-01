@@ -17,6 +17,8 @@ struct kctx
     struct rv32fs_work fs_work;
     uint16_t fs_seq[2];
     uint8_t fs_cursor[2];
+    uint8_t boot_done;
+    uint8_t bg_pid;
 };
 
 typedef char kctx_size_ok[(sizeof(struct kctx) == 220) ? 1 : -1];
@@ -31,5 +33,7 @@ typedef char kctx_fs_cursor_off[(offsetof(struct kctx, fs_cursor) == 216) ? 1 : 
 typedef char kctx_fs_mounted_off[(offsetof(struct kctx, fs_mounted) == 190) ? 1 : -1];
 typedef char kctx_fg_pid_off[(offsetof(struct kctx, fg_pid) == 191) ? 1 : -1];
 typedef char kctx_preempt_off[(offsetof(struct kctx, preempt_count) == 192) ? 1 : -1];
+typedef char kctx_boot_done_off[(offsetof(struct kctx, boot_done) == 218) ? 1 : -1];
+typedef char kctx_bg_pid_off[(offsetof(struct kctx, bg_pid) == 219) ? 1 : -1];
 
 extern struct kctx kctx;

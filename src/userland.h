@@ -39,3 +39,4 @@ extern struct uctx uctx;
 extern union tool_mem tool;
 
 void userland_run(void);
+void session_run(void);
