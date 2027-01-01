@@ -25,8 +25,10 @@ static int range_ok(const void *ptr, int len, uintptr_t lo, uintptr_t hi)
 
 static int is_rw_ptr(void *s, int len)
 {
-    return range_ok(s, len, (uintptr_t)&uctx.input_buffer,
-                    (uintptr_t)&uctx + sizeof(struct uctx)) ||
+    return range_ok(s, len, (uintptr_t)&proc_current()->input_buffer[0],
+                    (uintptr_t)&proc_current()->input_buffer[CFG_INPUT_LEN]) ||
+           range_ok(s, len, (uintptr_t)&tool,
+                    (uintptr_t)&tool + sizeof(tool)) ||
            proc_stack_ok(s, len);
 }
 
@@ -56,20 +58,21 @@ struct kctx kctx;
 void trap_handler(struct trap_frame *frame)
 {
     uint32_t cause = isa_trap_cause();
+    int handled = 0;
     if (isa_trap_is_irq(cause))
     {
         uint32_t code = isa_trap_code(cause);
         if (code == 3u)
         {
             isa_clear_soft_irq();
-            kctx.need_sched = 1;
-            if (kctx.preempt_count == 0)
-                (void)sched_trap_preempt(frame);
-            return;
+            handled = 1;
         }
-        if (hal_ops.timer_irq(code))
+        else if (hal_ops.timer_irq(code) != 0)
         {
-            kctx.irq_count++;
+            handled = 1;
+        }
+        if (handled != 0)
+        {
             kctx.need_sched = 1;
             if (kctx.preempt_count == 0)
                 (void)sched_trap_preempt(frame);
@@ -167,23 +170,40 @@ static int sys_open_inner(const char *path, int flags)
     return SYS_FD_FIRST + slot;
 }
 
-static int sys_close_inner(int fd);
-int sys_close(int fd)
+__attribute__((used)) int sys_dup(int fd)
 {
-    int rc;
-    preempt_hold();
-    rc = sys_close_inner(fd);
-    preempt_release();
-    return rc;
+    uint8_t *src = fd_open_state(fd);
+    uint8_t *dst;
+    int slot;
+    if (src == 0)
+        return -EBADF;
+    dst = proc_open_state((int)kctx.current_pid, 0);
+    for (slot = 0; slot < CFG_MAX_FDS; slot++)
+    {
+        if (rv32fs_open_valid(dst) == 0)
+        {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            return SYS_FD_FIRST + slot;
+        }
+        dst += RV32FS_OPEN_BYTES;
+    }
+    return -ENOSPC;
 }
 
-static int sys_close_inner(int fd)
+int sys_close(int fd)
 {
     uint8_t *open;
+    preempt_hold();
     open = fd_open_state(fd);
     if (open == 0)
+    {
+        preempt_release();
         return -EBADF;
+    }
     rv32fs_open_clear(open);
+    preempt_release();
     return 0;
 }
 
@@ -203,7 +223,6 @@ static int sys_lseek_inner(int fd, int offset, int whence)
     int base = 0;
     int target;
     uint16_t flags;
-    sched(0);
     open = fd_open_state(fd);
     if (open == 0)
         return -EBADF;
@@ -249,15 +268,18 @@ static int sys_remove_inner(const char *path)
     if (id < 0)
         return id;
     {
-        uint8_t *open = &kctx.open_state[0][0];
-        uint8_t *end = open + OPEN_SLOTS * RV32FS_OPEN_BYTES;
-        while (open < end)
+        int pid;
+        int slot;
+        for (pid = 0; pid < MAX_PROCS; pid++)
         {
-            if (rv32fs_open_valid(open) &&
-                    (rv32fs_open_flags(open) & RV32FS_OPEN_DEVICE) == 0 &&
-                    rv32fs_open_id(open) == (uint8_t)id)
-                return -EBUSY;
-            open += RV32FS_OPEN_BYTES;
+            for (slot = 0; slot < CFG_MAX_FDS; slot++)
+            {
+                uint8_t *open = proc_open_state(pid, slot);
+                if (rv32fs_open_valid(open) &&
+                        (rv32fs_open_flags(open) & RV32FS_OPEN_DEVICE) == 0 &&
+                        rv32fs_open_id(open) == (uint8_t)id)
+                    return -EBUSY;
+            }
         }
     }
     return rv32fs_remove(id);
@@ -335,6 +357,13 @@ static int sys_write_file(uint8_t *open, const char *buf, int len)
     return rc;
 }
 
+static int dev_first_touch(uint8_t *open)
+{
+    int first = rv32fs_open_offset(open) == 0;
+    rv32fs_open_set_offset(open, 1);
+    return first;
+}
+
 static int sys_write_fd(int fd, const char *buf, int len)
 {
     uint8_t *open = fd_open_state(fd);
@@ -352,19 +381,19 @@ static int sys_write_fd(int fd, const char *buf, int len)
                 return -ENODEV;
             return con_write(buf, len);
         }
-        if (len > 0 && rv32fs_open_offset(open) == 0)
+        if (len > 0 && dev_first_touch(open) != 0)
         {
             hal_gpio_configure(pin, GPIO_OUTPUT);
             hal_gpio_write(pin, buf[0] == '1' ? GPIO_HIGH : GPIO_LOW);
         }
-        rv32fs_open_set_offset(open, 1);
+        else if (len == 0)
+            rv32fs_open_set_offset(open, 1);
         return len;
     }
 }
 
 int sys_write(int fd, const char *buf, int len)
 {
-    sched(0);
     if (len < 0 || (len > 0 && buf == 0))
         return -EINVAL;
     if (fd == SYS_FD_STDOUT)
@@ -384,7 +413,6 @@ int sys_read(int fd, char *buf, int len)
     uint16_t flags;
     int id;
     int rc;
-    sched(0);
     if (len <= 0)
         return len < 0 ? -EINVAL : 0;
     if (buf == 0)
@@ -408,14 +436,13 @@ int sys_read(int fd, char *buf, int len)
     preempt_hold();
     if ((flags & RV32FS_OPEN_DEVICE) != 0)
     {
-        if (rv32fs_open_offset(open) != 0)
-            rc = 0;
-        else
+        if (dev_first_touch(open) != 0)
         {
             buf[0] = (char)('0' + hal_gpio_read(id));
-            rv32fs_open_set_offset(open, 1);
             rc = 1;
         }
+        else
+            rc = 0;
     }
     else
     {
@@ -445,10 +472,9 @@ static int sys_stat_inner(const char *path, struct sys_stat *st)
 
 int sys_ps_info(int index)
 {
-    struct proc *p = &kctx.procs[index];
-    return (int)((uint32_t)(p->state & 7u) |
-                 ((uint32_t)p->cwd << 8) |
-                 ((uint32_t)p->status << 16));
+    if (index < 0 || index >= MAX_PROCS)
+        return -1;
+    return (int)(kctx.procs[index].state & 7u);
 }
 
 static int sys_readdir_inner(const char *path, int index, char *name, int name_len, struct sys_stat *st);
@@ -497,7 +523,7 @@ static int sys_chdir_inner(const char *path)
         if (id < 0)
             return -ENOENT;
     }
-    proc_current()->cwd = (uint16_t)id;
+    proc_current()->cwd = (uint8_t)id;
     return 0;
 }
 
@@ -586,7 +612,6 @@ int sys_spawn(void (*entry)(void))
 {
     uintptr_t e = (uintptr_t)entry;
     int rc;
-    sched(0);
     if (e < (uintptr_t)&_stext || e >= (uintptr_t)&_etext)
         return -EFAULT;
     preempt_hold();
@@ -615,6 +640,26 @@ int sys_wait(int pid)
     return proc_wait(pid);
 }
 
+__attribute__((used)) uint32_t sys_time(void)
+{
+    return hal_time_ms();
+}
+
+static void init_run(void)
+{
+    for (;;)
+    {
+        int pid = proc_spawn(userland_run);
+        if (pid < 0)
+        {
+            sched(1);
+            continue;
+        }
+        kctx.fg_pid = (uint8_t)pid;
+        (void)proc_wait(pid);
+    }
+}
+
 int main(void)
 {
     hal_init();
@@ -622,6 +667,6 @@ int main(void)
     if (rv32fs_init() != 0)
         panic();
     proc_init(RV32FS_ROOT_NODE);
-    userland_run();
+    init_run();
     return 0;
 }

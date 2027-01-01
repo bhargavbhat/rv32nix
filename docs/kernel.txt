@@ -14,12 +14,12 @@ Files
 -----
 src/kernel.c     syscalls, pointer validation, trap_handler, panic, main
 src/syscall.h    userland-facing syscall ABI, errno/constants, struct sys_stat
-src/kctx.h       kernel context layout (116 B, offsets asserted; no hal pointer)
+src/kctx.h       kernel context layout (220 B, offsets asserted; no hal pointer)
 src/rv32nix.h    console helpers (console_write/write_hex/newline) and prototypes
 src/process.c/.h preemptive scheduler, PCBs, signals
 src/rv32fs.c/.h  V6-inspired log filesystem, mounts and synthetic /dev
 src/hal.c/.h     board ops binding (hal_core.h holds pin-checked wrappers; hal_state lives at kctx+0)
-src/userland.h   uctx layout (596 B) and userland_run entry
+src/userland.h   uctx stacks layout (768 B) and userland_run entry
 src/config.h     numeric limits as plain enums
 
 Boot flow
@@ -34,7 +34,8 @@ main():
   3. panic() if rv32fs_init fails (board hal_panic: QEMU prints
                        "E005\r\n", CH32 halts silently)
   4. proc_init(RV32FS_ROOT_NODE)
-  5. userland_run()    print prompt and run the shell loop
+  5. init_run()        spawn userland_run into a slot, set fg_pid, wait;
+                       respawn on shell death (see process.txt)
 There is no boot banner or printk. panic() calls board hal_panic()
 (QEMU prints the Exxx code "E005\r\n"; CH32 halts silently) and idles.
 Normal boot output is only the prompt printed by userland.
@@ -42,15 +43,15 @@ Normal boot output is only the prompt printed by userland.
 Trap handling
 -------------
 start.s installs trap_entry in mtvec and _istack_top in mscratch. trap_entry
-swaps sp to the dedicated 88 B istack, reserves a 40 B register frame,
-saves x1 and x5..x7/x10..x15 (RV32E has x0..x15), checks the resulting sp against
+swaps sp to the dedicated 104 B istack, reserves a 48 B register frame,
+saves x1 and x5..x9/x10..x15 (RV32E has x0..x15), checks the resulting sp against
 _istack_bottom, passes the frame pointer to trap_handler(frame), and on
 return restores registers/frame, swaps sp back and mret returns.
 trap_handler():
   - reads cause via isa_trap_cause()
   - if it is a timer interrupt (code 7) that hal_ops.timer_irq handles, or a
     software interrupt (code 3, raised by sched() voluntary switches; the
-    handler clears mip.MSIP): increments kctx.irq_count (timer only), sets
+    handler clears mip.MSIP): sets
     kctx.need_sched = 1, and when kctx.preempt_count == 0 calls
     sched_trap_preempt(frame), which may transplant frames and switch
     current_pid inside the handler; the epilogue then resumes the incoming
@@ -130,7 +131,7 @@ int sys_lseek(int fd, int offset, int whence)
   updates and returns the new offset.
 
 int sys_read(int fd, char *buf, int len)
-  sched(0); len==0 returns 0; len<0 or (len>0 and buf==null) -> -EINVAL.
+  len==0 returns 0; len<0 or (len>0 and buf==null) -> -EINVAL.
   Link note: every in-firmware caller reads exactly one byte, so LTO
   links a len=1 constprop clone (sys_read.constprop.0) and resolves the
   gdb-probed sys_read symbol to it; probes must pass len=1, and a NULL
@@ -146,7 +147,7 @@ int sys_read(int fd, char *buf, int len)
   - files: rv32fs_read(id, offset, buf, len); advances offset by bytes read.
 
 int sys_write(int fd, const char *buf, int len)
-  sched(0); negative len or (len>0 and buf==null) -> -EINVAL. No
+  Negative len or (len>0 and buf==null) -> -EINVAL. No
   source-range check (trusted userland buffers by construction). fd 1
   writes directly to con_write. fd 2..5:
   - files: rv32fs_write_at(id, APPEND ? -1 : offset, buf, len); advances
@@ -213,7 +214,7 @@ int sys_mkdir(const char *path), int sys_rmdir(const char *path)
   root/dev/mount root/cwd (-EINVAL), missing (-ENOENT).
 
 int sys_spawn(void (*entry)(void))
-  sched(0); entry pointer must lie in text [_stext, _etext) else -EFAULT;
+  Entry pointer must lie in text [_stext, _etext) else -EFAULT;
   proc_spawn returns new pid or -ENOSPC. No userland caller currently;
   LTO/GC drops sys_spawn/proc_spawn/proc_exit from the linked
   image when unreferenced.
@@ -232,9 +233,10 @@ Validation follows a boundary model: checks live where untrusted data
 enters (syscall entry for lengths/nulls, str_ok for path strings, media
 classification in fs_page) and internal callers then trust invariants.
 range_ok(ptr, len, lo, hi) requires len >= 0, ptr in [lo, hi] and len <=
-hi - ptr. is_rw_ptr(s,len) (sys_read destinations only): uctx from
-&uctx.input_buffer through uctx end, or the current process's own stack
-slot via proc_stack_ok() (base..base+size, len fits). kctx/K/SCRATCH are
+hi - ptr. is_rw_ptr(s,len) (sys_read destinations only): the current
+task's input_buffer (24 B), the tool transient, or the current task's
+own stack slot via proc_stack_ok() (base..base+size, len fits).
+kctx/K are
 never valid sys_read destinations. There is no is_ro check on sys_write
 sources. str_ok(s,max) requires s non-null and a NUL byte at some index
 0..max (bounded scan; paths are trusted userland tokens). EFAULT is
@@ -243,20 +245,19 @@ filesystem mutation. Media geometry is validated at build time
 (test/check_geom.py ELF gate) plus a minimal boot assert in rv32fs_init
 (callbacks non-null, volume pow2 in range) that panics with E005.
 
-All mutable kernel state is in struct kctx (116 B); no kernel pipe exists
-(2 B padding before fs_work holds the preempt_count byte). HAL ops are
-called directly at link time; there is no kctx.hal pointer.
-kctx fields (offsets asserted in kctx.h):
-  +0x00 hal_state[2] 8 B (board-defined; QEMU packed GPIO nibbles, CH32
-  tick/flag state); +0x08 procs[4] (48 B, 12 B per PCB: cwd@0, sp4@2,
-  pending@3, blocked@4, state@5, status@6, parent@7, mepc@8);
-  +0x38 open_state[10][3] flat 30 B (pid0 4 slots, bg 2 each); +0x56
-  need_sched, current_pid (@+0x57), fs_mounted (@+0x58), fg_pid (@+0x59),
-  preempt_count (@+0x5a); +0x5c fs_work 16 B (key16, phys16, seq16, len8,
-  mount8, union inode6/dirent8/word4); +0x6c fs_seq[2] 4 B;
-  +0x70 fs_cursor[2] 2 B; +0x72 irq_count 2 B.
-Userland stacks/state are in struct uctx (596 B); see process.txt and
-userland.txt. Linker regions are exact/asserted: U region 596 B, K region
-208 B capacity with 204 B linked usage (88 B istack + 116 B kctx).
+Kernel globals are in struct kctx (220 B): hal_state[2], procs[3]
+(60 B uniform tasks embedding per-slot open state and userland input,
+see process.txt), scheduler bytes (need_sched, current_pid, fs_mounted,
+fg_pid, preempt_count), fs_work (16 B, cur_mount is the implicit
+current-mount context — only fs_enter/fs_init_media write it, and every
+public FS op enters first), fs_seq[2], fs_cursor[2]. Offsets are
+statically asserted in kctx.h. The utask pointer (current task cache,
+refreshed on trap switches and by proc_current()), tool transient and
+pipe rings are
+.bss globals in userland.c/process.c. HAL ops are called directly at
+link time; there is no kctx.hal pointer. Linker regions are
+exact/asserted: U region 768 B (uniform stacks), K region 384 B
+capacity with 364 B linked usage (104 B istack + 260 B .bss). Linked
+SRAM total 1132 B.
 Filesystem policy lives in rv32fs.c; the kernel owns syscall ABI,
 validation, process/descriptor state and HAL binding.

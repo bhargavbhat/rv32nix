@@ -10,6 +10,10 @@ static inline int hal_console_getc(void)
 {
     return hal_ops.console_getc();
 }
+static inline uint32_t hal_time_ms(void)
+{
+    return hal_ops.time_ms();
+}
 static inline void hal_gpio_configure(int pin, int mode)
 {
     if (hal_gpio_valid_pin(pin))

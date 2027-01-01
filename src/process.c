@@ -2,51 +2,67 @@
 #include "isa.h"
 #include "process.h"
 
-typedef char stack_align_ok[((SHELL_STACK_SIZE % ISA_STACK_ALIGN == 0) &&
-                                                                        (PROC_STACK_SIZE % ISA_STACK_ALIGN == 0)) ? 1 : -1];
+struct proc *volatile utask;
 
 static uintptr_t proc_stack_base(int pid)
 {
-    if (pid == 0)
-        return (uintptr_t)&uctx.shell_stack[0];
-    return (uintptr_t)&uctx.shell_stack[0] + SHELL_STACK_SIZE +
-           (uintptr_t)(pid - 1) * PROC_STACK_SIZE;
+    return (uintptr_t)&uctx.stacks[pid][0];
 }
 
-static uintptr_t proc_stack_size(int pid)
+static void proc_clear_slot(struct proc *p, int root_cwd)
 {
-    return pid != 0 ? PROC_STACK_SIZE : SHELL_STACK_SIZE;
+    int j;
+    uint8_t *open = &p->open_state[0][0];
+    p->mepc = 0;
+    p->cwd = (uint8_t)root_cwd;
+    p->sp4 = (uint8_t)(PROC_STACK_BYTES / 4);
+    p->pending = 0;
+    p->state = PROC_UNUSED;
+    p->status = 0;
+    p->parent = 0;
+    for (j = 0; j < CFG_MAX_FDS; j++)
+    {
+        rv32fs_open_clear(open);
+        open += RV32FS_OPEN_BYTES;
+    }
+    p->input_buffer[0] = '\0';
+    p->input_len = 0;
+    p->in_fd = SYS_FD_STDIN;
+    p->out_fd = SYS_FD_STDOUT;
+    p->ring_pos = 0;
+    p->ring_len = 0;
+    p->cmd_argc = 0;
+    p->cmd_stage = 0;
+    p->cmd_delim = 0;
 }
 
 void proc_init(int root_cwd)
 {
     int i;
     for (i = 0; i < MAX_PROCS; i++)
-    {
-        kctx.procs[i].sp4 = (uint8_t)(proc_stack_size(i) >> 2);
-        kctx.procs[i].cwd = (uint16_t)root_cwd;
-    }
+        proc_clear_slot(&kctx.procs[i], root_cwd);
     kctx.procs[0].state = PROC_RUNNING;
     kctx.current_pid = 0;
     kctx.fg_pid = 0;
     kctx.need_sched = 0;
+    utask = &kctx.procs[0];
 }
 
 __attribute__((noinline)) struct proc *proc_current(void)
 {
-    return &kctx.procs[kctx.current_pid];
+    utask = &kctx.procs[kctx.current_pid];
+    return utask;
 }
 
 uint8_t *proc_open_state(int pid, int slot)
 {
-    int idx = pid == 0 ? slot : PROC_MAX_FDS + (pid - 1) * BG_MAX_FDS + slot;
-    return &kctx.open_state[idx][0];
+    return &kctx.procs[pid].open_state[slot][0];
 }
 
 int proc_stack_ok(const void *p, int len)
 {
     uintptr_t lo = proc_stack_base(kctx.current_pid);
-    uintptr_t hi = lo + proc_stack_size(kctx.current_pid);
+    uintptr_t hi = lo + PROC_STACK_BYTES;
     uintptr_t a = (uintptr_t)p;
     return len >= 0 && a >= lo && a <= hi &&
            (uintptr_t)len <= hi - a;
@@ -55,30 +71,21 @@ int proc_stack_ok(const void *p, int len)
 int proc_spawn(void (*entry)(void))
 {
     int i;
-    int j;
-    for (i = 1; i < MAX_PROCS; i++)
+    struct proc *cur = proc_current();
+    for (i = 0; i < MAX_PROCS; i++)
     {
         struct proc *p = &kctx.procs[i];
         if (p->state != PROC_UNUSED)
             continue;
-        p->sp4 = (uint8_t)(PROC_STACK_SIZE / 4 -
-                           isa_ctx_init(&uctx.bg_stack[i - 1][PROC_STACK_SIZE / 4],
+        proc_clear_slot(p, (int)cur->cwd);
+        p->sp4 = (uint8_t)(PROC_STACK_BYTES / 4 -
+                           isa_ctx_init(&uctx.stacks[i][PROC_STACK_BYTES / 4],
                                         entry));
-        p->cwd = kctx.procs[kctx.current_pid].cwd;
-        p->pending = 0;
-        p->blocked = 0;
-        p->state = PROC_READY;
-        p->status = 0;
-        p->parent = (uint8_t)kctx.current_pid;
+        ((uint32_t *)&uctx.stacks[i][PROC_STACK_BYTES / 4 - 12])[0] =
+            (uint32_t)(uintptr_t)proc_exit;
         p->mepc = (uint32_t)(uintptr_t)entry;
-        {
-            uint8_t *open = proc_open_state(i, 0);
-            for (j = 0; j < proc_fd_count(i); j++)
-            {
-                rv32fs_open_clear(open);
-                open += RV32FS_OPEN_BYTES;
-            }
-        }
+        p->state = PROC_READY;
+        p->parent = kctx.current_pid;
         return i;
     }
     return -ENOSPC;
@@ -86,7 +93,7 @@ int proc_spawn(void (*entry)(void))
 
 int proc_kill(int pid, int sig)
 {
-    if (sig < 0 || sig >= 8 || pid < 0 || pid >= MAX_PROCS ||
+    if (sig < 0 || sig > 4 || pid < 0 || pid >= MAX_PROCS ||
             kctx.procs[pid].state == PROC_UNUSED ||
             kctx.procs[pid].state == PROC_ZOMBIE)
         return -ESRCH;
@@ -94,18 +101,38 @@ int proc_kill(int pid, int sig)
     return 0;
 }
 
-static __attribute__((noinline)) void proc_set_state(struct proc *p, uint8_t state,
+static __attribute__((noinline, noipa)) void proc_set_state(struct proc *p, uint8_t state,
         uint8_t status)
 {
+    int i;
     p->state = state;
     p->status = status;
-    if (state == PROC_ZOMBIE && kctx.fg_pid == kctx.current_pid)
-        kctx.fg_pid = 0;
+    if (state == PROC_ZOMBIE)
+    {
+        int pid = (int)kctx.current_pid;
+        int j;
+        uint8_t *open = &p->open_state[0][0];
+        if (p == &kctx.procs[0])
+            panic();
+        for (j = 0; j < CFG_MAX_FDS; j++)
+        {
+            rv32fs_open_clear(open);
+            open += RV32FS_OPEN_BYTES;
+        }
+        if (kctx.fg_pid == pid)
+            kctx.fg_pid = 0;
+        for (i = 0; i < MAX_PROCS; i++)
+        {
+            if (kctx.procs[i].parent == pid && i != pid)
+                kctx.procs[i].parent = 0;
+        }
+        proc_wakeup(1);
+    }
 }
 
 void proc_exit(int status)
 {
-    proc_set_state(&kctx.procs[kctx.current_pid], PROC_ZOMBIE, (uint8_t)status);
+    proc_set_state(proc_current(), PROC_ZOMBIE, (uint8_t)status);
     for (;;)
         sched(1);
 }
@@ -113,53 +140,69 @@ void proc_exit(int status)
 int proc_wait(int pid)
 {
     if (pid < 0 || pid >= MAX_PROCS ||
-            kctx.procs[pid].parent != kctx.current_pid)
+            kctx.procs[pid].parent != kctx.current_pid ||
+            pid == 0)
         return -EINVAL;
     for (;;)
     {
         struct proc *p = &kctx.procs[pid];
+        kctx.preempt_count++;
         if (p->state == PROC_ZOMBIE)
         {
-            p->state = PROC_UNUSED;
-            p->pending = 0;
-            return p->status;
+            int status = p->status;
+            kctx.preempt_count--;
+            proc_clear_slot(p, (int)p->cwd);
+            return status;
         }
         if (p->state == PROC_UNUSED)
+        {
+            kctx.preempt_count--;
             return -ESRCH;
-        sched(1);
+        }
+        proc_sleep_locked(1);
     }
 }
 
-static __attribute__((noinline)) void proc_resume(struct proc *p)
+void proc_sleep_locked(int chan)
 {
-    if (p->state == PROC_STOPPED &&
-            (p->pending & (uint8_t)(1u << SIGCONT)) != 0)
+    struct proc *cur = proc_current();
+    cur->state = PROC_SLEEP;
+    cur->status = (uint8_t)chan;
+    for (;;)
     {
-        p->pending &= (uint8_t)~((1u << SIGCONT) | (1u << SIGTSTP));
-        p->state = PROC_READY;
+        kctx.preempt_count--;
+        sched(1);
+        kctx.preempt_count++;
+        if (cur->state != PROC_SLEEP)
+            break;
+    }
+    kctx.preempt_count--;
+    if (cur->state == PROC_READY)
+        cur->state = PROC_RUNNING;
+}
+
+void proc_wakeup(int chan)
+{
+    int i;
+    for (i = 0; i < MAX_PROCS; i++)
+    {
+        struct proc *p = &kctx.procs[i];
+        if (p->state == PROC_SLEEP && p->status == (uint8_t)chan)
+            p->state = PROC_READY;
     }
 }
 
 static void sched_deliver(struct proc *cur, int *force)
 {
-    uint8_t eff = (uint8_t)(cur->pending &
-                            (uint8_t)(~cur->blocked | 0x48u));
+    uint8_t eff = (uint8_t)(cur->pending & 0x1Fu);
+    cur->pending = 0;
     if (eff != 0)
     {
-        cur->pending = (uint8_t)(cur->pending & (uint8_t)~eff);
-        if ((eff & 0x1Fu) != 0)
-        {
-            int i = 0;
-            while ((eff & (1u << i)) == 0)
-                i++;
-            proc_set_state(cur, PROC_ZOMBIE, (uint8_t)(128 + i));
-            *force = 1;
-        }
-        else if ((eff & 0x20u) != 0)
-        {
-            proc_set_state(cur, PROC_STOPPED, SIGTSTP);
-            *force = 1;
-        }
+        int i = 0;
+        while ((eff & (1u << i)) == 0)
+            i++;
+        proc_set_state(cur, PROC_ZOMBIE, (uint8_t)(128 + i));
+        *force = 1;
     }
 }
 
@@ -168,34 +211,25 @@ static int sched_pick(int prev)
     int step;
     for (step = 1; step < MAX_PROCS; step++)
     {
-        int cand = (prev + step) & (MAX_PROCS - 1);
+        int cand = prev + step;
+        if (cand >= MAX_PROCS)
+            cand -= MAX_PROCS;
         if (kctx.procs[cand].state == PROC_READY)
             return cand;
     }
     return -1;
 }
 
-static void sched_promote(void)
-{
-    int i;
-    for (i = 0; i < MAX_PROCS; i++)
-        proc_resume(&kctx.procs[i]);
-}
-
 void sched(int force)
 {
     struct proc *cur = proc_current();
     sched_deliver(cur, &force);
-    sched_promote();
     if (force == 0 && kctx.need_sched == 0)
         return;
     if (sched_pick((int)kctx.current_pid) < 0)
     {
         kctx.need_sched = 0;
-        if (cur->state != PROC_ZOMBIE && cur->state != PROC_STOPPED)
-            return;
-        while (sched_pick((int)kctx.current_pid) < 0)
-            sched_promote();
+        return;
     }
     kctx.need_sched = 1;
     isa_raise_soft_irq();
@@ -207,7 +241,7 @@ static void trap_frame_copy(struct trap_frame *dst,
     uint32_t *dw = (uint32_t *)dst;
     const uint32_t *sw = (const uint32_t *)src;
     int i;
-    for (i = 0; i < 10; i++)
+    for (i = 0; i < 12; i++)
         dw[i] = sw[i];
 }
 
@@ -223,7 +257,6 @@ int sched_trap_preempt(struct trap_frame *frame)
     int force = 0;
     int next;
     sched_deliver(cur, &force);
-    sched_promote();
     next = sched_pick((int)prev);
     if (next < 0)
     {
@@ -235,6 +268,10 @@ int sched_trap_preempt(struct trap_frame *frame)
         base = proc_stack_base((int)prev);
         dest = (struct trap_frame *)(isa_read_mscratch() -
                                      sizeof(struct trap_frame));
+        if ((uintptr_t)dest < base ||
+                (uintptr_t)dest + sizeof(struct trap_frame) >
+                base + PROC_STACK_BYTES)
+            return 0;
         trap_frame_copy(dest, frame);
         cur->sp4 = (uint8_t)(((uintptr_t)dest - base) >> 2);
         cur->mepc = (uint32_t)isa_trap_epc();
@@ -250,6 +287,7 @@ int sched_trap_preempt(struct trap_frame *frame)
                        sizeof(struct trap_frame));
     nx->state = PROC_RUNNING;
     kctx.current_pid = (uint8_t)next;
+    utask = nx;
     kctx.need_sched = 0;
     return 1;
 }

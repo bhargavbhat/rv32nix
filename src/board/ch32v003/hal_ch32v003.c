@@ -110,6 +110,8 @@ static const uint32_t CH32_PFIC_IENR0_WORD = 0x100u / 4u;
 static const uint32_t CH32_PFIC_IPRR0_WORD = 0x280u / 4u;
 static const uint32_t CH32_SYSTICK_IRQN = 12u;
 static const uint32_t CH32_SYSTICK_CODE = 12u;
+static uint32_t ch32_ms;
+
 static void ch32_timer_enable(void)
 {
     volatile uint32_t *stk = ch32_reg32(CH32_SYSTICK_BASE, 0);
@@ -131,10 +133,15 @@ static int ch32_timer_irq(uint32_t code)
 {
     if (code != CH32_SYSTICK_CODE)
         return 0;
-    kctx.hal_state[0] += CH32_STK_PERIOD;
+    ch32_ms++;
     *ch32_reg32(CH32_SYSTICK_BASE, CH32_STK_SR) = 0;
     *ch32_reg32(CH32_PFIC_BASE, CH32_PFIC_IPRR0_WORD) = 1u << CH32_SYSTICK_IRQN;
     return 1;
+}
+
+static uint32_t ch32_time_ms(void)
+{
+    return ch32_ms;
 }
 
 static uint32_t ch32_pin_loc(int pin)
@@ -234,7 +241,8 @@ const struct hal_ops hal_ops =
     .gpio_configure = ch32_gpio_configure,
     .gpio_write = ch32_gpio_write,
     .gpio_read = ch32_gpio_read,
-    .gpio_valid = ch32_gpio_valid
+    .gpio_valid = ch32_gpio_valid,
+    .time_ms = ch32_time_ms
 };
 
 enum

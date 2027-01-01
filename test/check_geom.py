@@ -16,7 +16,7 @@ import sys
 BOARD_CALLBACK_PREFIX = {"qemu-riscv32": "qemu", "ch32v003": "ch32"}
 CALLBACK_SUFFIXES = ["console_init", "console_putc", "console_getc",
                      "timer_irq", "gpio_configure", "gpio_write",
-                     "gpio_read", "gpio_valid"]
+                     "gpio_read", "gpio_valid", "time_ms"]
 
 
 def is_pow2(v):
@@ -48,7 +48,7 @@ def validate_hal_ops(ptrs):
     may be null per the HAL seam; all others must be present."""
     names = ["console_init", "console_putc", "console_getc", "timer_enable",
              "timer_irq", "gpio_configure", "gpio_write", "gpio_read",
-             "gpio_valid"]
+             "gpio_valid", "time_ms"]
     errs = []
     for i, name in enumerate(names):
         if name == "timer_enable":
@@ -142,7 +142,7 @@ def main(argv):
             fields = parse_media(img, syms[name])
             errs += validate_media(name, fields, size_sym, ctx_sym)
         if "hal_ops" in syms:
-            ptrs = [img.u32(syms["hal_ops"] + 4 * i) for i in range(9)]
+            ptrs = [img.u32(syms["hal_ops"] + 4 * i) for i in range(10)]
             errs += validate_hal_ops(ptrs)
         else:
             # LTO resolved the const hal_ops table away; validate the board

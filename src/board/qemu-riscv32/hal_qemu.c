@@ -40,6 +40,8 @@ static const uint32_t QEMU_CLINT_MTIMECMP_WORD = 0x4000u / 4u;
 static const uint32_t QEMU_CLINT_MTIME_WORD = 0xBFF8u / 4u;
 static const uint32_t QEMU_CLINT_TICKS_PER_MS = 10000u;
 
+static uint32_t qemu_ms;
+
 static void qemu_timer_rearm(void)
 {
     volatile uint32_t *clint = (volatile uint32_t *)(uintptr_t)QEMU_CLINT_BASE;
@@ -66,7 +68,13 @@ static int qemu_timer_irq(uint32_t code)
     if (code != 7u)
         return 0;
     qemu_timer_rearm();
+    qemu_ms++;
     return 1;
+}
+
+static uint32_t qemu_time_ms(void)
+{
+    return qemu_ms;
 }
 
 static uint8_t *qemu_gpio_store(void)
@@ -140,7 +148,8 @@ const struct hal_ops hal_ops =
     .gpio_configure = qemu_gpio_configure,
     .gpio_write = qemu_gpio_write,
     .gpio_read = qemu_gpio_read,
-    .gpio_valid = qemu_gpio_valid
+    .gpio_valid = qemu_gpio_valid,
+    .time_ms = qemu_time_ms
 };
 
 extern char _storage_start;

@@ -37,7 +37,7 @@ Design goals
 Namespace and node encoding
 ---------------------------
 Nodes are encoded as (mount << 6) | local, with mount bits in kctx
-fs_work.mount/proc cwd node:
+fs_work.cur_mount/proc cwd node:
   node 0             synthetic root "/" (mount 0 local 0)
   node 1             synthetic "/dev" directory (RV32FS_DEV_DIR)
   nodes 2..22        device nodes (mount 0, local 2..22):
@@ -92,7 +92,7 @@ sys_umount(path):
   - unknown path: -ENOENT
 Data is not erased by unmount; remounting restores visibility. fs_enter()
 for a media mount rejects inactive mounts with -ENODEV and records the
-selected mount in fs_work.mount (fs_media chooses the descriptor).
+selected mount in fs_work.cur_mount (fs_media chooses the descriptor; only fs_enter/fs_init_media write it).
 
 Media geometry
 --------------
@@ -439,8 +439,8 @@ Limits and current implementation status
   them; fs_dev_tail uses 7-byte fixed records; rv32fs_stat_path uses a
   compact root/dev check. VFS1 formats and validations are unchanged; pow2
   asserts cover 64 B records, 8 B dirents, 8 B procs and mount shift 6.
-- Current metrics: QEMU text 9692 B, CH32 text 9744 B (<=10240 gate),
-  linked SRAM 800 B (kctx 116 + ubss 596 + istack 88);
-  static stack estimates main 208/248 B, trap 80/88 B;
-  QEMU GDB-only runtime probe high-water shell 188/248 B, istack 72/88 B
+- Current metrics: QEMU text 10594 B, CH32 text 10602 B (<=12288 gate),
+  linked SRAM 1124 B (kctx 220 + ubss 768 + istack 88 + tool/ring 44 B);
+  static stack estimates main 148/256 B, trap 96/104 B;
+  QEMU GDB-only runtime probe high-water shell 188/256 B, istack 80/104 B
   (no firmware instrumentation).

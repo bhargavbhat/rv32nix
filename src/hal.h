@@ -19,6 +19,7 @@ struct hal_ops
     void (*gpio_write)(int pin, int value);
     int (*gpio_read)(int pin);
     int (*gpio_valid)(int pin);
+    uint32_t (*time_ms)(void);
 };
 
 void hal_trap_halt(void);

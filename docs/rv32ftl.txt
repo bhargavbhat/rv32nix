@@ -110,9 +110,9 @@ CH32V003 (src/board/ch32v003/hal_ch32v003.c):
     restores lock bits with the same merged RMW (64 B page erase).
   Linker (ch32v003.ld): flash region 14336 B (0x0000..0x3800); sdstore
     NOLOAD 1024 B @0x3800..0x3c00; storage NOLOAD 1024 B @0x3c00..0x4000;
-    asserts firmware text+data <= 10240 B, _etext and data load end
+    asserts firmware text+data <= 12288 B, _etext and data load end
     <= _sd_start, _sd_end <= _storage_start, exact media boundaries,
-    region capacities and linked SRAM <= 800 B. This overlap safeguard
+    region capacities and linked SRAM <= 1152 B. This overlap safeguard
     keeps executing firmware out of erased/programmed flash pages. Blank
     erased flash formats on first boot; subsequent boots scan existing
     records. CH32 backend is compile/link-verified only, not run on
@@ -125,8 +125,8 @@ scan/record workspace in kctx.fs_work (16 B), fs_seq[2] (4 B),
 fs_cursor[2] (2 B).
 There are no sector buffers, caches, page copies, or lookup tables on the
 stack or in SRAM. Media descriptors are const/rodata in flash. Current
-linked footprint is 800 B total SRAM including U region 596 B, istack
-88 B, .bss 116 B (kctx 116); see docs/build.txt.
+linked footprint is 1132 B total SRAM including U region 768 B, istack
+104 B, .bss 260 B (kctx 220 B); see docs/build.txt.
 
 Porting notes / future media
 ----------------------------

@@ -3,188 +3,206 @@ PROCESS AND SCHEDULER MODULE
 
 Overview
 --------
-src/process.c/.h provide a preemptive scheduler with four process slots
-(1 shell + 3 background), fixed-action signals, a timer-IRQ scheduling flag
-and a foreground pid (kctx.fg_pid). Kernel state lives in struct kctx
-(K region); process stacks and userland parser/scratch state live in
-struct uctx (U region). Switching happens in the trap handler via trap
-frames (src/isa/riscv/trap.s); switch.s only supplies the compiler's
--msave-restore prologue helpers.
+src/process.c/.h provide a preemptive scheduler with three uniform
+process slots: pid 0 is the boot thread running init (see below), the
+shell is spawned into another slot by init, and the third slot is free
+for spawned entry tasks. All slots are identical: same 256 B stack,
+same 4 fds, same per-slot userland state. Signals are fixed-action
+terminate-only ("signals-lite"): pending terminate bits zombie the
+process at delivery; TSTP/CONT/CHLD bits are cleared and ignored (there
+is no blocked mask and no stop/resume machinery). State 3 (PROC_SLEEP)
+is used only by proc_wait() sleeping on channel 1 (see Scheduler).
+Switching happens in the trap handler via trap frames
+(src/isa/riscv/trap.s, 48 B frame including s0/s1); switch.s only
+supplies the compiler's -msave-restore prologue helpers.
+
+Boot model (init):
+  main() runs on slot 0's stack as the boot context and becomes init:
+  init_run() (kernel.c) spawns userland_run() into the first free slot,
+  records it in fg_pid, and proc_wait()s for it; on zombie it reaps and
+  respawns a fresh shell. Ctrl+C therefore kills and respawns the shell
+  instead of wedging the system. Orphaned children are reparented to
+  pid 0 on zombie transition, so init can always reap them.
 
 Files
 -----
-src/process.h/.c   offsets/constants, PCB layout, process table, sched(),
-                   signals
-src/kctx.h         kernel context struct (hal state, irq_count, PCBs, open
-                   state, mounted bits, FS workspace/sequence/cursors)
-src/userland.h     uctx struct (stacks, input/parser/tool/ring buffers)
+src/process.h/.c   offsets/constants, task layout, process table,
+                   sched(), signals
+src/kctx.h         kernel context struct (hal state, tasks, sched bytes,
+                   mounted bits, FS workspace/sequence/cursors)
+src/userland.h     uctx stacks struct, tool transient, userland_run()
 src/isa.h          ISA seam; src/isa/riscv/ has RISC-V asm and isa_impl.h
 
 Constants
 ---------
-MAX_PROCS           = 4     pid 0 shell/fg + pids 1..3 background slots
-SHELL_STACK_SIZE    = 248   pid 0 shell stack in uctx.shell_stack
-PROC_STACK_SIZE     = 88    background stack size (pids 1..3)
-BG_STACK_COUNT      = 3     background stack slots in uctx.bg_stack
-PROC_MAX_FDS        = 4     open-file slots for pid 0 (fds 2..5)
-BG_MAX_FDS          = 2     open-file slots for pids 1..3 (fds 2..3)
+MAX_PROCS           = 3     pid 0 init + 2 spawnable slots (shell + 1 free)
+STACK_BYTES         = 256   uniform per-slot stack size (uctx.stacks)
+PROC_MAX_FDS        = 4     open-file slots per task (fds 2..5), uniform
 SHELL_ARGS          = 3     max stored words per stage (command + 2 args)
 INPUT_LEN           = 24    line buffer (max 23 stored chars + NUL)
 NAME_LEN            = 8     name buffer (7 chars + NUL)
 PATH_LEN            = 28    max syscall path string length
 ISA_STACK_ALIGN     = 4     stack alignment (words)
-HAL_QUANTUM_MS      = 1     timer tick period in hal.h
 States:
   PROC_UNUSED = 0, PROC_READY = 1, PROC_RUNNING = 2,
-  PROC_STOPPED = 3, PROC_ZOMBIE = 4.
-proc_exit() marks the slot ZOMBIE with status; proc_wait() reaps it.
+  PROC_SLEEP = 3 (proc_wait() sleep channel; status holds the channel),
+  PROC_ZOMBIE = 4.
+proc_exit() marks the slot ZOMBIE with status; proc_wait() reaps it
+(pid must name a direct child of the caller; pid < 0 is -EINVAL).
 Signals (syscall.h): 0 SIGHUP, 1 SIGINT, 2 SIGQUIT, 3 SIGKILL, 4 SIGTERM,
-5 SIGTSTP, 6 SIGCONT, 7 SIGCHLD.
+5 SIGTSTP, 6 SIGCONT, 7 SIGCHLD. Only bits 0..4 terminate.
 
 Memory layout (verified by tests)
 ---------------------------------
-U region (596 B, link region proc_ram; QEMU 0x80008000, CH32 0x20000000):
-  struct uctx (596 B, .ubss):
-    +0x000 shell_stack[62]        248 B, pid 0 shell stack
-    +0x0f8 bg_stack[3][22]        264 B, pid 1..3 background stacks (88 B each)
-    +0x200 input_buffer[24]        24 B, line/argv token storage
-    +0x218 arg_off[3]               3 B, command word offsets
-    +0x21b input_len, in_fd, out_fd, ring_pos[2], ring_len[2],
-          cmd_argc, cmd_stage, cmd_delim (10 B); +1 B padding
-    +0x226 tool union              12 B, active-applet scratch
-    +0x232 pipe_ring[2][16]        32 B, alternating pipeline rings
-    +2 B padding to 596 B
-  Writable syscall buffers start at input_buffer; stacks are validated
-  separately by proc_stack_ok() and are not part of the global rw range.
+U region (proc_ram 768 B capacity, 768 B linked; QEMU 0x80008000,
+CH32 0x20000000):
+  struct uctx (768 B, .ubss): stacks[3][64] uniform 256 B stacks;
+  slot 0's stack hosts the boot/init context (sp from _stack_top).
+  Per-slot userland state (input_buffer, arg_off, parser scalars) lives
+  in struct proc (below); the tool transient (12 B) and the two 16 B
+  pipeline rings are singleton .bss globals (shell-only helpers;
+  entry tasks must not call ubox helpers — documented wart, same as
+  the proven singleton-uctx model this replaced).
+  Writable syscall buffers: the current task's input_buffer, the tool
+  transient, or the current task's own stack (is_rw_ptr/proc_stack_ok).
 
-K region (208 B capacity, 204 B linked usage; QEMU 0x80008680,
+K region (384 B capacity, 364 B linked usage; QEMU 0x80008680,
 CH32 0x20000680):
-  +0x000 istack                 88 B, NOLOAD interrupt stack
-  +0x058 kctx                    116 B (0x800086d8..0x8000874c):
+  +0x000 istack                104 B, NOLOAD interrupt stack
+  +0x058 .bss (268 B): utask ptr, tool, pipe rings, then kctx (220 B):
     +0x00 hal_state[2]            8 B (QEMU packed GPIO nibbles; CH32
-                                       accumulated tick/flag state)
-    +0x08 procs[4]               48 B (12 B PCB each)
-    +0x38 open_state[10][3]      30 B (flat slots: pid0 4 + bg 2 each)
-    +0x56 need_sched              1 B
-    +0x57 current_pid             1 B
-    +0x58 fs_mounted              1 B (bitmask)
-    +0x59 fg_pid                  1 B (foreground pid for console input)
-    +0x5a preempt_count           1 B (FS/kctx atomicity guard, see below)
-    +0x5c fs_work                16 B (key16, phys16, seq16, len8, mount8,
-                                       union inode6/dirent8/word4 padded 8)
-    +0x6c fs_seq[2]               4 B (per-media 16-bit sequences)
-    +0x70 fs_cursor[2]            2 B (per-media round-robin page cursors)
-    +0x72 volatile irq_count      2 B
-  `_bss_start == _istack_top`; `.bss` = 116 B kctx;
-  linked SRAM = .ubss 596 + .bss 116 + .istack 88 = 800 B.
-  Linker regions assert exact placement; start.s zeroes .bss and .proc_bss.
+                                        accumulated tick/flag state)
+    +0x08 procs[3]              180 B (60 B task each, layout below)
+    +0xbc need_sched, current_pid, fs_mounted, fg_pid, preempt_count
+    +0xca fs_work                16 B (key16, phys16, seq16, len8, mount8,
+                                        union inode6/dirent8/word4 padded 8)
+    +0xda fs_seq[2]               4 B (per-media 16-bit sequences)
+    +0xde fs_cursor[2]            2 B (per-media round-robin page cursors)
+    +0xe2 padding                 2 B (alignment to 220 B)
+  Linked SRAM = .ubss 768 + .bss 260 + .istack 104 = 1132 B.
+  Linker regions assert exact placement; start.s zeroes .bss and
+  .proc_bss. (1132 B is the interim uniform-slot layout; the 1024 B
+  target needs 216 B stacks after chain slimming — see Limitations.)
 
 Process control block
 ---------------------
-struct proc {            // 12-byte PCB, 4 per kctx.procs = 48 B
+struct proc (60 B, identical for all slots):
+    uint32_t mepc;       // saved PC for trap-frame resume
     uint16_t cwd;        // directory node (mount<<6 | local)
     uint8_t sp4;         // saved sp offset from stack base, 4-byte units
     uint8_t pending;     // pending signal bitmask (bit n = signal n)
-    uint8_t blocked;     // blocked signal mask (KILL/CONT bypass it)
     uint8_t state;       // PROC_*
-    uint8_t status;      // exit status (ZOMBIE) / signal (STOPPED)
-    uint8_t parent;      // legacy layout field; parent SIGCHLD notification removed
-    uint32_t mepc;       // saved PC for trap-frame resume
-};
-Field offsets: cwd@0, sp4@2, pending@3, blocked@4, state@5, status@6,
-parent@7, mepc@8.
+    uint8_t status;      // exit status (ZOMBIE)
+    uint8_t parent;      // spawner pid (reparented to 0 on orphaning)
+    uint8_t open_state[4][3];   // per-fd open state (3 B each)
+    char input_buffer[24];      // shell line/argv storage for this slot
+    uint8_t arg_off[3];         // command word offsets
+    uint8_t input_len, in_fd, out_fd, ring_pos, ring_len,
+            cmd_argc, cmd_stage, cmd_delim;
+Field offsets: mepc@0, cwd@4, sp4@5, pending@6, state@7, status@8,
+parent@9, open_state@10, input_buffer@22, arg_off@46.
+The current task's state is reached via utask (updated on every trap switch, at boot,
+and refreshed by proc_current(), which syncs utask from current_pid).
 
-Signals (fixed actions only, no user handler table):
+Signals (signals-lite, fixed actions only, no user handler table):
   HUP/INT/QUIT/KILL/TERM terminate: state ZOMBIE, status 128 + signal.
-  TSTP stops: state STOPPED, status SIGTSTP.
-  CONT resumes a stopped slot (clears CONT/TSTP pending bits, state READY).
-  Parent SIGCHLD generation was removed with the unused spawn/wait path;
-  the parent byte remains for PCB layout compatibility.
-  KILL and CONT bypass the blocked mask; others are masked while blocked.
-  Delivery processes terminate signals first and uses else-if for TSTP, so
-  if both are pending in one delivery the process becomes ZOMBIE, not STOPPED.
-  proc_set_state() clears kctx.fg_pid to 0 when a process becomes ZOMBIE and
-  fg_pid == current_pid; a background zombie leaves fg_pid unchanged.
-  CHLD remains a fixed pending notification bit and is cleared on delivery.
-  No priorities, sleep queues, alarm timers, process groups, or core dumps.
+  TSTP/CONT/CHLD bits are cleared and ignored at delivery; there is no
+  no stop transition and no blocked mask.
+  Delivery processes the lowest set terminate bit.
+  proc_set_state() on ZOMBIE: clears fg_pid if it named this pid, and
+  reparents its children to pid 0 (init reaps orphans).
+  No priorities, alarm timers, process groups, or core dumps.
+  Sleep/wakeup channels: proc_sleep_locked(chan) sets PROC_SLEEP with
+  status=chan under preempt_count, drops the count and sched(1)s; it
+  loops until the state leaves PROC_SLEEP (peer switch, in-place wakeup,
+  or delivery), restoring RUNNING from READY on return. proc_wakeup(chan)
+  marks sleepers on chan READY. Only proc_wait uses it (channel 1, woken
+  by the zombie transition in proc_set_state); console input does not
+  sleep — con_read spin-yields with sched(1), since its poll must not
+  depend on timer ticks (deferred RX-interrupt wakeup).
 
 Stack mapping
 -------------
-proc_stack_base(pid) is &uctx.shell_stack[0] for pid 0 and
-&uctx.bg_stack[pid - 1][0] for pids 1..3; size is SHELL_STACK_SIZE (248) or
-PROC_STACK_SIZE (88). sp4 is a byte offset/4 from that base; compile-time
-asserts check sizes/alignment and that offsets fit uint8_t (<=255 words).
-No firmware stack sampling or instrumentation is linked. Static test-time
-estimates (objdump frames + call graph, including __riscv_save/restore
-helper prologues) are currently main 208/248 B; trap 80/88 B on both
-targets. QEMU runtime probes are GDB-only: test_runtime_probes
-paints unused shell stack below current SP and the idle interrupt stack with
-0xA5 markers while halted, runs shell workloads (ls /dev, file write/read/
-remove, 3-stage pipeline, ps, ls/mkdir/rmdir, GPIO write/read) and reports
-high-water shell 188/248 B and interrupt stack 72/88 B (trap frame 40 B).
-A preempting tick additionally copies a 40 B trap frame onto the outgoing
-process's stack at its deepest point; the static main budget (208 B) plus
-that frame fits the 248 B shell stack, and background stacks are sized
-(88 B) for shallow tasks only (trap frame + ~48 B task depth).
-CH32 remains compile/link-verified only; runtime safety relies on the
-physical SRAM edges on CH32, linker region asserts, keep-small frames, and
-the static gates. Static estimates remain the conservative budget check.
+proc_stack_base(pid) is &uctx.stacks[pid][0] for every pid; size is
+CFG_STACK_BYTES (256) for all slots. sp4 is a byte offset/4 from that
+base; compile-time asserts check alignment. Static test-time estimates
+(objdump frames + call graph, including __riscv_save/restore prologues):
+main (boot/init path) 148/256 B; trap 96/104 B. The shell's own chain
+(~208 B from userland_run plus the 48 B trap frame at full depth) fits
+the 256 B uniform stack; the estimator roots at main, so runtime debug
+probes paint stacks[1] (the shell slot) for high-water measurement.
+A preempting tick copies the 48 B trap frame onto the outgoing
+process's stack below its current sp (sp4 updated, mepc saved).
 
 Process lifecycle
 -----------------
 proc_init(int root_cwd):
-  start.s zeroes .bss (including kctx) at boot; loops slots 0..MAX_PROCS-1
-  setting sp4 from stack size in 4-byte words and cwd=root_cwd. Sets
-  procs[0].state=RUNNING, current_pid=0, fg_pid=0, need_sched=0.
-  Pending, blocked, status, parent, open_state, fs state and hal_state stay
-  zero from BSS.
+  start.s zeroes .bss (including kctx) at boot; loops slots 0..2
+  clearing each slot (cwd=root_cwd, sp4=full stack, zeroed open state
+  and userland state, fds default stdin/stdout). Sets procs[0] RUNNING
+  (the boot/init context on stacks[0]), current_pid=0, fg_pid=0 (init
+  sets fg_pid to the shell's pid after spawning it), need_sched=0,
+  utask=&procs[0].
 
 proc_spawn(void (*entry)(void)):
-  scans slots 1..MAX_PROCS-1 for UNUSED; isa_ctx_init writes an initial
-  zeroed trap frame at the top of bg_stack[slot-1] and returns 10 words
-  used; sets sp4 = PROC_STACK_SIZE/4 - 10 = 12 and mepc = entry; cwd =
-  caller's cwd; clears pending/blocked, state=READY, status=0,
-  parent=current_pid, and clears the slot's 2 fd open-state slots; returns
-  pid or -ENOSPC. sys_spawn() first validates that entry is in text
-  [_stext, _etext) and holds preempt_count across proc_spawn.
+  scans slots 0..MAX_PROCS-1 for UNUSED; isa_ctx_init writes an initial
+  zeroed trap frame at the top of stacks[slot] and returns 12 words
+  used; sets sp4 = 64 - 12 = 52 and mepc = entry; the frame's x1
+  (return address) word is preset to proc_exit, so an entry that
+  returns exits cleanly (status garbage) instead of faulting at 0;
+  cwd = caller's cwd;
+  clears pending, state=READY, status=0, parent=current_pid, and the
+  slot's userland state; returns pid or -ENOSPC. sys_spawn() first
+  validates that entry is in text [_stext, _etext) and holds
+  preempt_count across proc_spawn.
 
 proc_set_state(struct proc *p, state, status):
-  stores state/status; if state == ZOMBIE && fg_pid == current_pid, clears
-  fg_pid to 0. Called by proc_exit (when linked) and sched signal delivery.
+  stores state/status; on ZOMBIE: clears fg_pid if it == this pid's
+  slot, and reparents children (parent == this pid) to 0. Called by
+  proc_exit (when linked) and sched signal delivery.
 
 proc_exit(int status):
-  proc_set_state(current, ZOMBIE, status), then loops sched(1) in place.
-  The slot remains ZOMBIE until reaped; with sys_spawn/proc_spawn
-  unreferenced it is GC'd from the current linked image.
+  proc_set_state(current, ZOMBIE, status), then loops sched(1) in place
+  (never returns; the trap path discards a ZOMBIE's frame). The slot
+  remains ZOMBIE until reaped by its parent (init for the shell).
 
 proc_wait(int pid):
-  validates pid and that procs[pid].parent == current_pid (-EINVAL), then
-  loops: ZOMBIE -> returns status after clearing slot to UNUSED and
-  clearing pending; UNUSED -> -ESRCH; otherwise sched(1).
+  pid >= 0: validates parent == current_pid (-EINVAL), then loops:
+  ZOMBIE -> returns status after clearing the slot to UNUSED; UNUSED ->
+  -ESRCH; otherwise sleeps on channel 1 (proc_sleep_locked) until the
+  zombie transition wakes it. pid < 0 or a non-child pid: -EINVAL.
+  first zombie child found; -ESRCH when no live children remain.
 
 proc_kill(int pid, int sig):
   validates sig 0..7, pid 0..MAX_PROCS-1, and live slot (not UNUSED or
   ZOMBIE), else -ESRCH; sets pending bit 1<<sig. Delivery happens at the
   target's next sched()/trap delivery.
 
+init_run (kernel.c): spawns userland_run into the first free slot,
+records it in fg_pid, proc_wait()s for it, and respawns on ZOMBIE.
+main() calls init_run() on the boot stack after proc_init().
+
 Context switch and ISA seam (RV32EC reference)
 ----------------------------------------------
 All switches are trap-driven. trap_entry swaps sp to the istack via
-mscratch (original sp lands in mscratch), saves x1/x5..x7/x10..x15 in a
-40 B frame on the istack, passes the frame pointer to trap_handler(), and
-restores from that frame before mret. To preempt, trap_handler (via
+mscratch (original sp lands in mscratch), saves x1/x5..x9/x10..x15 in a
+48 B frame on the istack, passes the frame pointer to trap_handler(),
+and restores from that frame before mret. To preempt, trap_handler (via
 sched_trap_preempt) transplants the frame onto the outgoing process's
 stack (below its current sp, sp4 updated, mepc saved to its PCB), copies
 the incoming process's frame into the istack frame slot, writes its mepc
-(CSR) and its post-frame sp (mscratch), and returns; the epilogue then
-resumes the incoming process at its saved PC with its saved registers.
+(CSR) and its post-frame sp (mscratch), sets utask to the incoming
+process, and returns; the epilogue then resumes the incoming process at
+its saved PC with its saved registers (including s0/s1 from the frame).
+If the interrupted sp lies outside the current task's own stack (e.g.
+gdb scratch programs), the transplant is skipped and the current task
+resumes uninterrupted.
 isa_ctx_init(top, entry) builds the initial zeroed trap frame at the top
-of a fresh stack (10 words); the entry PC lives in the PCB mepc field, so
+of a fresh stack (12 words); the entry PC lives in the PCB mepc field, so
 no trampoline is needed. Voluntary switches (sched() from process context)
 raise a software interrupt (mip.MSIP, isa_raise_soft_irq; mie.MSIE enabled
 at boot in main) and let the same trap path commit the switch.
-s0/s1 need no frame slot: trap_handler is an ABI-conforming C function and
-preserves them. gp/tp are unused (no TLS, no stack protector).
+gp/tp are unused (no TLS, no stack protector).
 Core C has no assembly; other ISAs provide the seam (trap frame layout,
 mepc/mscratch accessors, soft-irq raise) in their own directory. Both
 boards use -msave-restore; switch.s supplies __riscv_save_0..2 /
@@ -192,46 +210,41 @@ __riscv_restore_0..2 prologue helpers matching the compiler.
 
 Scheduler
 ---------
-Signal delivery (sched_deliver, shared by both paths): computes
-eff = (pending & ~blocked) | (pending & (KILL | CONT bits)); terminate
-bits (0x1F) win over TSTP via else-if (lowest set bit -> ZOMBIE with
-status 128+i through proc_set_state); else TSTP -> STOPPED. Blocked TERM
-stays pending; KILL/CONT bypass the mask. proc_resume() promotes every
-STOPPED slot with pending CONT to READY (clearing CONT|TSTP bits).
+Signal delivery (sched_deliver, shared by both paths): terminate bits
+(0x1F) in pending become ZOMBIE with status 128+lowest-bit via
+proc_set_state; all other pending bits are cleared silently
+(signals-lite). There is no blocked mask and no stop flow.
 
 sched(int force) — voluntary path, called from process context:
-  1. sched_deliver(current); sched_promote().
+  1. sched_deliver(current).
   2. If !force && !need_sched: return.
-  3. Round-robin scan (prev+1 .. prev+MAX_PROCS-1 mod 4) for a READY peer.
-     None: clear need_sched and return — unless current is ZOMBIE or
-     STOPPED, in which case sched spins (promoting/picking) until a peer
-     becomes READY, preserving the old proc_exit idling semantics.
+  3. Round-robin scan (prev+1, prev+2 mod 3 via conditional subtract)
+     for a READY peer. None: clear need_sched and return.
   4. Peer found: set need_sched=1 and isa_raise_soft_irq(). The trap
      commits the switch before sched returns; sched never updates
      current_pid itself (the handler is the sole committer).
 
 sched_trap_preempt(frame) — trap path, called from trap_handler on timer
 ticks and software interrupts when preempt_count == 0:
-  1. sched_deliver(current) + sched_promote() (same helpers as above).
+  1. sched_deliver(current) (same helper as above).
   2. Round-robin pick. None: clear need_sched, resume current (return 0).
   3. Outgoing process (unless ZOMBIE): copy the trap frame onto its stack
-     (dest = mscratch-sp - 40), update sp4, save mepc to its PCB, and mark
-     RUNNING -> READY. STOPPED keeps its frame for a later CONT resume;
-     ZOMBIE discards it.
+     (dest = mscratch-sp - 48) if dest lies within its own stack, update
+     sp4, save mepc to its PCB, and mark RUNNING -> READY. ZOMBIE discards
+     its frame.
   4. Incoming process: copy its stack frame into the istack frame slot,
      set mepc CSR and mscratch (its post-frame sp) from its PCB/stack,
-     mark RUNNING, set current_pid. trap_handler returns; the trap
-     epilogue restores incoming registers and mret resumes it.
+     mark RUNNING, set current_pid and utask. trap_handler returns; the
+     trap epilogue restores incoming registers and mret resumes it.
 
 Yield/preemption points:
 - Timer IRQ (1 ms): if preempt_count == 0 the handler may preempt at any
   instruction boundary, including inside compute loops. This is true
   preemption (the interrupted PC/registers are resumed exactly).
-- sys_read/sys_write call sched(0) at entry; blocking con_read calls
-  sched(1) while polling (non-foreground callers schedule and recheck;
-  Ctrl+C/Ctrl+Z map to proc_kill(fg_pid, SIGINT/SIGTSTP) then sched(1)).
-  With no input ready these spin through sched(1), which requests a
-  switch via MSIP; when a peer exists the trap commits it immediately.
+- Blocking con_read calls sched(1) while polling (non-foreground callers
+  schedule and recheck; Ctrl+C/Ctrl+Z map to proc_kill(fg_pid,
+  SIGINT/SIGTSTP) then sched(1); under signals-lite TSTP delivery is a
+  no-op clear, so Ctrl+Z no longer stops the shell).
 - sys_yield() calls sched(1); proc_exit loops sched(1) after marking
   ZOMBIE; proc_wait loops sched(1).
 - preempt_count (held across FS/kctx-touching syscall bodies via
@@ -243,11 +256,10 @@ Yield/preemption points:
 
 Timer interrupts (1 ms HAL quantum)
 -----------------------------------
-hal_ops exposes timer_enable() (may be NULL) and timer_irq(code); ticks()
-and quantum_ticks were removed as unused. hal.c calls
-hal_ops.console_init + timer_enable directly (link-time HAL, no runtime
-kctx.hal pointer). main() also enables mie.MSIE (isa_enable_soft_irq) so
-sched() voluntary switches can raise mip.MSIP:
+hal_ops exposes timer_enable() (may be NULL) and timer_irq(code).
+hal.c calls hal_ops.console_init + timer_enable directly (link-time HAL,
+no runtime kctx.hal pointer). main() also enables mie.MSIE
+(isa_enable_soft_irq) so sched() voluntary switches can raise mip.MSIP:
   QEMU: CLINT mtimecmp = mtime + 10000*HAL_QUANTUM_MS (10 MHz, 1 ms),
         MTIP cause code 7; timer_irq rearms and returns 1; timer_enable
         sets mie.MTIE and mstatus.MIE bit.
@@ -259,34 +271,43 @@ Trap diagnostics are board-provided via hal_trap_halt(): QEMU prints
 "T:<cause hex> <mepc hex> <mtval hex>\r\n"; CH32 halts silently. Board
 panic output is hal_panic(): QEMU prints "E005\r\n" on fs-init failure,
 CH32 halts silently. Core has no shared trap/panic formatting code.
-Traps run on the separate 88 B istack (mscratch swap in trap.s with
+Traps run on the separate 104 B istack (mscratch swap in trap.s with
 lower-bound check against _istack_bottom); a preempting trap additionally
-copies the 40 B frame onto the outgoing process's stack.
+copies the 48 B frame onto the outgoing process's stack.
 
 Limitations and extension points
 --------------------------------
 - Preemption is deferred while preempt_count > 0 (inside FS-touching
   syscall bodies), so worst-case switch latency is one syscall duration;
   compute loops and blocking waits preempt at the next 1 ms tick.
-- Background stacks are 88 B: a 40 B trap frame plus ~48 B of task depth.
-  Background tasks must stay shallow (yield loops, GPIO/console syscalls);
-  deep chains (file I/O like the shell's) belong on the 248 B shell stack.
-  No firmware stack sampling exists; the static estimator gates main/trap
-  chains, and the runtime probe measures shell/istack high-water marks.
+- Uniform 256 B stacks: the shell chain (~208 B incl. trap frame at full
+  depth) fits, with the 48 B frame included. Shrinking stacks to 216 B
+  (for a 1024 B total) requires the chain trim of ~16 B (fs_page inline
+  into its callers) plus the trap-frame-in-stack accounting above.
+- Singleton tool/ring globals are shell-only by convention: entry tasks
+  must not call ubox helpers (they would share the shell's tool/ring
+  state). True per-slot userland state for bg applets is out of budget
+  at 1024 B SRAM.
 - No memory protection/MMU; all processes share one address space. Runtime
   checks are code-only (see docs/kernel.txt): sys_read destinations must be
-  uctx from input_buffer or the current process's own stack; kctx/K are
-  never valid. is_rw_ptr validation uses proc_stack_base(pid) per process.
+  the current task's input_buffer, the tool transient, or the current
+  task's own stack (proc_stack_ok); other tasks' buffers are rejected.
 - Stacks are 4-byte aligned and at most 255 words so sp4 fits uint8_t.
   -msave-restore helpers use 4..12 extra bytes and are accounted for in
   static estimates.
-- Four process slots are supported within the 800 B SRAM budget exactly
-  (linked 800 B). A fifth slot would add an 88 B stack + 12 B PCB + 6 B
-  open-state (906 B total), exceeding the gate; growing slots requires
-  raising SRAM_LIMIT and linker regions together (see docs/build.txt).
-- Signals are fixed-action only; no handlers, priorities, sleep queues,
-  fork/exec, or argv passing. Only pid 0 has a release caller; sys_spawn/
-  sys_wait are present for future shells/applets (spawned tasks inherit
-  the spawner's cwd and get 2 fds).
+- Three uniform slots are supported within the interim 1152 B SRAM gate
+  (linked 1132 B). A fourth slot would add a 256 B stack + 60 B task,
+  exceeding the gate; see docs/build.txt.
+- Signals are signals-lite (fixed terminate actions only; no handlers,
+  no stop/cont, no blocked mask). No fork/exec: proc_spawn(entry) is the
+  only creation path (used by init for the shell and by gdb tests);
+  spawned tasks inherit the spawner's cwd and get 4 fds. Shell bg jobs
+  do not exist in this design (no `&` job control; `jobs`/`fg`/`wait`
+  applets are absent — proc_wait(pid) is used by init for the shell).
+- sys_dup(fd) copies the 3-byte open state to the first free slot
+  (snapshot semantics: a later lseek on one fd does not move the other);
+  it measures in under the 12 KiB flash gate. On-media '.'/'..' entries
+  are written into each formatted root directory at format time, so
+  `ls /home` lists them like real entries.
 - Core C/H has no comments, #define/#ifdef, or inline asm; all ISA/board
   code stays behind isa.h/HAL seams (trap-frame layout is per-ISA).

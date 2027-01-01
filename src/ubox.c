@@ -1,5 +1,6 @@
 #include "applets.h"
 #include "uapi.h"
+#include "process.h"
 
 static int ubox_usage(void)
 {
@@ -52,10 +53,10 @@ static int ubox_ls(int argc)
 {
     int index;
     const char *path = argc > 1 ? u_arg(1) : "";
-    if (argc > 1 && sys_stat(path, &uctx.tool.ls.st) == 0 &&
-            uctx.tool.ls.st.is_dir == 0)
+    if (argc > 1 && sys_stat(path, &tool.ls.st) == 0 &&
+            tool.ls.st.is_dir == 0)
     {
-        put_u16(uctx.tool.ls.st.size);
+        put_u16(tool.ls.st.size);
         uspace();
         uputs(path);
         unewline();
@@ -63,8 +64,8 @@ static int ubox_ls(int argc)
     }
     for (index = 0;; index++)
     {
-        int rc = sys_readdir(path, index, uctx.tool.ls.name, NAME_LEN,
-                             &uctx.tool.ls.st);
+        int rc = sys_readdir(path, index, tool.ls.name, NAME_LEN,
+                             &tool.ls.st);
         int is_dir;
         if (rc < 0)
         {
@@ -73,18 +74,18 @@ static int ubox_ls(int argc)
         }
         if (rc == 0)
             break;
-        is_dir = uctx.tool.ls.st.is_dir != 0;
+        is_dir = tool.ls.st.is_dir != 0;
         if (is_dir != 0)
         {
             uputs("dir ");
-            uputs(uctx.tool.ls.name);
+            uputs(tool.ls.name);
             uputs("/");
         }
         else
         {
-            put_u16(uctx.tool.ls.st.size);
+            put_u16(tool.ls.st.size);
             uspace();
-            uputs(uctx.tool.ls.name);
+            uputs(tool.ls.name);
         }
         unewline();
     }
@@ -94,7 +95,7 @@ static int ubox_ls(int argc)
 static int ubox_cat(int argc)
 {
     int start = 1;
-    if (start >= argc && (int)uctx.in_fd == SYS_FD_STDIN)
+    if (start >= argc && (int)utask->in_fd == SYS_FD_STDIN)
         return ubox_usage();
     do
     {
@@ -155,13 +156,13 @@ __attribute__((noinline)) int ubox_main(int cmd, int argc)
         }
         return 0;
     case UBOX_PWD:
-        rc = sys_getcwd((char *)uctx.input_buffer, INPUT_LEN);
+        rc = sys_getcwd((char *)utask->input_buffer, INPUT_LEN);
         if (rc < 0)
         {
             u_error(rc);
             return rc;
         }
-        uputs((char *)uctx.input_buffer);
+        uputs((char *)utask->input_buffer);
         unewline();
         return 0;
     case UBOX_LS:
@@ -218,6 +219,23 @@ __attribute__((noinline)) int ubox_main(int cmd, int argc)
         if (rc < 0)
             u_error(rc);
         return rc;
+    }
+    case UBOX_SLEEP:
+    {
+        const char *a;
+        uint32_t ms = 0;
+        uint32_t start;
+        int i;
+        if (argc < 2)
+            return ubox_usage();
+        a = u_arg(1);
+        for (i = 0; a[i] >= '0' && a[i] <= '9'; i++)
+            ms = ms * 10u + (uint32_t)(a[i] - '0');
+        start = sys_time();
+        ms *= 1000u;
+        while ((uint32_t)(sys_time() - start) < ms)
+            sys_yield();
+        return 0;
     }
     default:
         return -1;

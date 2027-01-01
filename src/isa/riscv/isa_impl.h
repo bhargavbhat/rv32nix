@@ -19,9 +19,11 @@ struct trap_frame
     uint32_t x13;
     uint32_t x14;
     uint32_t x15;
+    uint32_t x8;
+    uint32_t x9;
 };
 
-typedef char trap_frame_size_ok[(sizeof(struct trap_frame) == 40) ? 1 : -1];
+typedef char trap_frame_size_ok[(sizeof(struct trap_frame) == 48) ? 1 : -1];
 
 static inline uintptr_t isa_read_sp(void)
 {
@@ -37,13 +39,13 @@ static inline uint32_t isa_read_cycle(void)
 }
 static inline uint8_t isa_ctx_init(uint32_t *stack_top, void (*entry)(void))
 {
-    struct trap_frame *f = (struct trap_frame *)(stack_top - 10);
+    struct trap_frame *f = (struct trap_frame *)(stack_top - 12);
     uint32_t *w = (uint32_t *)f;
     int i;
     (void)entry;
-    for (i = 0; i < 10; i++)
+    for (i = 0; i < 12; i++)
         w[i] = 0;
-    return 10;
+    return 12;
 }
 
 static inline void isa_trap_set_epc(uintptr_t v)

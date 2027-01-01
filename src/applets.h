@@ -16,6 +16,7 @@ enum
     UBOX_UMOUNT,
     UBOX_PS,
     UBOX_KILL,
+    UBOX_SLEEP,
     UBOX_COUNT
 };
 

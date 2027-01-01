@@ -6,7 +6,7 @@ Overview
 src/userland.c is a tiny busybox-style multicall userland linked into the
 kernel image. It contains the shell, builtins echo/cd/pwd, and an applet
 registry of 14 names: echo, cd, pwd, ls, cat, cp, rm, mv, mkdir, rmdir,
-mount, umount, ps, kill. The rename alias was removed; mv continues to
+mount, umount, ps, kill, sleep. The rename alias was removed; mv continues to
 call the kernel rename syscall. Userland includes only syscall.h,
 userland.h, applets.h and uapi.h; all filesystem, GPIO, console and process
 interactions go through sys_* calls. It never includes rv32nix.h, hal.h,
@@ -37,27 +37,24 @@ CFG_PATH_LEN       = 28  max syscall path string length (str_ok bound)
 CFG_MAX_MOUNTS     = 8   fixed mount table size
 CFG_MAX_PROCS      = 4   process slots (shell + 3 background)
 CFG_MAX_FDS        = 4   open fd slots for pid 0 (fds 2..5); bg pids get 2
-CFG_SHELL_STACK    = 248 pid 0 shell stack
-CFG_PROC_STACK     = 88  background stack size (shallow tasks)
-CFG_BG_STACK_COUNT = 3   background stack slots
+CFG_STACK_BYTES    = 256 uniform per-slot stack size (all 3 slots)
+CFG_MAX_PROCS      = 3   pid 0 init (boot context) + 2 spawnable slots
+CFG_MAX_FDS        = 4   open fd slots per task (fds 2..5), uniform
 UFD_RING = 0xFF, UFD_NONE = 0xFD stream sentinels
 
-struct uctx (596 B .ubss, U region base, exact layout asserted):
-  +0x000 shell_stack[62]      248 B, pid 0 shell stack
-  +0x0f8 bg_stack[3][22]      264 B, background stacks (pids 1..3, 88 B each)
-  +0x200 input_buffer[24]      24 B, line/argv token storage (in-place)
-  +0x218 arg_off[3]             3 B, byte offsets of command words
-  +0x21b input_len, in_fd, out_fd, ring_pos[2], ring_len[2],
-        cmd_argc, cmd_stage, cmd_delim (10 B)
-  +1 B padding (to align tool union)
-  +0x226 tool union            12 B, active-applet scratch
-  +0x232 pipe_ring[2][16]      32 B, alternating pipeline rings
-  +2 B padding -> ends +0x254 (596 B)
-Writable syscall buffers start at input_buffer (+0x200); stacks are
-validated separately by proc_stack_ok and are not part of the global
-writable range. The old num_buf[4] and esc fields were removed;
-line-editing read/echo uses tool.buf[0] and the line parser keeps
-input_len in uctx.
+struct uctx (768 B .ubss, U region base, exact layout asserted):
+  stacks[3][64] 768 B uniform stacks (256 B each); slot 0 hosts the
+  boot/init context (sp from _stack_top), the shell runs in slot 1.
+Per-slot userland state (input_buffer[24], arg_off[3], input_len, in_fd,
+out_fd, ring_pos/len[2], cmd_argc/stage/delim) lives in struct proc
+(see process.txt), reached via utask (current-task pointer updated on
+every trap switch). The tool union (12 B) and pipe rings (2x16 B) are
+singleton .bss globals in userland.c (shell-only helpers; entry tasks
+must not call ubox helpers).
+Writable syscall buffers: the current task's input_buffer, the tool
+transient, or the current task's own stack (proc_stack_ok). The old
+num_buf[4] and esc fields were removed; line-editing read/echo uses
+tool.buf[0].
 
 union tool_mem is an explicit 12 B scratch area reused because only one
 applet runs at a time in the shell process. Members:
@@ -268,7 +265,7 @@ Path, file and device capabilities
 - No persistent permissions/ownership/timestamps/links, no stderr fd,
   no quoting/globs/scripts, and no background shell job wiring yet.
 - Tool scratch is the explicit tool union; stacks are separate. Only
-  shell pid 0 runs in release builds; pid 1 is a background slot.
+  init (pid 0, boot context) spawns the shell into pid 1 and respawns it on death; pid 2 is a free slot.
 
 Exit status / process interaction
 ---------------------------------

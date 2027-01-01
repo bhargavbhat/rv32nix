@@ -2,11 +2,16 @@
 #include "userland.h"
 #include "applets.h"
 #include "uapi.h"
+#include "process.h"
 
 struct uctx uctx __attribute__((section(".ubss")));
+union tool_mem tool;
+uint8_t pipe_ring[PIPE_BYTES];
+static uint8_t pipe_rpos;
+static uint8_t pipe_wpos;
 
 static const char applet_names[] =
-    "echo\0cd\0pwd\0ls\0cat\0cp\0rm\0mv\0mkdir\0rmdir\0mount\0umount\0ps\0kill\0";
+    "echo\0cd\0pwd\0ls\0cat\0cp\0rm\0mv\0mkdir\0rmdir\0mount\0umount\0ps\0kill\0sleep\0";
 
 int ulen(const char *s)
 {
@@ -28,9 +33,9 @@ int scmp(const char *a, const char *b)
 
 char *u_arg(int index)
 {
-    if ((unsigned int)index >= (unsigned int)uctx.cmd_argc)
+    if ((unsigned int)index >= (unsigned int)utask->cmd_argc)
         return 0;
-    return &uctx.input_buffer[uctx.arg_off[index]];
+    return &utask->input_buffer[utask->arg_off[index]];
 }
 
 static void uraw_write(const char *s, int len)
@@ -51,33 +56,36 @@ void u_error(int rc)
 
 int uout_write(const char *buf, int len)
 {
-    if (uctx.out_fd == UFD_RING)
+    if (utask->out_fd == UFD_RING)
     {
-        int bank = (int)(uctx.cmd_stage & 1u);
-        uint8_t *ring = uctx.pipe_ring[bank];
         int n = 0;
-        while (n < len && uctx.ring_len[bank] < (uint8_t)PIPE_BYTES)
-            ring[uctx.ring_len[bank]++] = (uint8_t)buf[n++];
+        while (n < len &&
+                (uint8_t)(pipe_wpos - pipe_rpos) < (uint8_t)PIPE_BYTES)
+        {
+            pipe_ring[pipe_wpos & (PIPE_BYTES - 1)] = (uint8_t)buf[n++];
+            pipe_wpos++;
+        }
         return n;
     }
-    return sys_write((int)uctx.out_fd, buf, len);
+    return sys_write((int)utask->out_fd, buf, len);
 }
 
 int u_read_byte(int fd, char *ch)
 {
     if (fd >= 0)
         return sys_read(fd, ch, 1);
-    if (uctx.in_fd == UFD_RING)
+    if (utask->in_fd == UFD_RING)
     {
-        int bank = (int)((uctx.cmd_stage - 1u) & 1u);
-        if (uctx.ring_pos[bank] < uctx.ring_len[bank])
+        if (utask->ring_pos < utask->ring_len)
         {
-            *ch = (char)uctx.pipe_ring[bank][uctx.ring_pos[bank]++];
+            *ch = (char)pipe_ring[utask->ring_pos & (PIPE_BYTES - 1)];
+            utask->ring_pos++;
+            pipe_rpos = utask->ring_pos;
             return 1;
         }
         return 0;
     }
-    return sys_read((int)uctx.in_fd, ch, 1);
+    return sys_read((int)utask->in_fd, ch, 1);
 }
 
 int uputs(const char *s)
@@ -149,12 +157,12 @@ static char *u_token(char **pp)
 
 static void parse_stage(void)
 {
-    char *p = &uctx.input_buffer[uctx.input_len];
+    char *p = &utask->input_buffer[utask->input_len];
     char *tok;
-    uctx.cmd_argc = 0;
-    uctx.cmd_delim = LEX_END;
-    uctx.in_fd = UFD_NONE;
-    uctx.out_fd = UFD_NONE;
+    utask->cmd_argc = 0;
+    utask->cmd_delim = LEX_END;
+    utask->in_fd = UFD_NONE;
+    utask->out_fd = UFD_NONE;
     for (;;)
     {
         tok = u_token(&p);
@@ -170,7 +178,7 @@ static void parse_stage(void)
             int fd;
             if (op == '|')
             {
-                uctx.cmd_delim = LEX_PIPE;
+                utask->cmd_delim = LEX_PIPE;
                 break;
             }
             fname = u_token(&p);
@@ -178,7 +186,7 @@ static void parse_stage(void)
                     fname[0] == '|')
             {
                 u_error(-EINVAL);
-                uctx.cmd_delim = LEX_ERR;
+                utask->cmd_delim = LEX_ERR;
                 break;
             }
             fd = sys_open(fname, op == '<' ? SYS_O_READ :
@@ -187,80 +195,87 @@ static void parse_stage(void)
             if (fd < 0)
             {
                 u_error(fd);
-                uctx.cmd_delim = LEX_ERR;
+                utask->cmd_delim = LEX_ERR;
                 break;
             }
             {
-                uint8_t *slot = op == '<' ? &uctx.in_fd : &uctx.out_fd;
+                uint8_t *slot = op == '<' ? &utask->in_fd : &utask->out_fd;
                 if (*slot >= SYS_FD_FIRST)
                     sys_close((int)*slot);
                 *slot = (uint8_t)fd;
             }
         }
-        else if (uctx.cmd_argc < SHELL_MAX_ARGS)
+        else if (utask->cmd_argc < SHELL_MAX_ARGS)
         {
-            uctx.arg_off[uctx.cmd_argc] = (uint8_t)(tok - uctx.input_buffer);
-            uctx.cmd_argc++;
+            utask->arg_off[utask->cmd_argc] = (uint8_t)(tok - utask->input_buffer);
+            utask->cmd_argc++;
         }
     }
-    uctx.input_len = (uint8_t)(p - uctx.input_buffer);
+    utask->input_len = (uint8_t)(p - utask->input_buffer);
 }
 static void close_redirs(void)
 {
-    if ((unsigned int)(uctx.in_fd - SYS_FD_FIRST) < (unsigned int)CFG_MAX_FDS)
-        sys_close((int)uctx.in_fd);
-    if ((unsigned int)(uctx.out_fd - SYS_FD_FIRST) < (unsigned int)CFG_MAX_FDS)
-        sys_close((int)uctx.out_fd);
+    if ((unsigned int)(utask->in_fd - SYS_FD_FIRST) < (unsigned int)CFG_MAX_FDS)
+        sys_close((int)utask->in_fd);
+    if ((unsigned int)(utask->out_fd - SYS_FD_FIRST) < (unsigned int)CFG_MAX_FDS)
+        sys_close((int)utask->out_fd);
 }
 
 static void stage_prepare(void)
 {
-    if (uctx.in_fd == UFD_NONE)
-        uctx.in_fd = (uint8_t)(uctx.cmd_stage == 0 ? SYS_FD_STDIN :
-                               UFD_RING);
-    if (uctx.out_fd == UFD_NONE)
-        uctx.out_fd = (uint8_t)(uctx.cmd_delim == LEX_PIPE ? UFD_RING :
-                                SYS_FD_STDOUT);
+    if (utask->in_fd == UFD_NONE)
+    {
+        if (utask->cmd_stage == 0)
+            utask->in_fd = SYS_FD_STDIN;
+        else
+        {
+            utask->in_fd = UFD_RING;
+            utask->ring_pos = pipe_rpos;
+            utask->ring_len = pipe_wpos;
+        }
+    }
+    if (utask->out_fd == UFD_NONE)
+        utask->out_fd = (uint8_t)(utask->cmd_delim == LEX_PIPE ? UFD_RING :
+                                  SYS_FD_STDOUT);
 }
 
 static void stage_cleanup(void)
 {
     close_redirs();
-    uctx.in_fd = SYS_FD_STDIN;
-    uctx.out_fd = SYS_FD_STDOUT;
+    utask->in_fd = SYS_FD_STDIN;
+    utask->out_fd = SYS_FD_STDOUT;
 }
 
 __attribute__((noinline)) static void shell_reset(void)
 {
-    uctx.input_len = 0;
-    uctx.in_fd = SYS_FD_STDIN;
-    uctx.out_fd = SYS_FD_STDOUT;
+    utask->input_len = 0;
+    utask->in_fd = SYS_FD_STDIN;
+    utask->out_fd = SYS_FD_STDOUT;
 }
 
 static void run_line(void)
 {
-    uctx.cmd_stage = 0;
+    utask->cmd_stage = 0;
+    pipe_rpos = 0;
+    pipe_wpos = 0;
     for (;;)
     {
-        uint8_t bank = (uint8_t)(uctx.cmd_stage & 1u);
-        uctx.ring_pos[bank] = 0;
-        uctx.ring_len[bank] = 0;
         parse_stage();
-        if (uctx.cmd_delim == LEX_ERR)
+        if (utask->cmd_delim == LEX_ERR)
         {
             close_redirs();
             break;
         }
-        if (uctx.cmd_argc > 0)
+        if (utask->cmd_argc > 0)
         {
             stage_prepare();
-            run_one((int)uctx.cmd_argc);
+            run_one((int)utask->cmd_argc);
             stage_cleanup();
         }
         else
             close_redirs();
-        if (uctx.cmd_delim == LEX_PIPE)
-            uctx.cmd_stage++;
+        if (utask->cmd_delim == LEX_PIPE)
+            utask->cmd_stage++;
         else
             break;
     }
@@ -274,16 +289,16 @@ void userland_run(void)
     for (;;)
     {
         int c;
-        if (sys_read(SYS_FD_STDIN, (char *)uctx.tool.buf, 1) <= 0)
+        if (sys_read(SYS_FD_STDIN, (char *)tool.buf, 1) <= 0)
             continue;
-        c = (unsigned char)uctx.tool.buf[0];
+        c = (unsigned char)tool.buf[0];
         if (c == '\r' || c == '\n')
         {
             unewline();
-            uctx.input_buffer[uctx.input_len] = '\0';
-            if (uctx.input_len > 0)
+            utask->input_buffer[utask->input_len] = '\0';
+            if (utask->input_len > 0)
             {
-                uctx.input_len = 0;
+                utask->input_len = 0;
                 run_line();
             }
             else
@@ -292,17 +307,17 @@ void userland_run(void)
         }
         else if (c == 8 || c == 127)
         {
-            if (uctx.input_len > 0)
+            if (utask->input_len > 0)
             {
-                uctx.input_len--;
-                uctx.input_buffer[uctx.input_len] = '\0';
+                utask->input_len--;
+                utask->input_buffer[utask->input_len] = '\0';
                 uraw_write("\b \b", 3);
             }
         }
-        else if ((unsigned)(c - 32) < 95 && uctx.input_len < INPUT_LEN - 1)
+        else if ((unsigned)(c - 32) < 95 && utask->input_len < INPUT_LEN - 1)
         {
-            uctx.input_buffer[uctx.input_len++] = (char)c;
-            uraw_write((char *)uctx.tool.buf, 1);
+            utask->input_buffer[utask->input_len++] = (char)c;
+            uraw_write((char *)tool.buf, 1);
         }
     }
 }

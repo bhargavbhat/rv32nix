@@ -41,7 +41,7 @@ __attribute__((noinline)) static int fs_mount_root(int mount)
 
 static const struct rv32ftl_media *fs_media(void)
 {
-    return kctx.fs_work.mount == RV32FS_MOUNT_SD0 ? &rv32sd_media : &rv32fs_media;
+    return kctx.fs_work.cur_mount == RV32FS_MOUNT_SD0 ? &rv32sd_media : &rv32fs_media;
 }
 
 static void fs_dev_name(int i, char *out)
@@ -113,7 +113,7 @@ static int fs_enter(int mount, int err)
         return err;
     if (fs_active(mount) == 0)
         return -ENODEV;
-    kctx.fs_work.mount = (uint8_t)mount;
+    kctx.fs_work.cur_mount = (uint8_t)mount;
     return 0;
 }
 
@@ -267,7 +267,7 @@ static int fs_emit(uint16_t oldpage, uint8_t off, uint8_t plen,
 {
     struct rv32fs_work *w = &kctx.fs_work;
     uint16_t key = w->key;
-    int which = (int)(w->mount == RV32FS_MOUNT_SD0);
+    int which = (int)(w->cur_mount == RV32FS_MOUNT_SD0);
     int i;
     uint32_t base;
     uint16_t seq;
@@ -664,7 +664,7 @@ static int fs_make(int cwd_node, const char *path, uint8_t type)
         if (rc != 0)
             (void)fs_erase_objects(FS_KIND_INODE, (uint8_t)id);
     }
-    return rc != 0 ? rc : (((int)w->mount << RV32FS_MOUNT_SHIFT) | id);
+    return rc != 0 ? rc : (((int)w->cur_mount << RV32FS_MOUNT_SHIFT) | id);
 }
 
 int rv32fs_create(int cwd_node, const char *path)
@@ -709,7 +709,7 @@ int rv32fs_rmdir(int cwd_node, const char *path)
             id == cwd_node)
         return -EINVAL;
     local = id & RV32FS_MOUNT_LOCAL_MASK;
-    if (local == fs_mount_root(w->mount))
+    if (local == fs_mount_root(w->cur_mount))
         return -EINVAL;
     parent = w->u.inode.parent;
     rc = fs_dir_find((uint8_t)local, 0, 0);
@@ -732,7 +732,7 @@ __attribute__((noinline)) int rv32fs_rename_path(int cwd_node, int node, const c
     int rc;
     if (local < 0)
         return local;
-    mount = (int)w->mount;
+    mount = (int)w->cur_mount;
     if (local == fs_mount_root(mount))
         return -EINVAL;
     old_parent = w->u.inode.parent;
@@ -741,7 +741,7 @@ __attribute__((noinline)) int rv32fs_rename_path(int cwd_node, int node, const c
     if (rc < 0)
         return rc;
     parent = (uint8_t)(rc & RV32FS_MOUNT_LOCAL_MASK);
-    if ((int)w->mount != mount)
+    if ((int)w->cur_mount != mount)
         return -ENODEV;
     if (src_type == RV32FS_INODE_DIR)
     {
@@ -1067,7 +1067,7 @@ static int fs_init_media(int which, int roots)
     int r;
     uint16_t seq = 0;
     uint8_t cursor = 0;
-    w->mount = (uint8_t)(which != 0 ? RV32FS_MOUNT_SD0 : RV32FS_MOUNT_HOME);
+    w->cur_mount = (uint8_t)(which != 0 ? RV32FS_MOUNT_SD0 : RV32FS_MOUNT_HOME);
     m = fs_media();
     if (m->init != 0 && m->init(m->context) != RV32FTL_OK)
         return -EIO;
@@ -1113,6 +1113,14 @@ static int fs_init_media(int which, int roots)
         w->u.inode.type = RV32FS_INODE_DIR;
         w->u.inode.parent = (uint8_t)r;
         if (fs_save_inode((uint8_t)r) != 0)
+            return -EIO;
+    }
+    for (r = 1; r <= roots; r++)
+    {
+        if (fs_dir_add((uint8_t)r, ".",
+                       (uint8_t)(r | FS_DIR_BIT)) != 0 ||
+                fs_dir_add((uint8_t)r, "..",
+                           (uint8_t)(r | FS_DIR_BIT)) != 0)
             return -EIO;
     }
     return 0;

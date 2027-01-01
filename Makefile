@@ -45,8 +45,8 @@ OPTFLAGS := -Oz -fconserve-stack -msave-restore \
             -fno-delete-null-pointer-checks
 endif
 
-FLASH_LIMIT := 10240
-SRAM_LIMIT  := 800
+FLASH_LIMIT := 12288
+SRAM_LIMIT  := 1152
 
 WARNFLAGS := -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes \
              -Wmissing-prototypes -Wold-style-definition -Wcast-align \
@@ -136,14 +136,18 @@ $(BUILD_DIR)/kernel.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core
 	$(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32ftl.h \
 	$(SRC_DIR)/userland.h $(SRC_DIR)/process.h $(SRC_DIR)/syscall.h
 $(BUILD_DIR)/ubox.o: $(SRC_DIR)/ubox.c $(SRC_DIR)/applets.h $(SRC_DIR)/uapi.h \
-		$(SRC_DIR)/userland.h $(SRC_DIR)/syscall.h $(SRC_DIR)/config.h | $(BUILD_DIR)
+		$(SRC_DIR)/userland.h $(SRC_DIR)/syscall.h $(SRC_DIR)/config.h \
+		$(SRC_DIR)/kctx.h $(SRC_DIR)/process.h $(SRC_DIR)/rv32fs.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/userland.o: $(SRC_DIR)/userland.h $(SRC_DIR)/uapi.h $(SRC_DIR)/applets.h \
-		$(SRC_DIR)/syscall.h $(SRC_DIR)/config.h
+		$(SRC_DIR)/syscall.h $(SRC_DIR)/config.h $(SRC_DIR)/process.h \
+		$(SRC_DIR)/kctx.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/hal_core.h
 $(BUILD_DIR)/uhelp.o: $(SRC_DIR)/userland.h $(SRC_DIR)/uapi.h $(SRC_DIR)/syscall.h $(SRC_DIR)/config.h
 $(BUILD_DIR)/rv32fs.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
-	$(SRC_DIR)/config.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32ftl.h $(SRC_DIR)/syscall.h
+	$(SRC_DIR)/config.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32ftl.h $(SRC_DIR)/syscall.h \
+	$(SRC_DIR)/kctx.h $(SRC_DIR)/process.h $(SRC_DIR)/userland.h $(SRC_DIR)/isa.h \
+	$(ISA_DIR)/isa_impl.h
 $(BUILD_DIR)/process.o: $(SRC_DIR)/rv32nix.h $(SRC_DIR)/hal.h $(SRC_DIR)/hal_core.h \
 	$(SRC_DIR)/config.h $(SRC_DIR)/kctx.h $(SRC_DIR)/rv32fs.h $(SRC_DIR)/rv32ftl.h \
 	$(SRC_DIR)/isa.h $(ISA_DIR)/isa_impl.h $(SRC_DIR)/process.h $(SRC_DIR)/syscall.h

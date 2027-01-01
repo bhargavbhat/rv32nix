@@ -3,7 +3,7 @@
     .globl trap_entry
 trap_entry:
     csrrw sp, mscratch, sp
-    addi sp, sp, -40
+    addi sp, sp, -48
     sw x1, 0(sp)
     sw x5, 4(sp)
     sw x6, 8(sp)
@@ -14,6 +14,8 @@ trap_entry:
     sw x13, 28(sp)
     sw x14, 32(sp)
     sw x15, 36(sp)
+    sw x8, 40(sp)
+    sw x9, 44(sp)
     la x5, _istack_bottom
     bltu sp, x5, trap_bad
     mv a0, sp
@@ -28,7 +30,9 @@ trap_entry:
     lw x13, 28(sp)
     lw x14, 32(sp)
     lw x15, 36(sp)
-    addi sp, sp, 40
+    lw x8, 40(sp)
+    lw x9, 44(sp)
+    addi sp, sp, 48
     csrrw sp, mscratch, sp
     mret
 trap_bad:

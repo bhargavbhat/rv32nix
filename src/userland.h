@@ -8,9 +8,6 @@ enum
     SHELL_MAX_ARGS = CFG_SHELL_ARGS,
     INPUT_LEN = CFG_INPUT_LEN,
     NAME_LEN = CFG_NAME_LEN,
-    SHELL_STACK_SIZE = CFG_SHELL_STACK_SIZE,
-    PROC_STACK_SIZE = CFG_PROC_STACK_SIZE,
-    BG_STACK_COUNT = CFG_BG_STACK_COUNT,
     PIPE_BYTES = CFG_PIPE_BYTES,
     TOOL_BYTES = CFG_TOOL_BYTES
 };
@@ -33,24 +30,12 @@ union tool_mem
 
 struct uctx
 {
-    uint32_t shell_stack[SHELL_STACK_SIZE / 4];
-    uint32_t bg_stack[BG_STACK_COUNT][PROC_STACK_SIZE / 4];
-    char input_buffer[INPUT_LEN];
-    uint8_t arg_off[SHELL_MAX_ARGS];
-    uint8_t input_len;
-    uint8_t in_fd;
-    uint8_t out_fd;
-    uint8_t ring_pos[2];
-    uint8_t ring_len[2];
-    uint8_t cmd_argc;
-    uint8_t cmd_stage;
-    uint8_t cmd_delim;
-    union tool_mem tool;
-    uint8_t pipe_ring[2][PIPE_BYTES];
+    uint32_t stacks[CFG_MAX_PROCS][CFG_STACK_BYTES / 4];
 };
 
-typedef char uctx_size_ok[(sizeof(struct uctx) == 596) ? 1 : -1];
+typedef char uctx_size_ok[(sizeof(struct uctx) == 768) ? 1 : -1];
 
 extern struct uctx uctx;
+extern union tool_mem tool;
 
 void userland_run(void);

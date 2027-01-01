@@ -10,31 +10,31 @@ Project goals are:
 - portability to other similar ISAs like ARM and MIPS
 
 Current State:
-- 14 commands supported: echo, cd, pwd, ls, cat, cp, rm, mv, mkdir, rmdir,
-  mount, umount, ps and kill (rename alias removed; mv retains rename);
+- 15 commands supported: echo, cd, pwd, ls, cat, cp, rm, mv, mkdir, rmdir,
+  mount, umount, ps, kill and sleep (rename alias removed; mv retains rename);
   removed commands are no longer linked; ls always prints detailed entries
   (`dir name/` or `size name`); echo -x, cat -n and ls -l were removed;
   diagnostics/usage print one raw line `Exxx` where `xxx` is the three-digit
   errno code (e.g. `E002` ENOENT, `E022` EINVAL)
 - shell supports '<', '>', '>>' redirection and sequential '|' pipelines
-  using alternating 16 B rings; ';' and '>>>' remain literal words; at most
+  using a single circular 16 B ring; ';' and '>>>' remain literal words; at most
   3 words per stage (command + 2 args) and 23 stored input chars; line editing
   keeps printable echo, backspace and CR/LF only (ESC and other control bytes
   are ignored)
-- current sizing: QEMU text 9692 B, CH32 text 9744 B (both <=10240 B
-  10 KiB flash gate enforced by linker script assertions, make check-size, and
+- current sizing: QEMU text 10594 B, CH32 text 10602 B (both <=12288 B
+  12 KiB flash gate enforced by linker script assertions, make check-size, and
   the build-time geometry gate make check-geom;
   CH32 has 1 KiB internal + 1 KiB SD storage reserved below its 14 KiB
-  linker flash region); linked SRAM 800 B (596 B U region including 248 B
-  shell stack and 3x88 B background stacks, 116 B .bss holding 116 B kctx,
-  88 B interrupt stack; K region 204/208 B used; static stack estimate
-  main 208/248 B, trap 80/88 B; QEMU GDB-only runtime probe high-water
-  shell 188/248 B, istack 72/88 B, no firmware instrumentation)
+  linker flash region); linked SRAM 1132 B (768 B U region of 3 uniform
+  256 B stacks, 260 B .bss holding 220 B kctx plus tool/ring, 104 B
+  interrupt stack; K region 364/384 B used; static stack estimate
+  main (boot/init path) 148/256 B, trap 96/104 B; QEMU GDB-only runtime
+  probe high-water shell 188/256 B, istack 80/104 B, no instrumentation)
 - Makefile OBJS order (uhelp, userland, kernel, ubox, process, hal,
   board_hal, rv32fs) is layout-tuned for the single LTO text block so
   -mrelax compresses more calls/jumps; preserve it when re-measuring
 - pow2 alignment invariants retained (64 B records, 8 B dirents, mount
-  shift 6; static assertions cover record/dirent pow2 sizes; PCB is 12 B)
+  shift 6; static assertions cover record/dirent pow2 sizes; task is 60 B)
 - HAL is bound at link time through const hal_ops and hal_core wrappers; no
   runtime kctx.hal pointer (hal_state starts at kctx offset 0)
 - shell append redirection '>>' uses SYS_O_CREATE|SYS_O_APPEND and
@@ -47,10 +47,12 @@ Current State:
 - filesystem hardens media descriptors (build-time ELF geometry gate plus
   minimal boot assert in rv32fs_init),
   record headers/blank state, SUPER "VFS1", inode metadata and dirent
-  metadata; kctx tracks fg_pid and console Ctrl+C/Ctrl+Z map to
-  SIGINT/SIGTSTP for the foreground pid; four preemptive process slots
-  (timer-tick trap switching, voluntary MSIP switches for blocking paths);
-  a fifth slot would exceed the 800 B SRAM gate
+  metadata; kctx tracks fg_pid and console Ctrl+C maps to SIGINT for
+  the foreground pid (Ctrl+Z is ignored under signals-lite); three
+  uniform preemptive process slots (timer-tick trap switching,
+  voluntary MSIP switches for blocking paths) with pid 0 as init
+  spawning/respawning the shell; a fourth slot would exceed the
+  1152 B SRAM gate
 - shell prompt is "#" with no cwd or banner
 - console exposed as /dev/ttyS0 with stdin/stdout/stderr aliases; /dev
   also exposes 16 GPIO pins as /dev/gpio0..gpio15

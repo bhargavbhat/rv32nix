@@ -88,7 +88,7 @@ struct rv32fs_work
     uint16_t phys;
     uint16_t seq;
     uint8_t len;
-    uint8_t mount;
+    uint8_t cur_mount;
     union
     {
         struct fs_inode inode;

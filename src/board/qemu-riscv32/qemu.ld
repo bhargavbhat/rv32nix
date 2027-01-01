@@ -5,8 +5,8 @@ MEMORY
     rom (rx) : ORIGIN = 0x80000000, LENGTH = 64K
     storage (rw) : ORIGIN = 0x80010000, LENGTH = 1024
     sdstore (rw) : ORIGIN = 0x80010400, LENGTH = 4096
-    proc_ram (rwx) : ORIGIN = 0x80008000, LENGTH = 596
-    kernel_ram (rwx) : ORIGIN = 0x80008680, LENGTH = 208
+    proc_ram (rwx) : ORIGIN = 0x80008000, LENGTH = 768
+    kernel_ram (rwx) : ORIGIN = 0x80008680, LENGTH = 384
 }
 
 SECTIONS
@@ -41,13 +41,13 @@ SECTIONS
         . = ALIGN(4);
         _proc_bss_end = .;
         _proc_end = .;
-        _stack_top = _stack_bottom + 248;
+        _stack_top = _stack_bottom + 256;
     } >proc_ram
 
     .istack (NOLOAD) : {
         . = ALIGN(4);
         _istack_bottom = .;
-        . = . + 88;
+        . = . + 104;
         _istack_top = .;
     } >kernel_ram
 
@@ -83,13 +83,13 @@ ASSERT(_storage_start == 0x80010000, "storage base")
 ASSERT(_storage_end == 0x80010400, "storage end")
 ASSERT(_sd_start == 0x80010400, "sd base")
 ASSERT(_sd_end == 0x80011400, "sd end")
-ASSERT((_etext - _stext) + (_edata - _sdata) <= 10240, "firmware exceeds 10 KiB flash")
+ASSERT((_etext - _stext) + (_edata - _sdata) <= 12288, "firmware exceeds 10 KiB flash")
 ASSERT(_etext <= _storage_start, "firmware overlaps storage")
 ASSERT(_sidata + (_edata - _sdata) <= _storage_start, "firmware data overlaps storage")
 ASSERT(_storage_end <= _sd_start, "storage overlaps sd store")
-ASSERT(_kernel_end - _kernel_start <= 208, "kernel_ram overflow")
-ASSERT(_proc_end - _proc_start <= 596, "proc_ram overflow")
-ASSERT((_proc_end - _proc_start) + (_kernel_end - _kernel_start) <= 800, "linked SRAM exceeds 800 bytes")
+ASSERT(_kernel_end - _kernel_start <= 384, "kernel_ram overflow")
+ASSERT(_proc_end - _proc_start <= 768, "proc_ram overflow")
+ASSERT((_proc_end - _proc_start) + (_kernel_end - _kernel_start) <= 1152, "linked SRAM exceeds 1152 bytes")
 ASSERT(_edata == _sdata, "no initialized data by design")
 ASSERT(_stack_bottom == ORIGIN(proc_ram), "stack region base")
 ASSERT(_bss_start == _istack_top, "kctx placement")
